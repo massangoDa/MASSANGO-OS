@@ -1,0 +1,65 @@
+name: release
+
+# On every push to main: if MASSANGO_VERSION has no tag yet,
+# build the UEFI image and publish a GitHub Release for it.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        run: |
+          v=$(grep -m1 '#define MASSANGO_VERSION' uefi/main.c | sed 's/.*"\(.*\)".*/\1/')
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+
+      - name: Check tag exists
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.ver.outputs.tag }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install toolchain
+        if: steps.check.outputs.exists == 'false'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld zip
+
+      - name: Build
+        if: steps.check.outputs.exists == 'false'
+        run: make uefi
+
+      - name: Package
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          mkdir -p dist
+          cp build/massango-uefi.img USB-UEFI-WINDOWS.txt README.md dist/
+          (cd dist && zip -r "../massango-os-uefi-v$v.zip" .)
+          cp build/BOOTX64.EFI .
+          python3 update-server/publish.py "$v" https://update.massango.jp
+          cp update-server/public/manifest.txt .
+
+      - name: Create release
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          gh release create "v$v" \
+            "massango-os-uefi-v$v.zip" BOOTX64.EFI manifest.txt \
+            --title "MASSANGO OS v$v" \
+            --notes "MASSANGO OS v$v — UEFI USB image (Rufus DD Image mode, Secure Boot off), or update in place from https://update.massango.jp. Powered by MASSANGO."
