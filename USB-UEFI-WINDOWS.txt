@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.36 - UEFI USB boot image
+MASSANGO OS v1.15.37 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -528,6 +528,21 @@ v1.15.36 notes:
   start/pause) that beeps three times at zero. Tab or 1/2/3
   switches modes, Esc quits. Stopwatch/timer state is kept while
   the OS runs, so you can leave and come back.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.37 notes:
+- Browser tabs are real now (up to 6): the "+" button and Ctrl+T
+  open a new tab without resetting the current one, clicking a tab
+  switches to it (URL, history and scroll are kept per tab; the
+  page itself reloads on switch), a tab's "x" or Ctrl+W closes
+  that tab, and closing the last tab closes the browser.
+- Opening the Browser from the dock or desktop icon no longer also
+  opens the shell window behind it.
 - v1.15.18 storage/usbmouse diagnostics are still in: if
   `storage` still says RAM only, or `usbmouse` still freezes,
   send a photo of the output / last "usb: ..." line.
