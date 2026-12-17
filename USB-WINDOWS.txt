@@ -1,0 +1,25 @@
+MASSANGO OS v0.1.1 - USB boot image
+
+WARNING: Writing this image will erase the USB stick.
+Back up anything important first and double-check the target device.
+
+Windows / Rufus:
+1. Insert a spare USB stick.
+2. Open Rufus and select the USB stick under Device.
+3. Click SELECT and choose massango-usb.img.
+4. If Rufus asks for the write mode, choose DD Image mode.
+5. Click START and confirm that the USB stick may be erased.
+6. Reboot, open the firmware boot menu, and choose the USB stick.
+
+Important:
+- This version uses legacy BIOS/MBR boot.
+- CSM / Legacy Boot must be enabled in firmware.
+- UEFI-only mode will not boot it yet.
+- If the USB stick does not appear, look for CSM, Legacy Boot, or
+  UEFI/Legacy Boot settings. A USB 2.0 port may also help.
+
+Shell commands after boot:
+help
+about
+clear
+reboot

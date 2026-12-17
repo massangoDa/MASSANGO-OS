@@ -1,0 +1,214 @@
+MASSANGO OS v1.15.14 - UEFI USB boot image
+
+WARNING: Writing this image will erase the USB stick.
+Back up anything important first and double-check the target device.
+
+Windows / Rufus:
+1. Insert a spare USB stick.
+2. Open Rufus and select the USB stick under Device.
+3. Click SELECT and choose massango-uefi.img.
+4. If Rufus asks for the write mode, choose DD Image mode.
+5. Click START and confirm that the USB stick may be erased.
+6. Reboot, open the firmware boot menu, and choose the USB stick.
+   Pick the entry that starts with "UEFI:" if there are two entries.
+
+Important:
+- This version boots via UEFI (GPT + EFI System Partition,
+  \EFI\BOOT\BOOTX64.EFI). CSM / Legacy Boot is NOT needed.
+- Secure Boot must be OFF: BOOTX64.EFI is not signed. If the USB stick
+  is rejected or not listed, disable Secure Boot in firmware settings.
+- After testing, you can turn Secure Boot back on.
+
+What you should see:
+- A calm black boot screen: MASSANGO / Powered by MASSANGO
+- Then a desktop. Click Explorer / Terminal / Browser / Settings icons,
+  or use Win+Q (shell), Win+E (explorer), Win (launcher), Win+L (lock).
+- Right-click the desktop for a context menu. Click the tray for quick
+  settings, the clock for a calendar. Win+F toggles tiling;
+  Win+right-drag resizes. Explorer: / searches, r renames, v toggles
+  grid/list, right-click opens a context menu.
+
+Shell commands:
+ls cd pwd mkdir touch cat rm rmdir mv cp echo notepad nano
+help about uname whoami hostname date history clear reboot
+terminal explorer launcher settings lock battery theme calc uptime sync version
+Tab completes commands/files. nano: Ctrl+O save, Ctrl+X exit.
+Win: launcher. Win+Q: shell. Win+E: explorer. Win+I: settings. Win+L: lock. Win+F: tiling.
+Network: lspci / wifi / ip / dhcp / ping / dns / browser example.com
+Audio: audio / audio vol 0..100 / beep [freq] [ms]
+Files and settings auto-save to \MASSANGO\FS.DAT on this USB stick
+and survive reboot. Reflashing the USB with Rufus erases them.
+NOTE: the USB receiver mouse (usbmouse command) takes over xHCI;
+after that, auto-save pauses for that boot (screen says so) and
+changes are RAM-only, because the boot stick is on the same
+controller. It no longer runs at boot.
+
+Browser: Win+B or the Browser icon. Type words in the address bar
+to search (Bing, Japanese results), or a URL to open it. Japanese
+pages render in Japanese; Shift_JIS / EUC-JP / ISO-2022-JP pages
+are converted automatically. PNG/JPEG/GIF images display for real, and cookies work
+(login sessions survive page changes until reboot);
+JavaScript-heavy apps (Google search included) cannot run yet.
+
+v1.12.0 notes:
+- Launcher has search: press Win and type (e.g. "ba" -> Battery).
+- Battery percent comes from ACPI _BST via a built-in AML
+  interpreter. If the tray still shows "?", run `battery` in the
+  terminal and photograph the output.
+- Apps stay on their workspace: open Browser on workspace 1,
+  Win+2 shows a clean desktop, Win+1 returns to the browser.
+- Settings > Display switches resolution and frame-rate target;
+  Settings > Sound and the tray wheel control volume.
+
+v1.13.0 notes:
+- Sliders can be dragged now.
+- Plug the USB receiver in after boot: it should start working
+  without running usbmouse. (Takeover makes FS.DAT RAM-only for
+  that boot; settings are flushed first.)
+- If battery still shows "?", open Settings > System and
+  photograph the Battery row (AML diagnostics are shown there),
+  or run `battery` in the terminal.
+- massango.jp should load in the browser with PNG and JPEG images.
+
+v1.13.1 notes:
+- Browser now shows PNG images (massango.jp profile photo and
+  flags included). JPEG photos are still placeholders; that is
+  the next step.
+
+v1.13.2 notes:
+- Browser now shows JPEG photos too (baseline; progressive JPEG
+  still shows the placeholder). massango.jp's big rack2.jpeg hero
+  photo should appear; it is 8.3MB, so the page may take a while
+  to finish loading images on a slow link.
+
+v1.13.3 notes:
+- Browser now shows GIF images too (animated GIFs show the first
+  frame). PNG/JPEG/GIF all display; progressive JPEG and Adam7 PNG
+  still show the placeholder.
+
+v1.15.0 notes (cookies):
+- Browser cookies: sites can set session cookies and the browser
+  sends them back (Domain/Path/Secure respected), so login sessions
+  can persist across pages until reboot. Form POST is next.
+
+v1.14.0 notes:
+- Cursor keeps moving while the browser loads.
+- No more GUI shadows; slider drag no longer flickers.
+- Settings > Display > Display scale changes UI size.
+- Sites render with much more of their real CSS colors.
+
+v1.15.0 notes:
+- `update` installs + reloads without rebooting the PC.
+- `reload` restarts MASSANGO OS from the ESP image.
+- Update server tools are in update-server/ (repo).
+
+v1.15.1 notes:
+- Browser forms with method="post" now submit (urlencoded body,
+  hidden fields and cookies included), so login forms can work.
+  Redirects follow the usual rules (301/302/303 become GET,
+  307/308 resend). Still one editable text field per page.
+
+v1.15.2 notes:
+- Browser forms now support multiple fields (user + password login):
+  click to focus, Enter/Tab moves to the next field, Enter on the
+  last field submits. Passwords are masked. Checked checkboxes
+  submit too.
+
+v1.15.3 notes:
+- Static IP address: `ip set 192.168.1.50/24 192.168.1.1 1.1.1.1`
+  (gw/dns optional; defaults /24, gw = subnet .1, dns = gw).
+  Also `ip set <ip> <mask> [gw] [dns]`. Saved to FS.DAT and applied
+  at boot instead of DHCP, with an ARP conflict warning if another
+  host already uses the address. `ip dhcp` switches back to DHCP,
+  `ip static` re-applies the saved address, plain `ip` shows the
+  current address and mode. Running `dhcp` by hand also switches
+  back to DHCP mode.
+
+v1.15.4 notes:
+- Browser <select> dropdowns work: click the focused select or
+  press Space / arrow keys to change the choice; the chosen
+  option's label is shown and its value submitted. Textareas
+  keep their initial text; disabled fields are not submitted.
+
+v1.15.5 notes:
+- Browser submit buttons: <input type=submit> is now visible and
+  clickable, and when a form has several submit buttons only the
+  clicked one's name=value is sent (Enter uses the first one).
+  formaction/formmethod overrides work; type=button/reset and
+  disabled buttons no longer submit by accident.
+
+v1.15.6 notes:
+- Browser CSS layout: text-align right (and the align attribute)
+  now right-aligns text, buttons, fields and images; margin-left /
+  padding-left (including margin/padding shorthand and Tailwind
+  style rem values) indent blocks, accumulating through nesting.
+- Fixed minified CSS: declarations like display:none or
+  text-align:right with no space after the colon were silently
+  ignored before; they now apply.
+
+v1.15.7 notes:
+- Browser JavaScript is much stronger: arithmetic, comparisons,
+  if/else, for/while loops, and user functions now run, so pages
+  that build their content with simple scripts render instead of
+  showing blanks.
+- The update server default is now the LAN server
+  http://10.100.0.3:8080/manifest.txt - plain `update` just works.
+  `update url <url>` is saved to FS.DAT across reboots, and
+  `update url default` restores the LAN address.
+
+v1.15.9 notes:
+- Browser CSS vertical spacing: margin/padding top and bottom
+  (including shorthand and block-start/end) now add real blank
+  space between blocks, and margin-bottom: 0 removes the default
+  paragraph gap, so pages keep their intended rhythm.
+- Update via the LAN server: put the new public/manifest.txt and
+  public/BOOTX64.EFI in the server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.10 notes:
+- Browser JavaScript arrays: literals, indexing, length, join,
+  push/pop, indexOf/includes, slice/concat/reverse, String.split
+  and for-of loops now run, so script-built lists and menus render
+  instead of showing blanks.
+- Update via the LAN server: put the new public/manifest.txt and
+  public/BOOTX64.EFI in the server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.11 notes:
+- Browser CSS line-height works: loose/tight text spacing
+  (including Tailwind leading-*) renders at the intended
+  height instead of one fixed line height everywhere.
+- Update server moved to https://update.massango.jp - plain
+  `update` now fetches from there. If FS.DAT still holds the
+  old LAN address it is migrated automatically; a custom
+  `update url` is kept. Put the new public/manifest.txt and
+  public/BOOTX64.EFI in the server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.12 notes:
+- Browser JavaScript objects and JSON now run: {name:'mass'}
+  literals, o.name / o['name'] access, assignment, Object.keys/
+  values, for-in loops, spread, typeof, JSON.stringify/parse.
+  Script-built config/data objects render instead of blanks.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.13 notes:
+- Browser forms: <select multiple> (arrow keys/click move the
+  [cursor], Space toggles; sends one name=value per selected
+  option), <optgroup> labels shown as "Group / Label" (disabled
+  groups skipped), and <input type=image> submit buttons sending
+  name.x/name.y click coordinates (alt text is the label).
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.14 notes:
+- Browser JavaScript arrow functions and array callbacks now
+  run: x=>x*2, function expressions, and map/filter/forEach/
+  find/some/every/reduce/sort. Modern script-built lists and
+  transformed data render instead of blanks.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).

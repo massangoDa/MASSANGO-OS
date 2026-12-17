@@ -1,0 +1,8 @@
+build/
+screenshots/
+update-server/public/
+*.img
+*.EFI
+*.o
+*.obj
+*.bin
