@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.32 - UEFI USB boot image
+MASSANGO OS v1.15.35 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -474,6 +474,45 @@ v1.15.32 notes:
   the cells after it no longer shift left. colspan+rowspan
   together, rowspan=0 (to the end of the row group), and
   clipping at </thead>/</tbody> boundaries are handled.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.33 notes:
+- Browser images: interlaced (Adam7) PNGs display now instead of
+  the placeholder. All color types and bit depths, including
+  palette and 16-bit. Progressive JPEG still shows the placeholder.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.34 notes:
+- First native game: Snake. Run `snake` or pick Snake in the
+  launcher search. Arrows / WASD / hjkl move, P pause, R restart,
+  Esc quit. Eating food grows the snake, raises the score and
+  speeds the game up; short beeps on eat / game over. Best score
+  is kept for the session. (Steam itself needs a Linux/Windows
+  ABI + GPU driver stack, so native games are the route for now.)
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.35 notes:
+- WAV playback: `play <http(s)://.../file.wav>` fetches a WAV and
+  plays it through the HD Audio output (PCM 8/16/24/32-bit and
+  float32, any sample rate/channels, resampled to 48kHz stereo;
+  first 90 seconds; Esc/q stops). `play demo` plays a built-in
+  arpeggio - a quick audibility check with no network. If demo is
+  silent, send the `audio` command output.
 - v1.15.18 storage/usbmouse diagnostics are still in: if
   `storage` still says RAM only, or `usbmouse` still freezes,
   send a photo of the output / last "usb: ..." line.
