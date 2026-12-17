@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.41 - UEFI USB boot image
+MASSANGO OS v1.15.42 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -549,6 +549,25 @@ v1.15.37 notes:
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.42 notes:
+- `update` now fetches from GitHub Releases by default
+  (github.com/massangoDa/MASSANGO-OS releases/latest manifest),
+  so no self-hosted update server is needed: CI publishes
+  manifest.txt + BOOTX64.EFI per version and the manifest points
+  at that version's pinned download URL. The manifest/EFI
+  fetchers now follow redirects (GitHub sends a long signed
+  release-assets URL) with buffers sized for it.
+- A saved update.massango.jp (or old LAN) default in FS.DAT
+  migrates to GitHub automatically; a custom `update url` is
+  kept. `update url server` switches back to
+  update.massango.jp, `update url github` / `default` returns.
+- Still to verify on hardware: plain `update` reaching GitHub
+  over TLS and installing; the attached manifest.txt +
+  BOOTX64.EFI remain the backup path (put them in the
+  update.massango.jp public/ folder, `update url server`,
+  then `update`).
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.41 notes:
 - FS.DAT persistence root-cause fix (found by the other Muse on
