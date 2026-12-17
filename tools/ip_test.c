@@ -116,7 +116,7 @@ int main(void)
     check_int("multicast dns rejected",
               static_ip_valid(ip, mask, gw, dns, &why), 0);
 
-    /* FS.DAT v4 round-trip: static config survives serialize/load */
+    /* FS.DAT v5 round-trip: static config survives serialize/load */
     fs_init();
     g_ip_static = 1;
     parse_ipv4("192.168.1.50", g_static_ip);
@@ -126,27 +126,30 @@ int main(void)
     int len = fs_serialize();
     static u8 image[FS_SERIAL_CAP];
     memcpy(image, g_fs_serial, len);
-    check_int("serialized version 4", image[8], 4);
+    check_int("serialized version 5", image[8], 5);
     g_ip_static = 0;
     memset(g_static_ip, 0, 4);
     memset(g_static_gw, 0, 4);
     memset(g_static_dns, 0, 4);
-    check_int("v4 deserialize", fs_deserialize(image, len), 1);
-    check_int("v4 static mode restored", g_ip_static, 1);
-    check_int("v4 ip restored", ip_eq(g_static_ip, 192, 168, 1, 50), 1);
-    check_int("v4 mask restored",
+    check_int("v5 deserialize", fs_deserialize(image, len), 1);
+    check_int("v5 static mode restored", g_ip_static, 1);
+    check_int("v5 ip restored", ip_eq(g_static_ip, 192, 168, 1, 50), 1);
+    check_int("v5 mask restored",
               ip_eq(g_static_mask, 255, 255, 255, 0), 1);
-    check_int("v4 gw restored", ip_eq(g_static_gw, 192, 168, 1, 1), 1);
-    check_int("v4 dns restored", ip_eq(g_static_dns, 1, 1, 1, 1), 1);
+    check_int("v5 gw restored", ip_eq(g_static_gw, 192, 168, 1, 1), 1);
+    check_int("v5 dns restored", ip_eq(g_static_dns, 1, 1, 1, 1), 1);
 
     /* v3 image (no static block) still loads, mode = DHCP.
-     * Header layout: static block is 17 bytes at offset 49. */
+     * Header layout: static block is 17 bytes at offset 49, then the
+     * v5 update-URL block (length byte + URL) at offset 66. */
     static u8 v3[FS_SERIAL_CAP];
+    int url_block = 1 + image[66];
     memcpy(v3, image, 49);
-    memcpy(v3 + 49, image + 66, len - 66);
+    memcpy(v3 + 49, image + 66 + url_block, len - 66 - url_block);
     v3[8] = 3;
     g_ip_static = 1;
-    check_int("v3 deserialize", fs_deserialize(v3, len - 17), 1);
+    check_int("v3 deserialize",
+              fs_deserialize(v3, len - 17 - url_block), 1);
     check_int("v3 mode is dhcp", g_ip_static, 0);
 
     /* Corrupt static block (mode=1, ip=0.0.0.0) falls back to DHCP
@@ -160,8 +163,8 @@ int main(void)
 
     /* Future version is rejected outright. */
     memcpy(bad, image, len);
-    bad[8] = 5;
-    check_int("v5 rejected", fs_deserialize(bad, len), 0);
+    bad[8] = 6;
+    check_int("v6 rejected", fs_deserialize(bad, len), 0);
 
     printf(fails ? "%d FAILURES\n" : "all checks pass\n", fails);
     return fails != 0;
