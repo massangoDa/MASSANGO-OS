@@ -193,6 +193,16 @@ static efi_status EFIAPI mock_open_volume(void *sfs, void **root)
     *root = mock_file_new(v, &v->nodes[0]);
     return 0;
 }
+/* Full GUID match for the 964e5b2x-6459-11d2-8e39-00a0c969723b family
+ * (BlockIO/SimpleFileSystem). Checking data1 alone let a 0x11d3 typo
+ * through, which made every SFS volume invisible on real firmware. */
+static int guid_is(const efi_guid *g, u32 data1)
+{
+    static const u8 tail[8] = {0x8e, 0x39, 0x00, 0xa0,
+                               0xc9, 0x69, 0x72, 0x3b};
+    return g && g->data1 == data1 && g->data2 == 0x6459 &&
+           g->data3 == 0x11d2 && memcmp(g->data4, tail, 8) == 0;
+}
 static efi_status EFIAPI mock_handle_protocol(efi_handle handle,
                                               const efi_guid *guid,
                                               void **iface)
@@ -201,7 +211,7 @@ static efi_status EFIAPI mock_handle_protocol(efi_handle handle,
         *iface = g_loaded_image;
         return 0;
     }
-    if (guid->data1 == 0x964e5b22) {            /* SimpleFileSystem */
+    if (guid_is(guid, 0x964e5b22)) {            /* SimpleFileSystem */
         *iface = ((Vol *)handle)->sfs_vt;
         return 0;
     }
@@ -226,14 +236,14 @@ static efi_status EFIAPI mock_locate_handles(int type,
     }
     if (!guid)
         return EFI_ERR(14);
-    if (guid->data1 == 0x964e5b21) {    /* BlockIO */
+    if (guid_is(guid, 0x964e5b21)) {    /* BlockIO */
         *count = 2;
         *buffer = malloc(sizeof(efi_handle) * 2);
         (*buffer)[0] = &g_block_dummy[0];
         (*buffer)[1] = &g_block_dummy[1];
         return 0;
     }
-    if (guid->data1 != 0x964e5b22)      /* not SimpleFileSystem */
+    if (!guid_is(guid, 0x964e5b22))      /* not SimpleFileSystem */
         return EFI_ERR(14);
     if (g_sfs_hidden && !g_connected)
         return EFI_ERR(14);             /* NOT_FOUND: 0 SFS volumes */
@@ -249,7 +259,7 @@ static efi_status EFIAPI mock_locate_handle(int type,
                                             efi_handle *buffer)
 {
     (void)type; (void)key;
-    if (!guid || guid->data1 != 0x964e5b22 ||
+    if (!guid || !guid_is(guid, 0x964e5b22) ||
         (g_sfs_hidden && !g_connected))
         return EFI_ERR(14);
     u64 need = sizeof(efi_handle) * (u64)g_vol_count;
@@ -276,7 +286,7 @@ static efi_status EFIAPI mock_open_protocol(efi_handle handle,
                                             u32 attrs)
 {
     (void)agent; (void)controller; (void)attrs;
-    if (guid->data1 == 0x964e5b22) {
+    if (guid_is(guid, 0x964e5b22)) {
         for (int i = 0; i < g_vol_count; i++)
             if (handle == (efi_handle)&g_vols[i]) {
                 *iface = g_vols[i].sfs_vt;
