@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.18 - UEFI USB boot image
+MASSANGO OS v1.15.32 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -33,6 +33,12 @@ ls cd pwd mkdir touch cat rm rmdir mv cp echo notepad nano
 help about uname whoami hostname date history clear reboot
 terminal explorer launcher settings lock battery theme calc uptime sync version
 Tab completes commands/files. nano: Ctrl+O save, Ctrl+X exit.
+Keyboard: JIS layout by default. Hankaku/Zenkaku toggles EN / JA
+(romaji -> hiragana, no kanji conversion); the taskbar shows EN or
+the hiragana mark plus pending romaji. Kana/Henkan = JA, Muhenkan
+= EN. Works in shell, notepad/nano, browser address/search/forms,
+launcher search, Explorer filter/rename. "kbd" shows layout/input,
+"kbd us" / "kbd jis" / "kbd ja" / "kbd en" switches.
 Win: launcher. Win+Q: shell. Win+E: explorer. Win+I: settings. Win+L: lock. Win+F: tiling.
 Network: lspci / wifi / ip / dhcp / ping / dns / browser example.com
 Audio: audio / audio vol 0..100 / beep [freq] [ms]
@@ -264,6 +270,213 @@ v1.15.18 notes:
   devices such as the boot USB stick are skipped without
   SET_CONFIGURATION. If it still freezes, the last "usb: ..."
   line on screen names the stage - send a photo.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.19 notes:
+- Browser JS: destructuring now works in declarations
+  (const {a, b: c = 1, ...rest} = obj, const [x, , y] = arr),
+  function/arrow parameters (function f({x}) {}, ([m,n]) => m*n),
+  and bare assignment ([a,b] = [b,a] swap, ({a} = obj)).
+  Rename, defaults, quoted/computed keys, ...rest, string and
+  length destructuring included. Nested patterns take their
+  default because nested values flatten in this engine.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.20 notes:
+- Japanese keyboard + input (mass request): JIS layout is now the
+  default (2=" 6=& 7=' 8=( 9=) ^~ @` [{ ;+ :* ]} and the ro/yen
+  backslash keys), Hankaku/Zenkaku toggles romaji->hiragana IME
+  with an EN / hiragana indicator + pending romaji in the taskbar.
+  Sokuon (gakkou), n/nn (kanji, kin'youbi), small kana (xya/lya),
+  long vowel (ra-men), and Japanese punctuation (,. ->、。) work.
+  No kanji conversion. Navigation screens (Settings, Explorer and
+  browser when not typing) keep j/k/q shortcuts even in JA mode.
+  "kbd us" restores the US layout if needed.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.21 notes:
+- Browser: centered page containers now work. A block with
+  max-width (or width) plus margin: 0 auto / margin-left+right
+  auto (Tailwind max-w-* + mx-auto included) is shifted to the
+  center of the text column and its text wraps inside the box
+  instead of running full width. Nested containers center
+  within their parent. max-width:100% and margin auto alone
+  change nothing, as before.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.22 notes:
+- Browser: flex rows now lay out sideways. A display:flex (or
+  inline-flex) container puts its direct block children on one
+  shared line joined by gap-sized spaces (nav menus, toolbars,
+  card rows) instead of stacking them vertically; the line
+  wraps as usual. flex-direction:column keeps stacking,
+  justify-content center/flex-end aligns the row, and a later
+  display:block turns it back off. Flex list items and
+  list-style:none items get no bullet. Nested blocks inside a
+  flex child still break lines normally, and
+  justify-content:space-between is not distributed yet.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.23 notes:
+- Browser: CSS grid now lays out in rows. A display:grid
+  container with grid-template-columns (repeat(3, 1fr),
+  1fr 1fr, minmax lists, repeat(auto-fit, minmax(240px, 1fr))
+  estimated against the text column, grid-template shorthand)
+  puts its direct block children side by side, breaking to a
+  new line every column count, joined by gap-sized spaces.
+  Bare display:grid and 1-column grids keep stacking, and a
+  later display:block turns it back off. Card grids should
+  now read as rows of cards instead of one tall stack.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.24 notes:
+- Browser JS: optional chaining and nullish coalescing.
+  o?.a, o?.a.b, s?.method(), a?.[i], f?.(), f()?.x all
+  short-circuit to undefined on a null/undefined/missing base
+  (call arguments are not evaluated), and a ?? b falls back
+  only for null/undefined, so 0 ?? x and false ?? x keep the
+  left side. Modern framework code (Nuxt/Vue bundles) uses
+  these everywhere, so more inline scripts should now run
+  instead of stopping at the first ?. or ??.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.25 notes:
+- Browser JS: logical assignment. a ??= b assigns only when a
+  is null/undefined (0 and false are kept), a ||= b only when
+  a is falsy, a &&= b only when a is truthy. Works for plain
+  variables, object properties (o.prop ??= x) and indexes
+  (a[i] ||= x, o['k'] &&= x), and the right side is not
+  evaluated when no assignment happens, so defaults like
+  opts.timeout ??= 3000 in framework code now behave.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.26 notes:
+- Browser JS: bitwise and exponent operators. & | ^ ~ << >>
+  >>> with real JS 32-bit semantics (truncation, wraparound,
+  shift counts masked to 5 bits, -1 >>> 0 = 4294967295), so
+  hash idioms like ((h << 5) - h + c) | 0 now compute
+  correctly instead of stopping the script. ** is
+  right-associative (2 ** 3 ** 2 = 512), Math.pow and
+  Math.sqrt are in, and compound forms &= |= ^= <<= >>=
+  >>>= **= work for variables and object properties.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.27 notes:
+- Browser JS: switch statements and break/continue. switch uses
+  strict equality (switch('1') does not match case 1), case
+  expressions evaluate in order until the first match, grouped
+  cases (case 1: case 2:) and fallthrough work, default may sit
+  anywhere, and break ends only the switch while continue still
+  targets the enclosing loop. break/continue in for/while loops
+  also work now (continue runs the for step), including nested
+  loops. Labels are ignored.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.28 notes:
+- Browser JS: do-while loops and try/catch/finally with throw.
+  do { ... } while (cond) runs the body once before testing,
+  with break/continue. try/catch catches thrown values of any
+  type (throw 'x', throw 42, throw {code:7}, throw new
+  Error('x') with e.name/e.message), catch may omit its binding
+  or destructure it, rethrow and throwing across function calls
+  work, and finally always runs -- including on return, break
+  and continue -- with a throw/return inside finally overriding
+  the pending one. An uncaught throw stops the script.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.30 notes:
+- Browser JS: classes. class declarations and expressions,
+  constructor, methods, get/set accessors, instance fields
+  (x = 1;), static fields/methods/blocks, extends with super()
+  and super.method(), and instanceof all work; object-literal
+  method shorthand ({ m() { ... } }) and literal get/set too.
+  `this` mutations write back to the receiver variable, so
+  counter.inc() style code behaves. Known limits: mutations
+  through an alias variable and an arrow function's lexical
+  `this` are not tracked, and #private names read as plain
+  names.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.31 notes:
+- Browser tables read properly now: <caption> shows as a centered
+  bold title, empty cells keep their column (an empty first or
+  middle cell no longer collapses the row), colspan spans show
+  their extra columns, and a header row (<thead>, or a first row
+  of all <th>) gets a rule underneath it. Nested tables keep
+  their own row state. rowspan is not tracked yet.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.32 notes:
+- Browser tables: rowspan works now. A cell spanning several
+  rows keeps its column as an empty cell in the rows below, so
+  the cells after it no longer shift left. colspan+rowspan
+  together, rowspan=0 (to the end of the row group), and
+  clipping at </thead>/</tbody> boundaries are handled.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).
