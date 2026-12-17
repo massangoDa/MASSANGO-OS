@@ -5490,7 +5490,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.39)\r\n"
+                   "MASSANGO-Browser/1.15.40)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -7066,7 +7066,9 @@ static void browser_log_line(const char *text)
 {
     if (g_browser_log_count < 10)
         copy_bounded(g_browser_log[g_browser_log_count++], 160, text);
-    print_line(text);
+#ifndef MASSANGO_HOST_TEST
+    print_line(text);           /* host tests have no console */
+#endif
 }
 static void page_line_begin(int kind)
 {
@@ -9780,6 +9782,17 @@ static int g_js_anon_seq;
 static int g_js_func_count;
 static char g_js_write[8192];
 static int g_js_write_len;
+/* Deferred callbacks (DOMContentLoaded / load / onload /
+ * setTimeout / setInterval): SPA shells render from these, so
+ * they are queued during parsing and run once the page is parsed.
+ * Each entry is the callback expression source, or \x01 + code
+ * for setTimeout("code", ...). */
+#define JS_DEFER_MAX 16
+static char g_js_defer[JS_DEFER_MAX][1024];
+static int g_js_defer_count;
+static int g_js_error_count;    /* uncaught throws this page */
+static char g_js_last_error[160];
+static int g_js_ext_count;      /* external <script src> skipped */
 static int g_js_budget;         /* statements left this page */
 static int g_js_call_depth;
 static int g_js_returning;
@@ -14007,8 +14020,10 @@ static void js_parse_cmp(js_parser *ps, char *out, int cap)
             int n = slen(ops[i]);
             int match = 1;
             for (int j = 0; j < n; j++)
-                if (ps->p[j] != ops[i][j])
+                if (ps->p[j] != ops[i][j]) {
                     match = 0;
+                    break;      /* do not read past the NUL */
+                }
             if (match) {
                 op = ops[i];
                 ps->p += n;
@@ -14248,6 +14263,81 @@ static int js_word_at(const char *p, const char *end, const char *word)
             return 0;
     return p + n >= end || !js_is_ident(p[n]);
 }
+/* Extract the idx-th top-level argument of a call whose '(' is at
+ * open; returns 1 when present. */
+static int js_call_arg(const char *open, int idx, char *out, int cap)
+{
+    const char *p = open + 1;
+    for (int a = 0;; a++) {
+        while (js_is_space(*p))
+            p++;
+        const char *q = p;
+        int depth = 0;
+        char quote = 0;
+        for (; *q; q++) {
+            char c = *q;
+            if (quote) {
+                if (c == quote && q[-1] != '\\')
+                    quote = 0;
+                continue;
+            }
+            if (c == '\'' || c == '"' || c == '`')
+                quote = c;
+            else if (c == '(' || c == '[' || c == '{')
+                depth++;
+            else if (c == ')' || c == ']' || c == '}') {
+                if (depth == 0)
+                    break;
+                depth--;
+            } else if (c == ',' && depth == 0)
+                break;
+        }
+        if (a == idx) {
+            int n = (int)(q - p);
+            while (n > 0 && js_is_space(p[n - 1]))
+                n--;
+            if (n >= cap)
+                n = cap - 1;
+            for (int i = 0; i < n; i++)
+                out[i] = p[i];
+            out[n] = 0;
+            return n > 0;
+        }
+        if (*q != ',')
+            return 0;
+        p = q + 1;
+    }
+}
+static void js_defer_add(const char *expr)
+{
+    while (js_is_space(*expr))
+        expr++;
+    if (!expr[0] || g_js_defer_count >= JS_DEFER_MAX)
+        return;
+    copy_bounded(g_js_defer[g_js_defer_count++], 1024, expr);
+}
+/* Queue a setTimeout/setInterval callback: a function value, or
+ * a quoted code string stored behind a \x01 marker. */
+static void js_defer_timer(const char *cb)
+{
+    while (js_is_space(*cb))
+        cb++;
+    if ((*cb == '\'' || *cb == '"') && g_js_defer_count < JS_DEFER_MAX) {
+        char *dst = g_js_defer[g_js_defer_count];
+        int oi = 0;
+        dst[oi++] = 1;
+        for (const char *p = cb + 1; *p && *p != *cb && oi < 1022; p++) {
+            if (*p == '\\' && p[1])
+                p++;
+            dst[oi++] = *p;
+        }
+        dst[oi] = 0;
+        if (oi > 1)
+            g_js_defer_count++;
+        return;
+    }
+    js_defer_add(cb);
+}
 /* Execute one simple statement (no if/for/while/function header). */
 static void js_exec_stmt(char *st, const char *base_url)
 {
@@ -14469,6 +14559,70 @@ static void js_exec_stmt(char *st, const char *base_url)
             js_eval(eq + 1, val, sizeof(val), base_url);
             if (val[0])
                 page_add_wrapped(val, 0, "");
+        }
+        return;
+    }
+    /* Deferred rendering hooks: queue the callback to run after
+     * the page is parsed (see js_run_deferred). Other event types
+     * (click, ...) never fire in the document browser. */
+    {
+        const char *open = NULL;
+        int kind = 0;           /* 1 = addEventListener, 2 = timer */
+        if (starts(st, "document.addEventListener(") ||
+            starts(st, "window.addEventListener(") ||
+            starts(st, "addEventListener("))
+            kind = 1;
+        else if (starts(st, "setTimeout(") ||
+                 starts(st, "window.setTimeout(") ||
+                 starts(st, "setInterval(") ||
+                 starts(st, "window.setInterval("))
+            kind = 2;           /* interval runs once, after parse */
+        if (kind) {
+            open = st;
+            while (*open != '(')
+                open++;
+            char arg[1024];
+            if (kind == 2) {
+                if (js_call_arg(open, 0, arg, sizeof(arg)))
+                    js_defer_timer(arg);
+            } else if (js_call_arg(open, 0, arg, sizeof(arg))) {
+                /* event name: strip the quotes */
+                char ev[48];
+                int oi = 0;
+                for (int i = 0; arg[i] && oi < 47; i++)
+                    if (arg[i] != '\'' && arg[i] != '"' &&
+                        arg[i] != '`')
+                        ev[oi++] = arg[i];
+                ev[oi] = 0;
+                if ((seq(ev, "DOMContentLoaded") || seq(ev, "load") ||
+                     seq(ev, "readystatechange")) &&
+                    js_call_arg(open, 1, arg, sizeof(arg)))
+                    js_defer_add(arg);
+            }
+            return;
+        }
+        if (starts(st, "window.onload") ||
+            starts(st, "document.onload") ||
+            (starts(st, "onload") && !js_is_ident(st[6]))) {
+            const char *eq = st;
+            while (*eq && *eq != '=')
+                eq++;
+            if (*eq == '=' && eq[1] != '=' && eq[1] != '>')
+                js_defer_add(eq + 1);
+            return;
+        }
+    }
+    if (starts(st, "console.error(") || starts(st, "console.warn(")) {
+        const char *open = st;
+        while (*open != '(')
+            open++;
+        char arg[512];
+        if (js_call_arg(open, 0, arg, sizeof(arg))) {
+            js_eval(arg, val, sizeof(val), base_url);
+            char line[160];
+            copy_bounded(line, sizeof(line), "console: ");
+            append_bounded(line, sizeof(line), val);
+            browser_log_line(line);
         }
         return;
     }
@@ -16310,6 +16464,26 @@ static void js_exec_range(const char *p, const char *end,
         }
     }
 }
+static void parse_html_page(const char *html, const char *base_url_in,
+                            int depth, int append);
+/* Record an uncaught throw so a blank JS shell can say why. */
+static void js_note_error(void)
+{
+    g_js_error_count++;
+    int oi = 0;
+    for (int i = 0; g_js_throw_val[i] && oi < 150; i++) {
+        unsigned char c = (unsigned char)g_js_throw_val[i];
+        g_js_last_error[oi++] = c < 32 ? ' ' : (char)c;
+    }
+    g_js_last_error[oi] = 0;
+    if (!g_js_last_error[0])
+        copy_bounded(g_js_last_error, sizeof(g_js_last_error),
+                     "(no message)");
+    char line[160];
+    copy_bounded(line, sizeof(line), "js error: ");
+    append_bounded(line, sizeof(line), g_js_last_error);
+    browser_log_line(line);
+}
 static void js_run(const char *script, const char *base_url)
 {
     if (g_js_budget <= 0)
@@ -16318,9 +16492,59 @@ static void js_run(const char *script, const char *base_url)
     g_js_flow = 0;
     g_js_throwing = 0;
     js_exec_range(script, script + slen(script), base_url);
+    if (g_js_throwing)
+        js_note_error();
     g_js_returning = 0;
     g_js_flow = 0;
     g_js_throwing = 0;
+}
+/* Run queued DOMContentLoaded/load/timer callbacks after parsing;
+ * their document.write output is parsed and appended to the page,
+ * and getElementById text assignment appends a line as usual.
+ * Callbacks may queue more timers: drain a few rounds. */
+static void js_run_deferred(const char *base_url)
+{
+    for (int round = 0; round < 4 && g_js_defer_count > 0; round++) {
+        static char queue[JS_DEFER_MAX][1024];
+        int n = g_js_defer_count;
+        for (int i = 0; i < n; i++)
+            copy_bounded(queue[i], 1024, g_js_defer[i]);
+        g_js_defer_count = 0;
+        for (int i = 0; i < n; i++) {
+            g_js_write_len = 0;
+            g_js_write[0] = 0;
+            if (g_js_budget < 2000)
+                g_js_budget = 20000;
+            if (queue[i][0] == 1) {
+                js_run(queue[i] + 1, base_url);
+            } else {
+                char enc[512];
+                int is_num = 0, is_arr = 0;
+                js_eval_full(queue[i], enc, sizeof(enc), base_url,
+                             &is_num, &is_arr);
+                const char *fn = enc[0] == JS_FN_MARK ? enc + 1
+                                 : queue[i];
+                char args[4][256];
+                int anum[4] = {0, 0, 0, 0};
+                int aarr[4] = {0, 0, 0, 0};
+                char out[512];
+                int onum = 0, oarr = 0;
+                g_js_throwing = 0;
+                js_call(fn, args, anum, aarr, 0, out, sizeof(out),
+                        &onum, &oarr, base_url);
+                if (g_js_throwing) {
+                    js_note_error();
+                    g_js_throwing = 0;
+                }
+            }
+            if (g_js_write_len > 0) {
+                static char written[8192];
+                copy_bounded(written, sizeof(written), g_js_write);
+                parse_html_page(written, base_url, 1, 1);
+            }
+        }
+    }
+    g_js_defer_count = 0;
 }
 
 /* --- HTML parser: block/inline layout with CSS/JS subset -------------- */
@@ -16512,6 +16736,10 @@ static void parse_html_page(const char *html, const char *base_url_in,
         g_js_class_count = 0;
         g_js_ctx_class[0] = 0;
         g_js_budget = 20000;
+        g_js_defer_count = 0;
+        g_js_error_count = 0;
+        g_js_last_error[0] = 0;
+        g_js_ext_count = 0;
         g_js_redirect[0] = 0;
         g_meta_refresh[0] = 0;
         g_form_action[0] = 0;
@@ -17047,6 +17275,8 @@ static void parse_html_page(const char *html, const char *base_url_in,
                 if (!IN_TAG("noscript")) {
                     if (seq(tag, "style")) {
                         parse_css(raw);
+                    } else if (depth < 3 && src[0]) {
+                        g_js_ext_count++;
                     } else if (depth < 3 && !src[0]) {
                         /* Inline JS only: fetching external frameworks
                          * to run a subset interpreter on them costs
@@ -17908,6 +18138,30 @@ static void parse_html_page(const char *html, const char *base_url_in,
         btn_pending = -1;
     } else {
         FLUSH_PARA(0);
+    }
+    if (depth == 0 && !append) {
+        /* DOMContentLoaded / load / timer callbacks render here */
+        js_run_deferred(base_url);
+        /* A near-blank page that needed JS says why, instead of
+         * silently showing an empty shell (Discord-class SPAs). */
+        if (g_page_count <= 2 &&
+            (g_js_error_count > 0 || g_js_ext_count > 0)) {
+            char line[256];
+            if (g_js_error_count > 0) {
+                copy_bounded(line, sizeof(line),
+                             "JSエラーで止まっています: ");
+                append_bounded(line, sizeof(line), g_js_last_error);
+                page_add_wrapped(line, 9, "");
+            }
+            if (g_js_ext_count > 0) {
+                copy_bounded(line, sizeof(line), "外部JS ");
+                fmt_num(line, sizeof(line), g_js_ext_count);
+                append_bounded(line, sizeof(line),
+                               "件は未実行です。JSで描画するサイト"
+                               "（Discord等）はまだ表示できません。");
+                page_add_wrapped(line, 9, "");
+            }
+        }
     }
     #undef FINALIZE_OPTION
     #undef CLOSE_SELECT
@@ -21801,7 +22055,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.39"
+#define MASSANGO_VERSION "1.15.40"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -23225,7 +23479,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.39 x86_64 uefi");
+        print_line("MASSANGO 1.15.40 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -23703,7 +23957,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.39 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.40 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -27807,7 +28061,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.39 - Powered by MASSANGO - built from scratch");
+                            "v1.15.40 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -29643,7 +29897,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.39  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.40  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
