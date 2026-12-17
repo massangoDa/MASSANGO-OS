@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.37 - UEFI USB boot image
+MASSANGO OS v1.15.38 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -543,6 +543,26 @@ v1.15.37 notes:
   that tab, and closing the last tab closes the browser.
 - Opening the Browser from the dock or desktop icon no longer also
   opens the shell window behind it.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.38 notes:
+- Browser Japanese mojibake fixed: charset detection used to scan
+  the whole page for words like "shift"/"euc", so UTF-8 pages
+  containing those words were misread as Shift_JIS/EUC-JP and all
+  Japanese text garbled. Now only the declared charset value
+  (Content-Type header, then <meta>) decides; undeclared pages are
+  sniffed as SJIS vs EUC-JP vs ISO-2022-JP. The browser log shows
+  the detected charset ("charset: ..." line).
+- Win + left-drag moves the shell window from anywhere on it, not
+  just the titlebar. Dragging a tiled or maximized window this way
+  un-tiles/un-maximizes it into a floating window under the cursor.
+  (Explorer/Settings/Browser windows are still fixed-position;
+  Win+drag for those is a later step.)
 - v1.15.18 storage/usbmouse diagnostics are still in: if
   `storage` still says RAM only, or `usbmouse` still freezes,
   send a photo of the output / last "usb: ..." line.
