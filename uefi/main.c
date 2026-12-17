@@ -3451,7 +3451,8 @@ static void draw_shell_static(void)
         char line[64];
         int ly = 110;
         const char *items[5] = {"AT-X Splitter", "SotoMi", "MASSANGO OS",
-                                "Win+F  free window", "Win+right-drag  split"};
+                                "Win+F  free window",
+                                "Win+drag  move / right-drag  split"};
         for (int i = 0; i < 5; i++) {
             draw_text_clipped(sx2 + 20, ly, sw2 - 40, COL_DIM, items[i]);
             ly += 34;
@@ -5473,7 +5474,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.37)\r\n"
+                   "MASSANGO-Browser/1.15.38)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -17986,60 +17987,141 @@ static void convert_to_utf8(const char *in, int kind, char *out, int cap)
     }
     out[oi] = 0;
 }
+/* Classify one declared charset value. Only the value token itself
+ * is examined (up to the first delimiter): scanning past it used to
+ * find words like "shift" or "euc" anywhere later in the page and
+ * misdetect UTF-8 pages as Shift_JIS/EUC-JP, garbling all Japanese
+ * text (mojibake). Returns 1 SJIS, 2 EUC-JP, 3 ISO-2022-JP, 0 other
+ * (UTF-8 and anything unknown: no conversion). */
 static int charset_kind(const char *name)
 {
-    if (!name || !name[0])
+    if (!name)
         return 0;
-    for (const char *p = name; *p; p++) {
-        if (ci_starts(p, "shift") || ci_starts(p, "sjis") ||
-            ci_starts(p, "s_jis") || ci_starts(p, "windows-31j") ||
-            ci_starts(p, "cp932"))
-            return 1;
-        if (ci_starts(p, "euc"))
-            return 2;
-        if (ci_starts(p, "iso-2022"))
-            return 3;
+    while (*name == ' ' || *name == '\t' || *name == '"' ||
+           *name == '\'')
+        name++;
+    const char *end = name;
+    while ((*end >= 'a' && *end <= 'z') ||
+           (*end >= 'A' && *end <= 'Z') ||
+           (*end >= '0' && *end <= '9') || *end == '-' ||
+           *end == '_' || *end == '.')
+        end++;
+    static const struct { const char *pat; int kind; } pats[] = {
+        { "utf", 0 }, { "iso-2022", 3 }, { "shift", 1 },
+        { "sjis", 1 }, { "s_jis", 1 }, { "windows-31j", 1 },
+        { "cp932", 1 }, { "euc", 2 }, { NULL, 0 }
+    };
+    for (int i = 0; pats[i].pat; i++) {
+        int plen = slen(pats[i].pat);
+        for (const char *p = name; p + plen <= end; p++)
+            if (ci_starts(p, pats[i].pat))
+                return pats[i].kind;
     }
     return 0;
 }
 static int detect_charset(const char *headers, const char *body)
 {
-    for (const char *p = headers; *p && p < body; p++)
-        if (ci_starts(p, "charset="))
-            return charset_kind(p + 8);
-    for (int i = 0; body[i] && i < 2048; i++)
-        if (ci_starts(body + i, "charset")) {
-            const char *p = body + i + 7;
-            while (*p == ' ' || *p == '=' || *p == '"' || *p == '\'')
-                p++;
-            int k = charset_kind(p);
-            if (k)
-                return k;
+    /* UTF-8 BOM wins over everything. */
+    if ((unsigned char)body[0] == 0xef &&
+        (unsigned char)body[1] == 0xbb &&
+        (unsigned char)body[2] == 0xbf)
+        return 0;
+    /* 1. Transport layer: charset= on the Content-Type header line
+     * only (not in any other header, not in the body). A declared
+     * UTF-8 returns 0 here and is final. */
+    for (const char *line = headers; line < body; ) {
+        const char *eol = line;
+        while (eol < body && *eol != '\n')
+            eol++;
+        if (ci_starts(line, "Content-Type:")) {
+            for (const char *p = line; p + 8 <= eol; p++)
+                if (ci_starts(p, "charset="))
+                    return charset_kind(p + 8);
         }
-    /* Undeclared: many invalid UTF-8 sequences but plausible SJIS
-     * pairs means an old Japanese page. */
-    int invalid = 0, sjis_pairs = 0;
-    const unsigned char *p = (const unsigned char *)body;
-    for (int i = 0; p[i] && i < 8192; i++) {
-        if (p[i] < 0x80)
+        line = eol + 1;
+    }
+    /* 2. <meta charset=...> / http-equiv Content-Type, in the first
+     * 4KB. Only inside a meta tag: a JS string mentioning charset
+     * is not a declaration. */
+    for (int i = 0; body[i] && i < 4096; i++) {
+        if (!ci_starts(body + i, "<meta"))
             continue;
+        char after = body[i + 5];
+        if (after != ' ' && after != '\t' && after != '\r' &&
+            after != '\n' && after != '/' && after != '>')
+            continue;
+        int tag_end = i + 5;
+        while (body[tag_end] && body[tag_end] != '>' &&
+               tag_end < i + 512)
+            tag_end++;
+        for (int j = i + 5; j + 7 <= tag_end; j++) {
+            if (!ci_starts(body + j, "charset"))
+                continue;
+            const char *p = body + j + 7;
+            while (*p == ' ' || *p == '\t' || *p == '=' ||
+                   *p == '"' || *p == '\'')
+                p++;
+            if (p < body + tag_end)
+                return charset_kind(p);
+        }
+        i = tag_end;
+    }
+    /* 3. Undeclared: sniff. ISO-2022-JP escape sequences are
+     * unambiguous. Otherwise score plausible SJIS vs EUC-JP pairs
+     * against valid UTF-8 sequences; a page that is mostly valid
+     * UTF-8 stays UTF-8 even with a few stray bytes. */
+    const unsigned char *p = (const unsigned char *)body;
+    for (int i = 0; p[i] && i < 8192; i++)
+        if (p[i] == 0x1b && p[i + 1] == '$' &&
+            (p[i + 2] == 'B' || p[i + 2] == '@'))
+            return 3;
+    int invalid = 0, valid_utf8 = 0, sjis = 0, euc = 0;
+    for (int i = 0; p[i] && i < 8192; ) {
+        unsigned char c = p[i], d = p[i + 1];
+        if (c < 0x80) { i++; continue; }
         int cp;
         int n = utf8_decode((const char *)p + i, &cp);
-        int valid = n > 1;
+        int valid = n > 1 && c >= 0xc2;  /* reject overlong C0/C1 */
         for (int b = 1; b < n; b++)
             if ((p[i + b] & 0xc0) != 0x80)
                 valid = 0;
+        if (valid && ((c == 0xe0 && d < 0xa0) ||
+                      (c == 0xed && d >= 0xa0) ||
+                      (c == 0xf0 && d < 0x90) ||
+                      (c == 0xf4 && d >= 0x90) || c > 0xf4))
+            valid = 0;
         if (valid) {
-            i += n - 1;
+            valid_utf8++;
+            i += n;
+            continue;
+        }
+        invalid++;
+        if (c == 0x8e && d >= 0xa1 && d <= 0xdf) {
+            euc += 2; i += 2;           /* EUC halfwidth kana */
+        } else if (c == 0x8f && d >= 0xa1 && d <= 0xfe &&
+                   p[i + 2] >= 0xa1 && p[i + 2] <= 0xfe) {
+            euc += 2; i += 3;           /* EUC JIS X 0212 */
+        } else if (c >= 0x81 && c <= 0x9f &&
+                   ((d >= 0x40 && d <= 0x7e) ||
+                    (d >= 0x80 && d <= 0xfc))) {
+            sjis += 2; i += 2;          /* SJIS-only lead range */
+        } else if (c >= 0xa1 && c <= 0xdf && d >= 0xa1 && d <= 0xfe) {
+            euc += 2; i += 2;          /* EUC lead; SJIS would be
+                                           a lone halfwidth kana */
+        } else if (c >= 0xe0 && c <= 0xfc &&
+                   ((d >= 0x40 && d <= 0x7e) ||
+                    (d >= 0x80 && d <= 0xa0))) {
+            sjis += 2; i += 2;          /* trail too low for EUC */
+        } else if (c >= 0xe0 && c <= 0xfe && d >= 0xa1 && d <= 0xfe) {
+            sjis++; euc++; i += 2;      /* fits both encodings */
+        } else if (c >= 0xa1 && c <= 0xdf) {
+            sjis++; i++;                /* lone halfwidth kana */
         } else {
-            invalid++;
-            if (p[i] >= 0x81 && p[i] <= 0xfc && p[i + 1] >= 0x40 &&
-                p[i + 1] <= 0xfc)
-                sjis_pairs++;
+            i++;
         }
     }
-    if (invalid > 8 && sjis_pairs > invalid / 2)
-        return 1;
+    if (invalid > 8 && valid_utf8 <= invalid && sjis + euc > 4)
+        return euc > sjis ? 2 : 1;
     return 0;
 }
 static void browser_message_page(const char *title, const char *heading,
@@ -18234,10 +18316,20 @@ static int browser_fetch(const char *url_in, const char *post_body_in,
         }
         static char html_copy[2097152];
         int kind = detect_charset(g_http_buf, body);
+        browser_log_line(kind == 1 ? "charset: Shift_JIS -> UTF-8"
+                         : kind == 2 ? "charset: EUC-JP -> UTF-8"
+                         : kind == 3 ? "charset: ISO-2022-JP -> UTF-8"
+                                     : "charset: UTF-8 (no conversion)");
         if (kind) {
             convert_to_utf8(body, kind, html_copy, sizeof(html_copy));
         } else {
-            copy_bounded(html_copy, sizeof(html_copy), body);
+            /* skip a UTF-8 BOM so it does not render as a glyph */
+            const char *src = body;
+            if ((unsigned char)src[0] == 0xef &&
+                (unsigned char)src[1] == 0xbb &&
+                (unsigned char)src[2] == 0xbf)
+                src += 3;
+            copy_bounded(html_copy, sizeof(html_copy), src);
         }
         int is_html = !content_type[0] ||
                       ci_starts(content_type, "text/html") ||
@@ -21693,7 +21785,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.37"
+#define MASSANGO_VERSION "1.15.38"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -23117,7 +23209,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.37 x86_64 uefi");
+        print_line("MASSANGO 1.15.38 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -23595,7 +23687,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.37 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.38 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -24672,6 +24764,56 @@ static void input_reset_buttons(void)
     g_press_right_active = 0;
     g_drag_mode = 0;
 }
+/* Left press on the shell window: plain press drags by the titlebar
+ * (free window only); Win+left-press drags from anywhere on the
+ * window (mass request), un-tiling / un-maximizing it into a
+ * floating window under the cursor like Hyprland. Returns 1 when a
+ * move drag started, 2 when it also changed layout (caller redraws),
+ * 0 when this press is not a drag. */
+static int shell_drag_press(int super, int dx, int dy, int app_open)
+{
+    if (!g_shell_open || g_editor_open || app_open || g_popup ||
+        g_lock_open)
+        return 0;
+    if (dx < g_win_x || dx >= g_win_x + g_win_w ||
+        dy < g_win_y || dy >= g_win_y + g_win_h)
+        return 0;
+    if (window_control_at(g_win_x, g_win_y, g_win_w, dx, dy) >= 0)
+        return 0;               /* caption buttons stay clickable */
+    int titlebar = dy < g_win_y + 30;
+    if (!super && (g_tiling || g_win_max || !titlebar))
+        return 0;
+    int layout_changed = 0;
+    if (super) {
+        g_ps2_super_used = 1;   /* releasing Win must not open
+                                   the launcher after a drag */
+        if (g_win_max) {
+            int nw = g_free_valid ? g_free_w : 920;
+            int nh = g_free_valid ? g_free_h : 520;
+            int off_x = (dx - g_win_x) * nw / g_win_w;
+            int off_y = (dy - g_win_y) * nh / g_win_h;
+            g_win_w = nw;
+            g_win_h = nh;
+            g_win_x = dx - off_x;
+            g_win_y = dy - off_y;
+            if (g_win_x < 0) g_win_x = 0;
+            if (g_win_y < 40) g_win_y = 40;
+            if (g_win_x + g_win_w > 1280) g_win_x = 1280 - g_win_w;
+            if (g_win_y + g_win_h > 672) g_win_y = 672 - g_win_h;
+            g_win_max = 0;
+            g_tiling = 0;
+            layout_changed = 1;
+        } else if (g_tiling) {
+            g_tiling = 0;       /* keep geometry, now floating */
+            layout_changed = 1;
+        }
+    }
+    g_drag_mode = 1;
+    g_drag_off_x = dx - g_win_x;
+    g_drag_off_y = dy - g_win_y;
+    g_last_drag_draw = 0;
+    return layout_changed ? 2 : 1;
+}
 static void mouse_poll(void)
 {
     if (!g_graphics)
@@ -25008,24 +25150,17 @@ static void mouse_poll(void)
             g_press_left_active = 0;
         }
 
-        /* Left press: record it, maybe start a titlebar drag. The
-         * click itself fires on release. */
+        /* Left press: record it, maybe start a window drag
+         * (titlebar, or anywhere with Win held). The click itself
+         * fires on release; a drag suppresses it. */
         if (left && !g_mouse_left && !g_slider_drag) {
             g_press_left_active = 1;
             g_press_left_x = dx;
             g_press_left_y = dy;
             g_press_left_tsc = now;
             g_press_left_context = input_context();
-            if (!g_tiling && !g_win_max && g_shell_open &&
-                !g_editor_open && !app_open && !g_popup && !g_lock_open &&
-                dx >= g_win_x && dx < g_win_x + g_win_w &&
-                dy >= g_win_y && dy < g_win_y + 30 &&
-                window_control_at(g_win_x, g_win_y, g_win_w, dx, dy) < 0) {
-                g_drag_mode = 1;
-                g_drag_off_x = dx - g_win_x;
-                g_drag_off_y = dy - g_win_y;
-                g_last_drag_draw = 0;
-            }
+            if (shell_drag_press(g_ps2_super, dx, dy, app_open) == 2)
+                redraw_shell_full();
         }
         if (g_drag_mode == 1 && left) {
             int nx = dx - g_drag_off_x;
@@ -25890,8 +26025,8 @@ static void handle_super_shortcut(u16 ch)
             }
         }
         draw_shell_static();
-        print_line(g_tiling ? "tiling: on (Win+right-drag adjusts split, Win+F free)"
-                            : "free window: drag titlebar, Win+right-drag resize");
+        print_line(g_tiling ? "tiling: on (Win+drag moves window, Win+right-drag split)"
+                            : "free window: Win+drag moves, Win+right-drag resize");
         render_shell_content(g_input);
     } else if (ch == 'i') {
         execute("settings");
@@ -27640,7 +27775,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.37 - Powered by MASSANGO - built from scratch");
+                            "v1.15.38 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -29474,7 +29609,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.37  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.38  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
