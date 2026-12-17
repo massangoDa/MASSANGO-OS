@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.17 - UEFI USB boot image
+MASSANGO OS v1.15.18 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -227,7 +227,7 @@ v1.15.15 notes:
   currently running version must fetch this one first; if its
   settings were RAM-only, set the update URL once more if needed.
 
-v1.15.17 notes:
+v1.15.16 notes:
 - Browser JavaScript default and rest parameters now run:
   function f(a, b = 10), (a = 5) => a, and function f(...rest)
   collecting extra arguments into an array (up to 8 arguments
@@ -245,6 +245,25 @@ v1.15.17 notes:
 - `storage` now shows the save path in use and the EFI error code
   for each location tried. If it still says RAM only, send a photo
   of the `storage` output.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.18 notes:
+- Storage fix attempt for "RAM only / no SimpleFileSystem volumes":
+  if SFS enumeration finds nothing, the OS now ConnectControllers
+  the BlockIO handles (binding the firmware FAT driver) and
+  rescans, tries LocateHandle and OpenProtocol fallbacks, and can
+  use the boot device directly. `storage` prints diag lines
+  (sfs-locate error, handle counts, boot-device SFS errors,
+  connect result) - if it still says RAM only, send a photo of
+  the full `storage` output.
+- usbmouse freeze diagnostics: every stage (ownership, halt,
+  reset, rings, start, per-port reset/enable/class) is now drawn
+  to the screen immediately before the risky step, and non-HID
+  devices such as the boot USB stick are skipped without
+  SET_CONFIGURATION. If it still freezes, the last "usb: ..."
+  line on screen names the stage - send a photo.
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).

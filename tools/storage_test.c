@@ -42,6 +42,11 @@ static char g_loaded_image[64];
 static char g_bs[512];
 static efi_system_table g_mock_st;
 static int fails;
+static int g_sfs_hidden;        /* SFS invisible until ConnectController */
+static int g_connected;
+static int g_connect_noop;      /* connect does not reveal SFS */
+static int g_connect_calls;
+static int g_block_dummy[2];
 
 static void check(const char *label, int ok)
 {
@@ -207,11 +212,85 @@ static efi_status EFIAPI mock_locate_handles(int type,
                                              void *key, u64 *count,
                                              efi_handle **buffer)
 {
-    (void)type; (void)guid; (void)key;
+    (void)key;
+    *count = 0;
+    *buffer = NULL;
+    if (type == 0) {                    /* AllHandles */
+        *count = (u64)g_vol_count + 2;
+        *buffer = malloc(sizeof(efi_handle) * *count);
+        for (int i = 0; i < g_vol_count; i++)
+            (*buffer)[i] = &g_vols[i];
+        (*buffer)[g_vol_count] = &g_block_dummy[0];
+        (*buffer)[g_vol_count + 1] = &g_block_dummy[1];
+        return 0;
+    }
+    if (!guid)
+        return EFI_ERR(14);
+    if (guid->data1 == 0x964e5b21) {    /* BlockIO */
+        *count = 2;
+        *buffer = malloc(sizeof(efi_handle) * 2);
+        (*buffer)[0] = &g_block_dummy[0];
+        (*buffer)[1] = &g_block_dummy[1];
+        return 0;
+    }
+    if (guid->data1 != 0x964e5b22)      /* not SimpleFileSystem */
+        return EFI_ERR(14);
+    if (g_sfs_hidden && !g_connected)
+        return EFI_ERR(14);             /* NOT_FOUND: 0 SFS volumes */
     *count = (u64)g_vol_count;
-    *buffer = malloc(sizeof(efi_handle) * g_vol_count);
+    *buffer = malloc(sizeof(efi_handle) * (g_vol_count ? g_vol_count : 1));
     for (int i = 0; i < g_vol_count; i++)
         (*buffer)[i] = &g_vols[i];
+    return 0;
+}
+static efi_status EFIAPI mock_locate_handle(int type,
+                                            const efi_guid *guid,
+                                            void *key, u64 *size,
+                                            efi_handle *buffer)
+{
+    (void)type; (void)key;
+    if (!guid || guid->data1 != 0x964e5b22 ||
+        (g_sfs_hidden && !g_connected))
+        return EFI_ERR(14);
+    u64 need = sizeof(efi_handle) * (u64)g_vol_count;
+    if (*size < need) { *size = need; return EFI_ERR(5); }
+    for (int i = 0; i < g_vol_count; i++)
+        buffer[i] = &g_vols[i];
+    *size = need;
+    return 0;
+}
+static efi_status EFIAPI mock_connect(efi_handle h, efi_handle *drv,
+                                      void *path, u8 recursive)
+{
+    (void)h; (void)drv; (void)path; (void)recursive;
+    g_connect_calls++;
+    if (!g_connect_noop)
+        g_connected = 1;                /* FAT driver binds -> SFS */
+    return 0;
+}
+static efi_status EFIAPI mock_open_protocol(efi_handle handle,
+                                            const efi_guid *guid,
+                                            void **iface,
+                                            efi_handle agent,
+                                            efi_handle controller,
+                                            u32 attrs)
+{
+    (void)agent; (void)controller; (void)attrs;
+    if (guid->data1 == 0x964e5b22) {
+        for (int i = 0; i < g_vol_count; i++)
+            if (handle == (efi_handle)&g_vols[i]) {
+                *iface = g_vols[i].sfs_vt;
+                return 0;
+            }
+    }
+    return EFI_ERR(14);
+}
+static efi_status EFIAPI mock_close_protocol(efi_handle h,
+                                             const efi_guid *guid,
+                                             efi_handle agent,
+                                             efi_handle controller)
+{
+    (void)h; (void)guid; (void)agent; (void)controller;
     return 0;
 }
 static efi_status EFIAPI mock_free_pool(void *p) { free(p); return 0; }
@@ -263,6 +342,10 @@ int main(void)
     *(void **)(g_bs + 72) = (void *)mock_free_pool;
     *(void **)(g_bs + 152) = (void *)mock_handle_protocol;
     *(void **)(g_bs + 312) = (void *)mock_locate_handles;
+    *(void **)(g_bs + 176) = (void *)mock_locate_handle;
+    *(void **)(g_bs + 264) = (void *)mock_connect;
+    *(void **)(g_bs + 280) = (void *)mock_open_protocol;
+    *(void **)(g_bs + 288) = (void *)mock_close_protocol;
     memset(&g_mock_st, 0, sizeof(g_mock_st));
     g_mock_st.boot_services = g_bs;
     g_st = &g_mock_st;
@@ -381,6 +464,41 @@ int main(void)
     fs_init();
     check("newest copy wins (root theme=1)",
           g_storage_loaded == 1 && g_theme == 1 && g_stor_path == 1);
+
+    /* 0 SFS volumes until ConnectController binds the FAT driver
+     * (mass's machine): scan must connect BlockIO and rescan. */
+    g_vol_count = 0;
+    Vol *usb5 = make_vol("MASSANGO", 1);
+    g_sfs_hidden = 1;
+    g_connected = 0;
+    g_connect_noop = 0;
+    g_connect_calls = 0;
+    *(void **)(g_loaded_image + 24) = &g_block_dummy[0];
+    reset_state();
+    fs_init();
+    check("0 SFS: ConnectController rescan recovers volume",
+          g_storage_persistent == 1 &&
+          find_path(usb5, "MASSANGO", "FS.DAT") != NULL);
+    check("0 SFS: diag records first=0 and connect attempts",
+          g_stor_diag_sfs_first == 0 && g_connect_calls > 0 &&
+          g_stor_diag_block == 2 && g_stor_diag_boot == 1);
+
+    /* Enumeration stays empty even after connect, but the boot
+     * device answers SFS directly: use it alone. */
+    g_vol_count = 0;
+    Vol *usb6 = make_vol("MASSANGO", 1);
+    g_connected = 0;
+    g_connect_noop = 1;
+    *(void **)(g_loaded_image + 24) = usb6;
+    reset_state();
+    fs_init();
+    check("0 SFS: boot-device direct SFS fallback persists",
+          g_storage_persistent == 1 &&
+          find_path(usb6, "MASSANGO", "FS.DAT") != NULL &&
+          g_stor_diag_boot_sfs_err == 0);
+    g_sfs_hidden = 0;
+    g_connect_noop = 0;
+    *(void **)(g_loaded_image + 24) = NULL;
 
     printf(fails ? "%d FAILURES\n" : "all storage checks pass\n", fails);
     return fails != 0;

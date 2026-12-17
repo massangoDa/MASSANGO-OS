@@ -78,6 +78,15 @@ typedef efi_status (EFIAPI *efi_connect_controller)(efi_handle controller,
 typedef efi_status (EFIAPI *efi_free_pool)(void *buffer);
 typedef void (EFIAPI *efi_reset_system)(int reset_type, efi_status status, u64 data_size, void *data);
 typedef efi_status (EFIAPI *efi_handle_protocol)(efi_handle handle, const efi_guid *protocol, void **interface);
+typedef efi_status (EFIAPI *efi_locate_handle)(int search_type,
+                                               const efi_guid *protocol,
+                                               void *search_key,
+                                               u64 *buffer_size,
+                                               efi_handle *buffer);
+typedef efi_status (EFIAPI *efi_close_protocol)(efi_handle handle,
+                                                const efi_guid *protocol,
+                                                efi_handle agent,
+                                                efi_handle controller);
 
 typedef struct {
     char _hdr[24];
@@ -2213,6 +2222,25 @@ static efi_status g_stor_path_err[STOR_PATHS];  /* last attempt/path */
 static int g_stor_path_vol[STOR_PATHS] = {-1, -1, -1};
 static efi_status g_stor_err_root, g_stor_err_dir, g_stor_err_file,
                   g_stor_err_write;
+/* Enumeration diagnostics for the "0 SFS volumes" hardware report:
+ * recorded on every scan, printed by `storage`, so one photo shows
+ * whether LocateHandleBuffer, the boot device, or the firmware's
+ * driver connection is the failing step. */
+static efi_status g_stor_diag_locate_err;
+static int g_stor_diag_sfs_first;   /* SFS count before connect retry */
+static int g_stor_diag_all, g_stor_diag_block, g_stor_diag_disk;
+static int g_stor_diag_boot;        /* LoadedImage DeviceHandle present */
+static efi_status g_stor_diag_boot_sfs_err;
+static efi_status g_stor_diag_boot_open_err;
+static int g_stor_diag_connect_tried, g_stor_diag_connect_ok;
+static const efi_guid block_io_guid = {
+    0x964e5b21, 0x6459, 0x11d3,
+    {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}
+};
+static const efi_guid disk_io_guid = {
+    0xce345171, 0xba0b, 0x11d2,
+    {0x8e, 0x4f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}
+};
 
 typedef efi_status (EFIAPI *file_delete_fn)(void *file);
 typedef efi_status (EFIAPI *file_get_info_fn)(void *file,
@@ -2281,8 +2309,18 @@ static void *stor_root_of_handle(efi_handle handle, efi_status *err)
     void *sfs = NULL;
     efi_status st = handle_protocol(handle, &simple_fs_guid, &sfs);
     if (st != 0 || !sfs) {
-        if (err) *err = st ? st : (efi_status)-1;
-        return NULL;
+        /* Some firmware only answers OpenProtocol for SFS. */
+        efi_open_protocol open_protocol =
+            BS_FN(g_st, 280, efi_open_protocol);
+        sfs = NULL;
+        efi_status st2 = open_protocol(handle, &simple_fs_guid, &sfs,
+                                       g_image_handle, NULL,
+                                       1 /* BY_HANDLE_PROTOCOL */);
+        if (st2 != 0 || !sfs) {
+            if (err) *err = st ? st : (efi_status)-1;
+            return NULL;
+        }
+        st = 0;
     }
     void *root = NULL;
     sfs_open_volume open_volume = *(sfs_open_volume *)((char *)sfs + 8);
@@ -2331,6 +2369,59 @@ static int stor_label_is_massango(void *root)
     return label[8] == 0 || label[8] == ' ';
 }
 
+/* Count handles for a protocol (NULL = AllHandles); -1 on error. */
+static int stor_count_handles(const efi_guid *guid)
+{
+    efi_locate_handle_buffer locate_handles =
+        BS_FN(g_st, 312, efi_locate_handle_buffer);
+    efi_free_pool free_pool = BS_FN(g_st, 72, efi_free_pool);
+    u64 count = 0;
+    efi_handle *handles = NULL;
+    int type = guid ? 2 /* ByProtocol */ : 0 /* AllHandles */;
+    if (locate_handles(type, guid, NULL, &count, &handles) != 0)
+        return -1;
+    if (handles)
+        free_pool(handles);
+    return (int)count;
+}
+
+/* Locate SFS handles. Primary: LocateHandleBuffer. Fallback:
+ * LocateHandle (BS+176) into a static buffer, in case the buffer
+ * variant misbehaves on this firmware. Caller frees *out only
+ * when *from_pool is set. Returns count (0 = none). */
+static int stor_locate_sfs(efi_handle **out, int *from_pool,
+                           efi_status *err)
+{
+    static efi_handle static_buf[64];
+    efi_locate_handle_buffer locate_handles =
+        BS_FN(g_st, 312, efi_locate_handle_buffer);
+    u64 count = 0;
+    efi_handle *handles = NULL;
+    efi_status st = locate_handles(2 /* ByProtocol */, &simple_fs_guid,
+                                   NULL, &count, &handles);
+    *err = st;
+    if (st == 0 && handles && count > 0) {
+        *out = handles;
+        *from_pool = 1;
+        return (int)count;
+    }
+    if (handles)
+        BS_FN(g_st, 72, efi_free_pool)(handles);
+    efi_locate_handle locate = BS_FN(g_st, 176, efi_locate_handle);
+    u64 size = sizeof(static_buf);
+    st = locate(2 /* ByProtocol */, &simple_fs_guid, NULL, &size,
+                static_buf);
+    if (st == 0 && size >= sizeof(efi_handle)) {
+        *out = static_buf;
+        *from_pool = 0;
+        *err = 0;
+        return (int)(size / sizeof(efi_handle));
+    }
+    *out = NULL;
+    *from_pool = 0;
+    return 0;
+}
+
 static void stor_scan(void)
 {
     efi_handle prev = g_stor_chosen >= 0 ? g_stor_handles[g_stor_chosen]
@@ -2339,18 +2430,76 @@ static void stor_scan(void)
     g_stor_chosen = -1;
     g_stor_bad_mask = 0;
     g_stor_scanned = 1;
+    g_stor_diag_locate_err = 0;
+    g_stor_diag_sfs_first = -1;
+    g_stor_diag_all = g_stor_diag_block = g_stor_diag_disk = -1;
+    g_stor_diag_boot = 0;
+    g_stor_diag_boot_sfs_err = 0;
+    g_stor_diag_boot_open_err = 0;
+    g_stor_diag_connect_tried = 0;
+    g_stor_diag_connect_ok = 0;
     if (!g_st)
         return;
-    efi_locate_handle_buffer locate_handles =
-        BS_FN(g_st, 312, efi_locate_handle_buffer);
     efi_free_pool free_pool = BS_FN(g_st, 72, efi_free_pool);
-    u64 count = 0;
-    efi_handle *handles = NULL;
     efi_handle boot = stor_boot_device();
-    if (locate_handles(2 /* ByProtocol */, &simple_fs_guid, NULL,
-                       &count, &handles) != 0 || !handles) {
-        /* No enumeration: fall back to the boot device alone. */
+    g_stor_diag_boot = boot != NULL;
+    if (boot) {
+        void *iface = NULL;
+        g_stor_diag_boot_sfs_err =
+            BS_FN(g_st, 152, efi_handle_protocol)(boot, &simple_fs_guid,
+                                                  &iface);
+        iface = NULL;
+        g_stor_diag_boot_open_err =
+            BS_FN(g_st, 280, efi_open_protocol)(boot, &simple_fs_guid,
+                                                &iface, g_image_handle,
+                                                NULL, 1);
+        if (g_stor_diag_boot_open_err == 0 && iface)
+            BS_FN(g_st, 288, efi_close_protocol)(boot, &simple_fs_guid,
+                                                 g_image_handle, NULL);
+    }
+    efi_handle *handles = NULL;
+    int from_pool = 0;
+    int found = stor_locate_sfs(&handles, &from_pool,
+                                &g_stor_diag_locate_err);
+    g_stor_diag_sfs_first = found;
+    if (found == 0) {
+        /* Firmware loaded BOOTX64.EFI from the stick yet exposes no
+         * SFS: the FAT driver may simply not be connected to the
+         * partitions. Record handle counts, ConnectController the
+         * BlockIO handles (recursive) plus the boot device, rescan.
+         * (mouse_setup connect-alls later, but fs_init runs first
+         * and `storage` still showed 0, so do it here, targeted.) */
+        g_stor_diag_all = stor_count_handles(NULL);
+        g_stor_diag_block = stor_count_handles(&block_io_guid);
+        g_stor_diag_disk = stor_count_handles(&disk_io_guid);
+        efi_connect_controller connect =
+            BS_FN(g_st, 264, efi_connect_controller);
+        efi_locate_handle_buffer locate_handles =
+            BS_FN(g_st, 312, efi_locate_handle_buffer);
+        u64 bcount = 0;
+        efi_handle *bhandles = NULL;
+        if (locate_handles(2, &block_io_guid, NULL, &bcount,
+                           &bhandles) == 0 && bhandles) {
+            for (u64 i = 0; i < bcount; i++) {
+                g_stor_diag_connect_tried++;
+                if (connect(bhandles[i], NULL, NULL, 1) == 0)
+                    g_stor_diag_connect_ok++;
+            }
+            free_pool(bhandles);
+        }
         if (boot) {
+            g_stor_diag_connect_tried++;
+            if (connect(boot, NULL, NULL, 1) == 0)
+                g_stor_diag_connect_ok++;
+        }
+        found = stor_locate_sfs(&handles, &from_pool,
+                                &g_stor_diag_locate_err);
+    }
+    if (found == 0) {
+        /* Enumeration found nothing, but the boot device itself may
+         * still answer SFS directly - use it alone. */
+        if (boot && (g_stor_diag_boot_sfs_err == 0 ||
+                     g_stor_diag_boot_open_err == 0)) {
             g_stor_handles[0] = boot;
             g_stor_scores[0] = 40;
             g_stor_flags[0] = STOR_FLAG_BOOT;
@@ -2358,6 +2507,7 @@ static void stor_scan(void)
         }
         return;
     }
+    u64 count = (u64)found;
     for (u64 i = 0; i < count && g_stor_count < STOR_MAX_VOLS; i++) {
         int idx = g_stor_count;
         g_stor_handles[idx] = handles[i];
@@ -2405,7 +2555,8 @@ static void stor_scan(void)
         }
         g_stor_count++;
     }
-    free_pool(handles);
+    if (from_pool)
+        free_pool(handles);
     /* Sort descending by score (stable for equal scores). */
     for (int i = 0; i < g_stor_count; i++)
         for (int j = i + 1; j < g_stor_count; j++)
@@ -2598,6 +2749,28 @@ static void do_storage(void)
         fmt_hex(line, LINE_LEN, (int)g_stor_path_err[path], 8);
         print_line(line);
     }
+    scopy(line, "  diag: sfs-locate err=");
+    fmt_hex(line, LINE_LEN, (int)g_stor_diag_locate_err, 8);
+    sappend(line, " first=");
+    fmt_num(line, LINE_LEN, g_stor_diag_sfs_first);
+    sappend(line, " all=");
+    fmt_num(line, LINE_LEN, g_stor_diag_all);
+    sappend(line, " blockio=");
+    fmt_num(line, LINE_LEN, g_stor_diag_block);
+    sappend(line, " diskio=");
+    fmt_num(line, LINE_LEN, g_stor_diag_disk);
+    print_line(line);
+    scopy(line, "  diag: boot-device=");
+    sappend(line, g_stor_diag_boot ? "yes" : "no");
+    sappend(line, " boot-sfs err=");
+    fmt_hex(line, LINE_LEN, (int)g_stor_diag_boot_sfs_err, 8);
+    sappend(line, " boot-open err=");
+    fmt_hex(line, LINE_LEN, (int)g_stor_diag_boot_open_err, 8);
+    sappend(line, " connect=");
+    fmt_num(line, LINE_LEN, g_stor_diag_connect_ok);
+    sappend(line, "/");
+    fmt_num(line, LINE_LEN, g_stor_diag_connect_tried);
+    print_line(line);
     scopy(line, "  last errors root=");
     fmt_hex(line, LINE_LEN, (int)g_stor_err_root, 8);
     sappend(line, " dir=");
@@ -5253,7 +5426,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.17)\r\n"
+                   "MASSANGO-Browser/1.15.18)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -16856,6 +17029,13 @@ static void xhci_log(const char *msg)
 {
     copy_bounded(g_xhci_log, sizeof(g_xhci_log), msg);
     print_line(msg);
+    /* print_line only buffers; render+present NOW so that if the
+     * next xHCI step freezes the machine, the last stage reached
+     * is actually on screen for a photo. */
+    if (g_graphics) {
+        render_shell_content(g_input);
+        present();
+    }
 }
 static void trb_write(u8 *ring, int idx, u64 param, u32 status, u32 control)
 {
@@ -17002,6 +17182,13 @@ static int xhci_enumerate_port(int port)
     u32 portsc = xhci_op_read(0x400 + port * 16);
     if (!(portsc & 0x01))
         return 0;
+    {
+        char line[128];
+        scopy(line, "usb: port ");
+        fmt_num(line, sizeof(line), port + 1);
+        sappend(line, " connected, resetting...");
+        xhci_log(line);
+    }
     /* Reset port */
     u32 write = (portsc & ~0x00fe01ffu) | (1u << 4) | (1u << 9);
     xhci_op_write(0x400 + port * 16, write);
@@ -17026,6 +17213,15 @@ static int xhci_enumerate_port(int port)
     xhci_op_write(0x400 + port * 16,
                   (portsc & ~0x00fe01ffu) | 0x00fe0000u | (1u << 9));
     int speed = (portsc >> 10) & 0x0f;
+    {
+        char line[128];
+        scopy(line, "usb: port ");
+        fmt_num(line, sizeof(line), port + 1);
+        sappend(line, " enabled ");
+        sappend(line, usb_speed_name(speed));
+        sappend(line, ", enable slot...");
+        xhci_log(line);
+    }
     int slot = xhci_command(9, 0, 0, 0, NULL);   /* Enable Slot */
     if (slot <= 0) {
         xhci_log("usb: enable slot failed");
@@ -17096,6 +17292,7 @@ static int xhci_enumerate_port(int port)
     int mouse_interval = 10;
     int hid_ifaces[8], hid_eps[8], hid_mps[8], hid_int[8], hid_count = 0;
     int cur_iface = -1, cur_class = 0, cur_sub = 0, cur_proto = 0;
+    int first_class = -1;
     for (int i = 0; i + 2 <= n;) {
         int dlen = desc[i];
         int dtype = desc[i + 1];
@@ -17104,6 +17301,8 @@ static int xhci_enumerate_port(int port)
         if (dtype == 4 && dlen >= 9) {
             cur_iface = desc[i + 2];
             cur_class = desc[i + 5];
+            if (first_class < 0)
+                first_class = cur_class;
             cur_sub = desc[i + 6];
             cur_proto = desc[i + 7];
         } else if (dtype == 5 && dlen >= 7) {
@@ -17128,6 +17327,23 @@ static int xhci_enumerate_port(int port)
             }
         }
         i += dlen;
+    }
+    if (mouse_iface < 0 && hid_count == 0) {
+        /* No HID interface at all (e.g. the boot USB stick, mass
+         * storage class 8): do not SET_CONFIGURATION or probe it -
+         * just skip this port cleanly. */
+        char line[128];
+        scopy(line, "usb: port ");
+        fmt_num(line, sizeof(line), port + 1);
+        sappend(line, " device ");
+        fmt_hex(line, sizeof(line), vid, 4);
+        sappend(line, ":");
+        fmt_hex(line, sizeof(line), pid, 4);
+        sappend(line, " class ");
+        fmt_num(line, sizeof(line), first_class);
+        sappend(line, " not HID - skipped");
+        xhci_log(line);
+        return 0;
     }
     if (mouse_iface < 0) {
         /* A composite receiver's HID interfaces include keyboard,
@@ -17263,6 +17479,7 @@ static int usb_mouse_init(void)
         xhci_log("usb: no xHCI controller");
         return 0;
     }
+    xhci_log("usb: xHCI found, claiming ownership...");
     g_xhci_cap = (volatile u32 *)(u64)bar;
     int cap_len = g_xhci_cap[0] & 0xff;
     g_xhci_op = (volatile u32 *)((u8 *)(u64)bar + cap_len);
@@ -17276,9 +17493,10 @@ static int usb_mouse_init(void)
     g_xhci_ctx_size = (hcc1 & (1u << 2)) ? 64 : 32;
     g_xhci_db = (volatile u32 *)((u8 *)(u64)bar + (g_xhci_cap[5] & ~3u));
     g_xhci_rt = (volatile u32 *)((u8 *)(u64)bar + (g_xhci_cap[6] & ~0x1fu));
-    /* Legacy support semaphore: claim OS ownership */
+    /* Legacy support semaphore: claim OS ownership. Bounded walk:
+     * a malformed/cyclic capability list must not hang here. */
     int ecp = (hcc1 >> 16) & 0xffff;
-    while (ecp) {
+    for (int ecp_steps = 0; ecp && ecp_steps < 64; ecp_steps++) {
         volatile u32 *ext = (volatile u32 *)((u8 *)(u64)bar + ecp * 4);
         if ((ext[0] & 0xff) == 1) {
             ext[0] |= (1u << 24);
@@ -17295,6 +17513,7 @@ static int usb_mouse_init(void)
      * USB stick (FS.DAT auto-save) and any firmware USB keyboard.
      * Flush pending filesystem changes first, then mark storage
      * RAM-only for this boot so later saves do not hang. */
+    xhci_log("usb: ownership claimed, halting controller...");
     fs_save_if_changed();
     g_usb_takeover = 1;
     g_storage_persistent = 0;
@@ -17309,6 +17528,7 @@ static int usb_mouse_init(void)
         xhci_log("usb: xHCI halt timeout");
         return 0;
     }
+    xhci_log("usb: halted, resetting controller...");
     xhci_op_write(0x00, xhci_op_read(0x00) | (1u << 1));
     for (int i = 0; i < 500 && (xhci_op_read(0x00) & (1u << 1)); i++)
         stall_ms(1);
@@ -17319,6 +17539,7 @@ static int usb_mouse_init(void)
         xhci_log("usb: xHCI reset timeout");
         return 0;
     }
+    xhci_log("usb: reset done, setting up rings...");
     /* DCBAA + scratchpad */
     int slots = g_xhci_max_slots > 64 ? 64 : g_xhci_max_slots;
     g_xhci_dcbaa = (u64 *)alloc_dma(4096);
@@ -17360,6 +17581,7 @@ static int usb_mouse_init(void)
     g_xhci_rt[(0x20 + 0x1c) / 4] =
         (u32)((u64)g_xhci_event_ring >> 32);
     g_xhci_rt[0x20 / 4] = 0;                    /* IMAN: no interrupt */
+    xhci_log("usb: starting controller...");
     /* Run */
     xhci_op_write(0x00, xhci_op_read(0x00) | 1u);
     for (int i = 0; i < 500 && (xhci_op_read(0x04) & 1); i++)
@@ -17370,6 +17592,7 @@ static int usb_mouse_init(void)
         g_usb_port_state[i] =
             xhci_op_read(0x400 + i * 16) & 0x01;
     stall_ms(100);
+    xhci_log("usb: controller running, enumerating ports...");
     for (int port = 0; port < g_xhci_ports; port++)
         if (xhci_enumerate_port(port))
             return 1;
@@ -17952,7 +18175,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.17"
+#define MASSANGO_VERSION "1.15.18"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -18516,7 +18739,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.17 x86_64 uefi");
+        print_line("MASSANGO 1.15.18 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -18988,7 +19211,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.17 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.18 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -22616,7 +22839,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.17 - Powered by MASSANGO - built from scratch");
+                            "v1.15.18 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -24251,7 +24474,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.17  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.18  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
