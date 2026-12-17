@@ -1228,6 +1228,63 @@ int main(void)
     check_str("old lan migrated", g_update_url,
               UPDATE_URL_DEFAULT);
 
+    /* deferred callbacks: DOMContentLoaded / onload / setTimeout
+     * run after parsing, so JS-rendered text reaches the page */
+    {
+        const char *html =
+            "<p>shell</p><script>"
+            "document.addEventListener('DOMContentLoaded',"
+            "function(){document.write('<p>dcl</p>');});"
+            "function later(){document.getElementById('x')"
+            ".textContent='onload';}"
+            "window.onload = later;"
+            "setTimeout(function(){document.write('<p>timer</p>');"
+            "setTimeout(function(){"
+            "document.write('<p>nested</p>');},0);},100);"
+            "setTimeout(\"document.write('<p>strcode</p>')\",0);"
+            "document.addEventListener('click',function(){"
+            "document.write('<p>clicked</p>');});"
+            "</script>";
+        parse_html_page(html, "https://example.jp/", 0, 0);
+        const char *want[5] = {"dcl", "onload", "timer",
+                               "strcode", "nested"};
+        for (int w = 0; w < 5; w++) {
+            int f = 0;
+            for (int i = 0; i < g_page_count; i++)
+                if (strstr(g_page_lines[i], want[w]))
+                    f = 1;
+            char label[64];
+            snprintf(label, sizeof(label), "deferred %s", want[w]);
+            check_int(label, f, 1);
+        }
+        int clicked = 0;
+        for (int i = 0; i < g_page_count; i++)
+            if (strstr(g_page_lines[i], "clicked"))
+                clicked = 1;
+        check_int("click handler not fired", clicked, 0);
+    }
+
+    /* blank JS shell: uncaught error + skipped external scripts
+     * are surfaced on the page instead of a silent blank */
+    {
+        parse_html_page(
+            "<div id=\"app\"></div>"
+            "<script src=\"/bundle.js\"></script>"
+            "<script>throw new Error('boom');</script>",
+            "https://example.jp/", 0, 0);
+        int err = 0, ext = 0;
+        for (int i = 0; i < g_page_count; i++) {
+            if (strstr(g_page_lines[i], "boom"))
+                err = 1;
+            if (strstr(g_page_lines[i], "bundle") ||
+                strstr(g_page_lines[i], "外部JS"))
+                ext = 1;
+        }
+        check_int("js error surfaced", err, 1);
+        check_int("external js noted", ext, 1);
+        check_int("js error counted", g_js_error_count >= 1, 1);
+    }
+
     printf(fails ? "FAILURES: %d\n" : "all ok\n", fails);
     return fails != 0;
 }
