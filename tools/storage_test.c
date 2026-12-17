@@ -19,10 +19,13 @@ struct Node {
     Node *parent;
     unsigned char *data;
     int len, cap;
+    int mt[6];                  /* y,mo,d,h,mi,s for GetInfo */
 };
 struct Vol {
     void *sfs_vt[2];
     char label[32];
+    int deny_dir_create;        /* firmware refuses mkdir */
+    int deny_root_fsdat;        /* firmware refuses \FS.DAT create */
     Node nodes[64];
     int node_count;
 };
@@ -33,7 +36,7 @@ typedef struct {
     int pos;
 } MockFile;
 
-static Vol g_vols[3];
+static Vol g_vols[8];
 static int g_vol_count;
 static char g_loaded_image[64];
 static char g_bs[512];
@@ -85,6 +88,11 @@ static efi_status EFIAPI mock_open(void *file, void **out,
     if (!n) {
         if (!(mode & EFI_FILE_MODE_CREATE))
             return EFI_ERR(14);         /* NOT_FOUND */
+        if ((attr & EFI_FILE_DIRECTORY) && mf->vol->deny_dir_create)
+            return EFI_ERR(15);         /* ACCESS_DENIED on mkdir */
+        if (mf->node == &mf->vol->nodes[0] &&
+            strcmp(buf, "FS.DAT") == 0 && mf->vol->deny_root_fsdat)
+            return EFI_ERR(15);         /* ACCESS_DENIED on root file */
         n = node_add(mf->vol, mf->node, buf,
                      (attr & EFI_FILE_DIRECTORY) != 0);
     } else if (n->is_dir && (mode & EFI_FILE_MODE_WRITE)) {
@@ -128,6 +136,17 @@ static efi_status EFIAPI mock_get_info(void *file, const efi_guid *type,
                                        u64 *size, void *buf)
 {
     MockFile *mf = file;
+    if (type->data1 == 0x09576e92) {    /* EFI_FILE_INFO */
+        memset(buf, 0, *size);
+        *(u64 *)buf = 80;
+        *(u64 *)((char *)buf + 8) = (u64)mf->node->len;
+        unsigned char *t = (unsigned char *)buf + 56;
+        t[0] = (unsigned char)mf->node->mt[0];
+        t[1] = (unsigned char)(mf->node->mt[0] >> 8);
+        for (int i = 1; i < 6; i++) t[i + 1] = (unsigned char)mf->node->mt[i];
+        *size = 96;
+        return 0;
+    }
     if (type->data1 != 0x09576e93)
         return EFI_ERR(3);
     memset(buf, 0, *size);
@@ -214,6 +233,20 @@ static Vol *make_vol(const char *label, int with_bootx)
     }
     return v;
 }
+static void reset_state(void)
+{
+    g_fs_ready = 0;
+    g_node_count = 0;
+    g_stor_scanned = 0;
+    g_stor_chosen = -1;
+    g_stor_path = -1;
+    for (int i = 0; i < STOR_PATHS; i++) g_stor_path_vol[i] = -1;
+    g_stor_bad_mask = 0;
+    g_storage_persistent = 0;
+    g_storage_loaded = 0;
+    g_saved_hash = 0;
+    g_theme = 0;
+}
 static Node *find_path(Vol *v, const char *a, const char *b)
 {
     Node *d = node_find(v, &v->nodes[0], a);
@@ -281,6 +314,73 @@ int main(void)
     if (boot) bootx = node_find(usb, boot, "BOOTX64.EFI");
     check("BOOTX64.EFI truncated to new size on USB",
           bootx && bootx->len == 3 && memcmp(bootx->data, "NEW", 3) == 0);
+
+    /* Fallback 1: directory creation denied -> \FS.DAT at root. */
+    g_vol_count = 0;
+    Vol *usb2 = make_vol("MASSANGO", 1);
+    usb2->deny_dir_create = 1;
+    reset_state();
+    fs_init();
+    check("mkdir denied: persistent via root FS.DAT",
+          g_storage_persistent == 1 && g_stor_path == 1 &&
+          find_path(usb2, "FS.DAT", NULL) != NULL);
+    g_theme = 1;
+    check("mkdir denied: save ok", fs_save_if_changed() == 1);
+    reset_state();
+    fs_init();
+    check("mkdir denied: settings survive reboot",
+          g_storage_loaded == 1 && g_theme == 1 && g_stor_path == 1);
+
+    /* Fallback 2: root file also denied -> \EFI\BOOT\FS.DAT. */
+    g_vol_count = 0;
+    Vol *usb3 = make_vol("MASSANGO", 1);
+    usb3->deny_dir_create = 1;
+    usb3->deny_root_fsdat = 1;
+    reset_state();
+    fs_init();
+    Node *efi3 = node_find(usb3, &usb3->nodes[0], "EFI");
+    Node *boot3 = efi3 ? node_find(usb3, efi3, "BOOT") : NULL;
+    check("root denied: persistent via EFI\\BOOT\\FS.DAT",
+          g_storage_persistent == 1 && g_stor_path == 2 && boot3 &&
+          node_find(usb3, boot3, "FS.DAT") != NULL);
+    g_theme = 2;
+    fs_save_if_changed();
+    reset_state();
+    fs_init();
+    check("root denied: settings survive reboot",
+          g_storage_loaded == 1 && g_theme == 2 && g_stor_path == 2);
+
+    /* Empty placeholder (fresh image) is overwritten, not loaded. */
+    g_vol_count = 0;
+    Vol *usb4 = make_vol("MASSANGO", 1);
+    Node *mdir = node_add(usb4, &usb4->nodes[0], "MASSANGO", 1);
+    Node *place = node_add(usb4, mdir, "FS.DAT", 0);
+    reset_state();
+    fs_init();
+    check("empty placeholder overwritten with valid image",
+          g_storage_persistent == 1 && place->len > 0);
+
+    /* Newest valid copy wins across fallback locations. */
+    g_theme = 1;
+    int slen1 = fs_serialize();
+    Node *rootcopy = node_add(usb4, &usb4->nodes[0], "FS.DAT", 0);
+    node_set(rootcopy, g_fs_serial, slen1);     /* theme=1 at root */
+    g_theme = 2;
+    check("save for newest-wins setup", fs_save_if_changed() == 1);
+    int mt_new[6] = {2026, 12, 17, 21, 30, 0};
+    int mt_old[6] = {2026, 12, 17, 20, 0, 0};
+    memcpy(place->mt, mt_new, sizeof(mt_new));
+    memcpy(rootcopy->mt, mt_old, sizeof(mt_old));
+    reset_state();
+    fs_init();
+    check("newest copy wins (MASSANGO theme=2)",
+          g_storage_loaded == 1 && g_theme == 2 && g_stor_path == 0);
+    memcpy(place->mt, mt_old, sizeof(mt_old));
+    memcpy(rootcopy->mt, mt_new, sizeof(mt_new));
+    reset_state();
+    fs_init();
+    check("newest copy wins (root theme=1)",
+          g_storage_loaded == 1 && g_theme == 1 && g_stor_path == 1);
 
     printf(fails ? "%d FAILURES\n" : "all storage checks pass\n", fails);
     return fails != 0;

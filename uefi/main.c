@@ -2194,13 +2194,23 @@ typedef efi_status (EFIAPI *file_flush_fn)(void *file);
 #define STOR_FLAG_BOOTX   4
 #define STOR_FLAG_LABEL   8
 #define STOR_FLAG_MASDIR  16
+#define STOR_FLAG_FSDAT_ROOT 32
+#define STOR_FLAG_FSDAT_BOOT 64
+/* FS.DAT save locations, tried in this order on each volume. The
+ * fallbacks need no directory creation (root) or use the directory
+ * that already holds BOOTX64.EFI, for firmware where creating
+ * \MASSANGO fails even though overwriting BOOTX64.EFI works. */
+#define STOR_PATHS 3
 static efi_handle g_stor_handles[STOR_MAX_VOLS];
 static int g_stor_scores[STOR_MAX_VOLS];
 static int g_stor_flags[STOR_MAX_VOLS];
 static int g_stor_count;
 static int g_stor_chosen = -1;
 static int g_stor_scanned;
-static unsigned g_stor_bad_mask;    /* candidates whose write failed */
+static u64 g_stor_bad_mask;         /* vol*3+path write-failed bits */
+static int g_stor_path = -1;        /* FS.DAT path in use, -1 = none */
+static efi_status g_stor_path_err[STOR_PATHS];  /* last attempt/path */
+static int g_stor_path_vol[STOR_PATHS] = {-1, -1, -1};
 static efi_status g_stor_err_root, g_stor_err_dir, g_stor_err_file,
                   g_stor_err_write;
 
@@ -2364,15 +2374,27 @@ static void stor_scan(void)
                 g_stor_scores[idx] += 80;
             }
             if (stor_path_exists(root, (const efi_char16 *)L"MASSANGO",
-                                 (const efi_char16 *)L"FS.DAT", NULL)) {
+                                 (const efi_char16 *)L"FS.DAT", NULL))
                 g_stor_flags[idx] |= STOR_FLAG_FSDAT | STOR_FLAG_MASDIR;
-                g_stor_scores[idx] += 100;
-            } else if (stor_path_exists(root,
-                                        (const efi_char16 *)L"MASSANGO",
-                                        NULL, NULL)) {
+            else if (stor_path_exists(root,
+                                      (const efi_char16 *)L"MASSANGO",
+                                      NULL, NULL))
                 g_stor_flags[idx] |= STOR_FLAG_MASDIR;
+            void *rf = NULL;
+            if (stor_open(root, (const efi_char16 *)L"FS.DAT",
+                          EFI_FILE_MODE_READ, 0, &rf) == 0 && rf)
+                g_stor_flags[idx] |= STOR_FLAG_FSDAT_ROOT;
+            file_close(rf);
+            if (stor_path_exists(root, (const efi_char16 *)L"EFI",
+                                 (const efi_char16 *)L"BOOT",
+                                 (const efi_char16 *)L"FS.DAT"))
+                g_stor_flags[idx] |= STOR_FLAG_FSDAT_BOOT;
+            if (g_stor_flags[idx] & (STOR_FLAG_FSDAT |
+                                     STOR_FLAG_FSDAT_ROOT |
+                                     STOR_FLAG_FSDAT_BOOT))
+                g_stor_scores[idx] += 100;
+            else if (g_stor_flags[idx] & STOR_FLAG_MASDIR)
                 g_stor_scores[idx] += 60;
-            }
             if (stor_path_exists(root, (const efi_char16 *)L"EFI",
                                  (const efi_char16 *)L"BOOT",
                                  (const efi_char16 *)L"BOOTX64.EFI")) {
@@ -2428,9 +2450,58 @@ static void *fs_open_boot_volume(void)
     return NULL;
 }
 
-/* Open \MASSANGO\FS.DAT on the best volume that has it (read) or
- * accepts creating it (write). Scored volumes first; an unscored
- * volume is only a last resort so settings still persist somewhere. */
+static const char *stor_path_name(int path)
+{
+    return path == 0 ? "\\MASSANGO\\FS.DAT" :
+           path == 1 ? "\\FS.DAT" : "\\EFI\\BOOT\\FS.DAT";
+}
+
+/* Open FS.DAT at one fallback location on an open volume root.
+ * Returns the file or NULL; *err gets the failing EFI status. */
+static void *stor_open_data_on(void *root, int path, int create,
+                               efi_status *err)
+{
+    u64 mode = create ? (EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE |
+                         EFI_FILE_MODE_CREATE)
+                      : EFI_FILE_MODE_READ;
+    void *dir = NULL, *dir2 = NULL, *file = NULL;
+    efi_status st;
+    if (path == 1) {                    /* volume root: no dir step */
+        st = stor_open(root, (const efi_char16 *)L"FS.DAT", mode, 0,
+                       &file);
+        *err = st;
+        g_stor_err_file = st;
+        return (st == 0 && file) ? file : NULL;
+    }
+    if (path == 0) {
+        st = stor_open_dir(root, (const efi_char16 *)L"MASSANGO",
+                           create, &dir);
+    } else {
+        st = stor_open_dir(root, (const efi_char16 *)L"EFI", create,
+                           &dir);
+        if (st == 0 && dir) {
+            st = stor_open_dir(dir, (const efi_char16 *)L"BOOT",
+                               create, &dir2);
+            file_close(dir);
+            dir = dir2;
+        }
+    }
+    g_stor_err_dir = st;
+    if (st != 0 || !dir) {
+        *err = st ? st : (efi_status)-1;
+        return NULL;
+    }
+    st = stor_open(dir, (const efi_char16 *)L"FS.DAT", mode, 0, &file);
+    file_close(dir);
+    g_stor_err_file = st;
+    *err = st;
+    return (st == 0 && file) ? file : NULL;
+}
+
+/* Open FS.DAT for writing on the best volume that accepts it,
+ * trying \MASSANGO\FS.DAT, then \FS.DAT, then \EFI\BOOT\FS.DAT
+ * on each volume. Scored volumes first; an unscored volume is only
+ * a last resort so settings still persist somewhere. */
 static void *fs_open_data_file(int create)
 {
     if (!g_st)
@@ -2443,33 +2514,32 @@ static void *fs_open_data_file(int create)
                 continue;
             if (pass == 1 && g_stor_scores[i] != 0)
                 continue;
-            if (create && (g_stor_bad_mask & (1u << i)))
-                continue;
-            if (!create && !(g_stor_flags[i] & STOR_FLAG_FSDAT) &&
-                g_stor_count > 1)
-                continue;
-            void *root = stor_root_of_handle(g_stor_handles[i],
-                                             &g_stor_err_root);
-            if (!root)
-                continue;
-            void *dir = NULL;
-            g_stor_err_dir = stor_open_dir(
-                root, (const efi_char16 *)L"MASSANGO", create, &dir);
-            if (g_stor_err_dir != 0 || !dir) {
+            for (int path = 0; path < STOR_PATHS; path++) {
+                if (create &&
+                    (g_stor_bad_mask & (1ULL << (i * STOR_PATHS + path))))
+                    continue;
+                if (!create && g_stor_count > 1) {
+                    int flag = path == 0 ? STOR_FLAG_FSDAT :
+                               path == 1 ? STOR_FLAG_FSDAT_ROOT :
+                                           STOR_FLAG_FSDAT_BOOT;
+                    if (!(g_stor_flags[i] & flag))
+                        continue;
+                }
+                void *root = stor_root_of_handle(g_stor_handles[i],
+                                                 &g_stor_err_root);
+                if (!root)
+                    continue;
+                efi_status err = 0;
+                void *file = stor_open_data_on(root, path, create,
+                                               &err);
                 file_close(root);
-                continue;
-            }
-            void *file = NULL;
-            u64 mode = create ? (EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE |
-                                 EFI_FILE_MODE_CREATE)
-                              : EFI_FILE_MODE_READ;
-            g_stor_err_file = stor_open(
-                dir, (const efi_char16 *)L"FS.DAT", mode, 0, &file);
-            file_close(dir);
-            file_close(root);
-            if (g_stor_err_file == 0 && file) {
-                g_stor_chosen = i;
-                return file;
+                g_stor_path_err[path] = err;
+                g_stor_path_vol[path] = i;
+                if (file) {
+                    g_stor_chosen = i;
+                    g_stor_path = path;
+                    return file;
+                }
             }
         }
     }
@@ -2502,12 +2572,32 @@ static void do_storage(void)
         if (g_stor_flags[i] & STOR_FLAG_FSDAT) sappend(line, " fs.dat");
         else if (g_stor_flags[i] & STOR_FLAG_MASDIR)
             sappend(line, " massango-dir");
+        if (g_stor_flags[i] & STOR_FLAG_FSDAT_ROOT)
+            sappend(line, " fs.dat@root");
+        if (g_stor_flags[i] & STOR_FLAG_FSDAT_BOOT)
+            sappend(line, " fs.dat@efi-boot");
         if (g_stor_flags[i] & STOR_FLAG_BOOTX) sappend(line, " bootx64");
         if (i == g_stor_chosen) sappend(line, " <- chosen");
         print_line(line);
     }
     if (g_stor_count == 0)
         print_line("  no SimpleFileSystem volumes found");
+    if (g_stor_path >= 0) {
+        scopy(line, "  save path: ");
+        sappend(line, stor_path_name(g_stor_path));
+        print_line(line);
+    }
+    for (int path = 0; path < STOR_PATHS; path++) {
+        if (g_stor_path_vol[path] < 0)
+            continue;
+        scopy(line, "  tried ");
+        sappend(line, stor_path_name(path));
+        sappend(line, " vol");
+        fmt_num(line, LINE_LEN, g_stor_path_vol[path]);
+        sappend(line, " err=");
+        fmt_hex(line, LINE_LEN, (int)g_stor_path_err[path], 8);
+        print_line(line);
+    }
     scopy(line, "  last errors root=");
     fmt_hex(line, LINE_LEN, (int)g_stor_err_root, 8);
     sappend(line, " dir=");
@@ -2796,7 +2886,7 @@ static int fs_save_if_changed(void)
     u32 hash = fs_checksum(g_fs_serial, len);
     if (g_storage_persistent && hash == g_saved_hash)
         return 1;
-    for (int attempt = 0; attempt < 2; attempt++) {
+    for (int attempt = 0; attempt < 8; attempt++) {
         void *file = fs_open_data_file(1);
         if (!file) {
             g_storage_persistent = 0;
@@ -2820,9 +2910,10 @@ static int fs_save_if_changed(void)
             break;
         /* This volume accepted the create but not the write (read-only
          * ESP etc.): blacklist it and try the next candidate. */
-        if (g_stor_chosen >= 0)
-            g_stor_bad_mask |= 1u << g_stor_chosen;
-        if (attempt == 1) {
+        if (g_stor_chosen >= 0 && g_stor_path >= 0)
+            g_stor_bad_mask |=
+                1ULL << (g_stor_chosen * STOR_PATHS + g_stor_path);
+        if (attempt == 7) {
             g_storage_persistent = 0;
             return 0;
         }
@@ -2832,28 +2923,92 @@ static int fs_save_if_changed(void)
     return 1;
 }
 
+/* ModificationTime from EFI_FILE_INFO as a sortable key (0 when the
+ * firmware will not say). Layout: Size/FileSize/PhysicalSize (24),
+ * CreateTime (16), LastAccessTime (16), ModificationTime at +56:
+ * Year u16, Month/Day/Hour/Minute/Second u8 each. */
+static u64 stor_file_mtime(void *file)
+{
+    u8 info[256];
+    u64 size = sizeof(info);
+    file_get_info_fn get_info = *(file_get_info_fn *)((char *)file + 64);
+    if (get_info(file, &file_info_guid, &size, info) != 0 || size < 64)
+        return 0;
+    const u8 *t = info + 56;
+    u64 year = (u64)(t[0] | (t[1] << 8));
+    return (year << 40) | ((u64)t[2] << 32) | ((u64)t[3] << 24) |
+           ((u64)t[4] << 16) | ((u64)t[5] << 8) | (u64)t[6];
+}
+
 static void fs_load_persistent(void)
 {
     if (!g_st || !g_image_handle)
         return;
-    void *file = fs_open_data_file(0);
-    if (!file) {
-        /* No saved image yet: try creating one from the defaults. */
-        fs_save_if_changed();
-        return;
+    if (!g_stor_scanned)
+        stor_scan();
+    /* Collect every FS.DAT copy (all fallback paths, scored volumes;
+     * a lone volume always counts), newest first, and load the
+     * first one that validates. */
+    static void *cand_file[STOR_MAX_VOLS * STOR_PATHS];
+    static int cand_vol[STOR_MAX_VOLS * STOR_PATHS];
+    static int cand_path[STOR_MAX_VOLS * STOR_PATHS];
+    static u64 cand_time[STOR_MAX_VOLS * STOR_PATHS];
+    int ncand = 0;
+    for (int i = 0; i < g_stor_count; i++) {
+        if (g_stor_count > 1 && g_stor_scores[i] == 0)
+            continue;           /* never load from an unrelated volume */
+        for (int path = 0; path < STOR_PATHS; path++) {
+            void *root = stor_root_of_handle(g_stor_handles[i],
+                                             &g_stor_err_root);
+            if (!root)
+                continue;
+            efi_status err = 0;
+            void *file = stor_open_data_on(root, path, 0, &err);
+            file_close(root);
+            g_stor_path_err[path] = err;
+            g_stor_path_vol[path] = i;
+            if (!file)
+                continue;
+            cand_file[ncand] = file;
+            cand_vol[ncand] = i;
+            cand_path[ncand] = path;
+            cand_time[ncand] = stor_file_mtime(file);
+            ncand++;
+        }
     }
-    u64 size = FS_SERIAL_CAP;
-    file_read_fn read = *(file_read_fn *)((char *)file + 32);
-    efi_status st = read(file, &size, g_fs_serial);
-    file_close(file);
-    if (st == 0 && size > 0 && fs_deserialize(g_fs_serial, (int)size)) {
-        g_storage_persistent = 1;
-        g_storage_loaded = 1;
-        g_saved_hash = fs_checksum(g_fs_serial, (int)size);
-        return;
+    for (int i = 0; i < ncand; i++)
+        for (int j = i + 1; j < ncand; j++)
+            if (cand_time[j] > cand_time[i]) {
+                void *tf = cand_file[i]; cand_file[i] = cand_file[j];
+                cand_file[j] = tf;
+                int tv = cand_vol[i]; cand_vol[i] = cand_vol[j];
+                cand_vol[j] = tv;
+                int tp = cand_path[i]; cand_path[i] = cand_path[j];
+                cand_path[j] = tp;
+                u64 tt = cand_time[i]; cand_time[i] = cand_time[j];
+                cand_time[j] = tt;
+            }
+    int loaded = 0;
+    for (int i = 0; i < ncand && !loaded; i++) {
+        u64 size = FS_SERIAL_CAP;
+        file_read_fn read = *(file_read_fn *)((char *)cand_file[i] + 32);
+        efi_status st = read(cand_file[i], &size, g_fs_serial);
+        if (st == 0 && size > 0 &&
+            fs_deserialize(g_fs_serial, (int)size)) {
+            g_storage_persistent = 1;
+            g_storage_loaded = 1;
+            g_saved_hash = fs_checksum(g_fs_serial, (int)size);
+            g_stor_chosen = cand_vol[i];
+            g_stor_path = cand_path[i];
+            loaded = 1;
+        }
     }
-    /* Unreadable/corrupt image: keep defaults, overwrite with a clean
-     * one so the next boot is sane. */
+    for (int i = 0; i < ncand; i++)
+        file_close(cand_file[i]);
+    if (loaded)
+        return;
+    /* No saved image (or only corrupt ones): write a clean one from
+     * the defaults, through the same fallback chain. */
     g_saved_hash = 0;
     fs_save_if_changed();
 }
@@ -5098,7 +5253,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.16)\r\n"
+                   "MASSANGO-Browser/1.15.17)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -17797,7 +17952,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.16"
+#define MASSANGO_VERSION "1.15.17"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -18361,7 +18516,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.16 x86_64 uefi");
+        print_line("MASSANGO 1.15.17 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -18560,7 +18715,7 @@ static void execute(const char *cmdline)
         }
         char line[LINE_LEN];
         scopy(line, g_storage_persistent
-                        ? "massango-esp  \\MASSANGO\\FS.DAT on boot volume"
+                        ? "massango-esp  FS.DAT on boot volume (see storage)"
                         : "massango-ram  RAM only (boot volume not writable)");
         print_line(line);
         scopy(line, "nodes ");
@@ -18598,7 +18753,7 @@ static void execute(const char *cmdline)
         print_line("[    0.010000] GOP framebuffer 16:9 online");
         print_line("[    0.020000] PS/2 mouse fallback ready");
         print_line(g_storage_persistent
-                       ? "[    0.030000] filesystem loaded from \\MASSANGO\\FS.DAT"
+                       ? "[    0.030000] filesystem loaded from FS.DAT"
                        : "[    0.030000] in-memory filesystem mounted on /");
     } else if (seq(cmd, "env")) {
         print_line("HOME=/home/mass");
@@ -18740,7 +18895,7 @@ static void execute(const char *cmdline)
         do_storage();
     } else if (seq(cmd, "sync")) {
         if (fs_save_if_changed())
-            print_line("sync: saved to \\MASSANGO\\FS.DAT (see storage)");
+            print_line("sync: saved to FS.DAT (storage shows the path)");
         else
             print_line("sync: no writable volume - RAM only (run storage)");
     } else if (seq(cmd, "theme")) {
@@ -18833,9 +18988,9 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.16 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.17 - Powered by MASSANGO");
         print_line(g_storage_persistent
-                       ? "storage: persistent (\\MASSANGO\\FS.DAT)"
+                       ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
     } else {
         char msg[LINE_LEN];
@@ -22179,7 +22334,7 @@ static void draw_settings(void)
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 2,
                             "Storage",
                             g_storage_persistent
-                                ? "Files auto-save to \\MASSANGO\\FS.DAT on the boot USB"
+                                ? "Files auto-save to FS.DAT on the boot USB"
                                 : "RAM only - boot volume is not writable");
         draw_button(cx + cw - 122, ry + 15, 102, "Sync now", 1);
         ry = settings_row_y(wy, cat, 3);
@@ -22461,7 +22616,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.16 - Powered by MASSANGO - built from scratch");
+                            "v1.15.17 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -22485,7 +22640,7 @@ static void draw_settings(void)
         ry += 76;
         draw_setting_card_h(cx, ry, cw, 64, 0, "Storage",
                             g_storage_persistent
-                                ? "Persistent on boot volume (\\MASSANGO\\FS.DAT)"
+                                ? "Persistent on boot volume (FS.DAT)"
                                 : "RAM only");
         ry += 76;
         draw_setting_card_h(cx, ry, cw, 64, 0, "Shortcuts",
@@ -24096,12 +24251,12 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.16  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.17  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
                    ? (g_storage_loaded
-                          ? "storage: loaded from \\MASSANGO\\FS.DAT (auto-save on)"
+                          ? "storage: loaded from FS.DAT (auto-save on)"
                           : "storage: persistent on boot volume (auto-save on)")
                    : "storage: RAM only (boot volume not writable)");
     print_line("");

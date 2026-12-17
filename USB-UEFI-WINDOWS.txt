@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.16 - UEFI USB boot image
+MASSANGO OS v1.15.17 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -36,7 +36,8 @@ Tab completes commands/files. nano: Ctrl+O save, Ctrl+X exit.
 Win: launcher. Win+Q: shell. Win+E: explorer. Win+I: settings. Win+L: lock. Win+F: tiling.
 Network: lspci / wifi / ip / dhcp / ping / dns / browser example.com
 Audio: audio / audio vol 0..100 / beep [freq] [ms]
-Files and settings auto-save to \MASSANGO\FS.DAT on this USB stick
+Files and settings auto-save to FS.DAT on this USB stick
+(\MASSANGO\FS.DAT, falling back to \FS.DAT then \EFI\BOOT\FS.DAT)
 and survive reboot. Reflashing the USB with Rufus erases them.
 NOTE: the USB receiver mouse (usbmouse command) takes over xHCI;
 after that, auto-save pauses for that boot (screen says so) and
@@ -226,11 +227,24 @@ v1.15.15 notes:
   currently running version must fetch this one first; if its
   settings were RAM-only, set the update URL once more if needed.
 
-v1.15.16 notes:
+v1.15.17 notes:
 - Browser JavaScript default and rest parameters now run:
   function f(a, b = 10), (a = 5) => a, and function f(...rest)
   collecting extra arguments into an array (up to 8 arguments
   per call). Pages using these no longer lose their scripts.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.17 notes:
+- FS.DAT persistence fallback: if creating \MASSANGO or its FS.DAT
+  fails on your firmware, settings/files now save to \FS.DAT at the
+  volume root, then to \EFI\BOOT\FS.DAT. On load, all three
+  locations are checked and the newest valid copy wins. The USB
+  image also pre-creates an empty \MASSANGO\FS.DAT placeholder.
+- `storage` now shows the save path in use and the EFI error code
+  for each location tried. If it still says RAM only, send a photo
+  of the `storage` output.
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).

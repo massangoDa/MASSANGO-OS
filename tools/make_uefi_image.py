@@ -210,7 +210,11 @@ def main():
     efi_path, out_path = sys.argv[1], sys.argv[2]
     with open(efi_path, "rb") as f:
         efi = f.read()
-    files = [(("EFI", "BOOT", "BOOTX64.EFI"), efi)]
+    # Pre-create an empty \MASSANGO\FS.DAT placeholder: on firmware
+    # where directory/file creation fails, the OS only has to
+    # overwrite it (it also falls back to \FS.DAT / \EFI\BOOT\FS.DAT).
+    files = [(("EFI", "BOOT", "BOOTX64.EFI"), efi),
+             (("MASSANGO", "FS.DAT"), b"")]
     if len(sys.argv) > 3:
         with open(sys.argv[3], "rb") as f:
             files.append((("README.TXT",), f.read()))
