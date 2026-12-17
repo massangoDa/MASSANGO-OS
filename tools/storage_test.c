@@ -1,0 +1,287 @@
+/* Host-side storage volume-selection test with a mock UEFI SFS.
+ * Build: clang -O1 -fshort-wchar -o /tmp/storage_test tools/storage_test.c
+ * Simulates the real-hardware failure: chainloaded image whose
+ * LoadedImage DeviceHandle is NULL, firmware that denies WRITE on
+ * an existing directory, and an unrelated internal ESP that also
+ * has \EFI\BOOT\BOOTX64.EFI. FS.DAT must land on the MASSANGO USB. */
+#define MASSANGO_HOST_TEST
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../uefi/main.c"
+
+#define EFI_ERR(n) (0x8000000000000000ULL | (n))
+typedef struct Node Node;
+typedef struct Vol Vol;
+struct Node {
+    char name[32];
+    int is_dir;
+    Node *parent;
+    unsigned char *data;
+    int len, cap;
+};
+struct Vol {
+    void *sfs_vt[2];
+    char label[32];
+    Node nodes[64];
+    int node_count;
+};
+typedef struct {
+    void *vt[16];
+    Node *node;
+    Vol *vol;
+    int pos;
+} MockFile;
+
+static Vol g_vols[3];
+static int g_vol_count;
+static char g_loaded_image[64];
+static char g_bs[512];
+static efi_system_table g_mock_st;
+static int fails;
+
+static void check(const char *label, int ok)
+{
+    printf("%s %s\n", ok ? "ok  " : "FAIL", label);
+    if (!ok) fails++;
+}
+
+static Node *node_find(Vol *v, Node *parent, const char *name)
+{
+    for (int i = 0; i < v->node_count; i++)
+        if (v->nodes[i].parent == parent &&
+            strcmp(v->nodes[i].name, name) == 0)
+            return &v->nodes[i];
+    return NULL;
+}
+static Node *node_add(Vol *v, Node *parent, const char *name, int is_dir)
+{
+    Node *n = &v->nodes[v->node_count++];
+    memset(n, 0, sizeof(*n));
+    strcpy(n->name, name);
+    n->parent = parent;
+    n->is_dir = is_dir;
+    return n;
+}
+static void node_set(Node *n, const void *data, int len)
+{
+    free(n->data);
+    n->data = malloc(len > 0 ? len : 1);
+    memcpy(n->data, data, len);
+    n->len = n->cap = len;
+}
+
+static MockFile *mock_file_new(Vol *v, Node *n);
+static efi_status EFIAPI mock_open(void *file, void **out,
+                                   const efi_char16 *name,
+                                   u64 mode, u64 attr)
+{
+    MockFile *mf = file;
+    char buf[32];
+    int i = 0;
+    while (name[i] && i < 31) { buf[i] = (char)name[i]; i++; }
+    buf[i] = 0;
+    Node *n = node_find(mf->vol, mf->node, buf);
+    if (!n) {
+        if (!(mode & EFI_FILE_MODE_CREATE))
+            return EFI_ERR(14);         /* NOT_FOUND */
+        n = node_add(mf->vol, mf->node, buf,
+                     (attr & EFI_FILE_DIRECTORY) != 0);
+    } else if (n->is_dir && (mode & EFI_FILE_MODE_WRITE)) {
+        return EFI_ERR(15);             /* ACCESS_DENIED: strict fw */
+    }
+    *out = mock_file_new(mf->vol, n);
+    return 0;
+}
+static efi_status EFIAPI mock_close(void *file) { free(file); return 0; }
+static efi_status EFIAPI mock_delete(void *file)
+{
+    MockFile *mf = file;
+    mf->node->name[0] = 0;
+    free(file);
+    return 0;
+}
+static efi_status EFIAPI mock_read(void *file, u64 *size, void *buf)
+{
+    MockFile *mf = file;
+    int avail = mf->node->len - mf->pos;
+    if (avail < 0) avail = 0;
+    if (*size > (u64)avail) *size = (u64)avail;
+    memcpy(buf, mf->node->data + mf->pos, *size);
+    mf->pos += (int)*size;
+    return 0;
+}
+static efi_status EFIAPI mock_write(void *file, u64 *size, void *buf)
+{
+    MockFile *mf = file;
+    int end = mf->pos + (int)*size;
+    if (end > mf->node->cap) {
+        mf->node->data = realloc(mf->node->data, end);
+        mf->node->cap = end;
+    }
+    memcpy(mf->node->data + mf->pos, buf, *size);
+    if (end > mf->node->len) mf->node->len = end;
+    mf->pos = end;
+    return 0;
+}
+static efi_status EFIAPI mock_get_info(void *file, const efi_guid *type,
+                                       u64 *size, void *buf)
+{
+    MockFile *mf = file;
+    if (type->data1 != 0x09576e93)
+        return EFI_ERR(3);
+    memset(buf, 0, *size);
+    *(u64 *)buf = 48 + 64;
+    efi_char16 *label = (efi_char16 *)((char *)buf + 48);
+    for (int i = 0; mf->vol->label[i]; i++)
+        label[i] = (efi_char16)mf->vol->label[i];
+    *size = 48 + 64;
+    return 0;
+}
+static efi_status EFIAPI mock_set_info(void *file, const efi_guid *type,
+                                       u64 size, void *buf)
+{
+    MockFile *mf = file;
+    (void)type; (void)size;
+    mf->node->len = (int)*(u64 *)((char *)buf + 8);   /* FileSize */
+    return 0;
+}
+static efi_status EFIAPI mock_flush(void *file) { (void)file; return 0; }
+
+static MockFile *mock_file_new(Vol *v, Node *n)
+{
+    MockFile *mf = calloc(1, sizeof(*mf));
+    mf->vt[1] = (void *)mock_open;      /* +8   */
+    mf->vt[2] = (void *)mock_close;     /* +16  */
+    mf->vt[3] = (void *)mock_delete;    /* +24  */
+    mf->vt[4] = (void *)mock_read;      /* +32  */
+    mf->vt[5] = (void *)mock_write;     /* +40  */
+    mf->vt[8] = (void *)mock_get_info;  /* +64  */
+    mf->vt[9] = (void *)mock_set_info;  /* +72  */
+    mf->vt[10] = (void *)mock_flush;    /* +80  */
+    mf->node = n;
+    mf->vol = v;
+    return mf;
+}
+static efi_status EFIAPI mock_open_volume(void *sfs, void **root)
+{
+    Vol *v = (Vol *)sfs;                        /* sfs_vt is member 0 */
+    *root = mock_file_new(v, &v->nodes[0]);
+    return 0;
+}
+static efi_status EFIAPI mock_handle_protocol(efi_handle handle,
+                                              const efi_guid *guid,
+                                              void **iface)
+{
+    if (guid->data1 == 0x5b1b31a1) {            /* LoadedImage */
+        *iface = g_loaded_image;
+        return 0;
+    }
+    if (guid->data1 == 0x964e5b22) {            /* SimpleFileSystem */
+        *iface = ((Vol *)handle)->sfs_vt;
+        return 0;
+    }
+    return EFI_ERR(14);
+}
+static efi_status EFIAPI mock_locate_handles(int type,
+                                             const efi_guid *guid,
+                                             void *key, u64 *count,
+                                             efi_handle **buffer)
+{
+    (void)type; (void)guid; (void)key;
+    *count = (u64)g_vol_count;
+    *buffer = malloc(sizeof(efi_handle) * g_vol_count);
+    for (int i = 0; i < g_vol_count; i++)
+        (*buffer)[i] = &g_vols[i];
+    return 0;
+}
+static efi_status EFIAPI mock_free_pool(void *p) { free(p); return 0; }
+
+static Vol *make_vol(const char *label, int with_bootx)
+{
+    Vol *v = &g_vols[g_vol_count++];
+    memset(v, 0, sizeof(*v));
+    strcpy(v->label, label);
+    v->sfs_vt[1] = (void *)mock_open_volume;
+    node_add(v, NULL, "", 1);                   /* root = nodes[0] */
+    if (with_bootx) {
+        Node *efi = node_add(v, &v->nodes[0], "EFI", 1);
+        Node *boot = node_add(v, efi, "BOOT", 1);
+        Node *f = node_add(v, boot, "BOOTX64.EFI", 0);
+        char big[4096];
+        memset(big, 'X', sizeof(big));
+        node_set(f, big, sizeof(big));
+    }
+    return v;
+}
+static Node *find_path(Vol *v, const char *a, const char *b)
+{
+    Node *d = node_find(v, &v->nodes[0], a);
+    return d && b ? node_find(v, d, b) : d;
+}
+
+int main(void)
+{
+    Vol *internal = make_vol("ESP", 1);         /* unrelated ESP first */
+    Vol *usb = make_vol("MASSANGO", 1);
+    /* Chainload: LoadedImage DeviceHandle is NULL. */
+    memset(g_loaded_image, 0, sizeof(g_loaded_image));
+    memset(g_bs, 0, sizeof(g_bs));
+    *(void **)(g_bs + 72) = (void *)mock_free_pool;
+    *(void **)(g_bs + 152) = (void *)mock_handle_protocol;
+    *(void **)(g_bs + 312) = (void *)mock_locate_handles;
+    memset(&g_mock_st, 0, sizeof(g_mock_st));
+    g_mock_st.boot_services = g_bs;
+    g_st = &g_mock_st;
+    g_image_handle = (efi_handle)0x1234;
+
+    fs_init();                                  /* load or create FS.DAT */
+    check("persistent after chainload (DeviceHandle NULL)",
+          g_storage_persistent == 1);
+    check("FS.DAT created on MASSANGO USB",
+          find_path(usb, "MASSANGO", "FS.DAT") != NULL);
+    check("nothing written to internal ESP",
+          find_path(internal, "MASSANGO", NULL) == NULL);
+
+    g_theme = 2;
+    strcpy(g_update_url, "https://update.massango.jp");
+    check("save with existing dir (WRITE-on-dir denied by fw)",
+          fs_save_if_changed() == 1);
+
+    /* Simulate reboot / next chainload. */
+    g_fs_ready = 0;
+    g_node_count = 0;
+    g_stor_scanned = 0;
+    g_stor_chosen = -1;
+    g_storage_persistent = 0;
+    g_storage_loaded = 0;
+    g_theme = 0;
+    strcpy(g_update_url, "https://example.invalid/manifest.txt");
+    fs_init();
+    check("settings survive reboot", g_storage_loaded == 1 && g_theme == 2);
+    check("update URL survives reboot",
+          strcmp(g_update_url, "https://update.massango.jp") == 0);
+
+    char url[256] = "https://update.massango.jp";
+    update_url_normalize(url, sizeof(url));
+    check("bare update host gains /manifest.txt",
+          strcmp(url, "https://update.massango.jp/manifest.txt") == 0);
+    strcpy(url, "https://update.massango.jp/");
+    update_url_normalize(url, sizeof(url));
+    check("trailing slash gains manifest.txt",
+          strcmp(url, "https://update.massango.jp/manifest.txt") == 0);
+
+    /* ESP write must truncate (SetInfo is at +72, not +64). */
+    check("esp write ok",
+          esp_write_boot_file((const efi_char16 *)L"BOOTX64.EFI",
+                              (const u8 *)"NEW", 3) == 1);
+    Node *bootx = NULL;
+    Node *efi = node_find(usb, &usb->nodes[0], "EFI");
+    Node *boot = efi ? node_find(usb, efi, "BOOT") : NULL;
+    if (boot) bootx = node_find(usb, boot, "BOOTX64.EFI");
+    check("BOOTX64.EFI truncated to new size on USB",
+          bootx && bootx->len == 3 && memcmp(bootx->data, "NEW", 3) == 0);
+
+    printf(fails ? "%d FAILURES\n" : "all storage checks pass\n", fails);
+    return fails != 0;
+}

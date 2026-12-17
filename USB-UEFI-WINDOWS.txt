@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.14 - UEFI USB boot image
+MASSANGO OS v1.15.15 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -212,3 +212,16 @@ v1.15.14 notes:
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.15 notes:
+- Settings/files persistence fix: FS.DAT is now found/created by
+  scanning all UEFI volumes (not only the boot device), so settings
+  survive `update` chainloads and reboots. Run `storage` to see
+  which volume was chosen and any error codes.
+- A bare update URL (https://update.massango.jp) works now;
+  /manifest.txt is appended automatically.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash). Note: the
+  currently running version must fetch this one first; if its
+  settings were RAM-only, set the update URL once more if needed.
