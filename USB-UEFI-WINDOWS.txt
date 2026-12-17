@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.39 - UEFI USB boot image
+MASSANGO OS v1.15.41 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -543,6 +543,36 @@ v1.15.37 notes:
   that tab, and closing the last tab closes the browser.
 - Opening the Browser from the dock or desktop icon no longer also
   opens the shell window behind it.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.41 notes:
+- FS.DAT persistence root-cause fix (found by the other Muse on
+  dev-muse, merged here): the SimpleFileSystem and BlockIO GUIDs
+  had 0x11d3 instead of 0x11d2, so firmware never matched them,
+  `storage` showed zero volumes, and settings reset every boot.
+  After updating, run `storage` - it should list volumes and say
+  persistent; then change a setting, reboot, and check it sticks.
+- Includes v1.15.40 below (deferred JS callbacks).
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.40 notes:
+- JS-dynamic pages step 1 (06:10 feedback item 2): deferred
+  callbacks now run after parsing - DOMContentLoaded / load
+  addEventListener, window.onload, setTimeout / setInterval
+  (interval runs once). Their document.write and
+  getElementById text assignment reach the page, and timers
+  queued by callbacks also run. Click handlers still never fire.
+- A near-blank JS shell now says why instead of showing nothing:
+  the uncaught JS error and/or "external JS n件は未実行" note
+  (Discord-class SPAs still cannot render; external bundles are
+  not fetched yet). console.error/warn go to the browser log.
 - v1.15.18 storage/usbmouse diagnostics are still in: if
   `storage` still says RAM only, or `usbmouse` still freezes,
   send a photo of the output / last "usb: ..." line.

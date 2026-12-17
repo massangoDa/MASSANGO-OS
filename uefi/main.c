@@ -406,6 +406,17 @@ static void present(void)
 {
     if (!g_back || !g_fb || g_dirty_x1 <= g_dirty_x0 || g_no_present)
         return;
+    /* Belt and braces: some callers set the dirty rect directly.
+     * Clamp to the framebuffer so the Blt/CPU copy below can never
+     * touch memory outside the backbuffer/framebuffer. */
+    if (g_dirty_x0 < 0) g_dirty_x0 = 0;
+    if (g_dirty_y0 < 0) g_dirty_y0 = 0;
+    if (g_dirty_x1 > (int)g_fb_w) g_dirty_x1 = (int)g_fb_w;
+    if (g_dirty_y1 > (int)g_fb_h) g_dirty_y1 = (int)g_fb_h;
+    if (g_dirty_x1 <= g_dirty_x0 || g_dirty_y1 <= g_dirty_y0) {
+        g_dirty_x0 = g_dirty_y0 = g_dirty_x1 = g_dirty_y1 = 0;
+        return;
+    }
     /* Frame pacing: hold presents to the target rate (30/60/120) so
      * animation and cursor motion are even instead of bursty. The
      * wait is bounded by one frame interval. */
@@ -653,6 +664,30 @@ static void apply_layout(void)
         g_win_h = g_design_h - 120;
     }
 }
+/* Keep a free window fully inside the logical desktop: shrink it
+ * first, then clamp the position (the old drag clamp did position
+ * only, so an oversized window at 125%/150% display scale got a
+ * negative y and its titlebar vanished above the top bar). */
+static void clamp_window_rect(int *x, int *y, int *w, int *h)
+{
+    if (*w > g_design_w - 32) *w = g_design_w - 32;
+    if (*h > g_design_h - 120) *h = g_design_h - 120;
+    if (*x + *w > g_design_w) *x = g_design_w - *w;
+    if (*x < 0) *x = 0;
+    if (*y + *h > g_design_h - 48) *y = g_design_h - 48 - *h;
+    if (*y < 40) *y = 40;
+}
+static void clamp_shell_geometry(void)
+{
+    if (g_win_max) {
+        g_win_x = 16; g_win_y = 54;
+        g_win_w = g_design_w - 32; g_win_h = g_design_h - 120;
+    } else if (!g_tiling) {
+        clamp_window_rect(&g_win_x, &g_win_y, &g_win_w, &g_win_h);
+    }
+    if (g_free_valid)
+        clamp_window_rect(&g_free_x, &g_free_y, &g_free_w, &g_free_h);
+}
 static int g_dock_active = -1;
 static int g_have_ip;
 static int g_theme = 0;          /* 0 bloom, 1 sunset, 2 graphite */
@@ -784,10 +819,17 @@ static void fill_rect_px(int x, int y, int w, int h, u32 rgb)
     }
 }
 
-/* design-space rect (1280x720) */
+/* design-space rect; size from the scaled edges so adjacent rects
+ * tile exactly (sw(w) alone left a 1px seam at non-integer scales,
+ * e.g. the taskbar stopped one row short at 1366x768). A positive
+ * size still paints at least 1px so hairlines survive at 50%. */
 static void rect(int x, int y, int w, int h, u32 rgb)
 {
-    fill_rect_px(sx(x), sy(y), sw(w), sw(h), rgb);
+    int pw = sx(x + w) - sx(x);
+    int ph = sy(y + h) - sy(y);
+    if (w > 0 && pw < 1) pw = 1;
+    if (h > 0 && ph < 1) ph = 1;
+    fill_rect_px(sx(x), sy(y), pw, ph, rgb);
 }
 
 static void frame(int x, int y, int w, int h, int t, u32 rgb)
@@ -813,7 +855,11 @@ static int isqrt_int(int v)
 }
 static void blend_px(int px, int py, u32 rgb, int alpha)
 {
-    if (alpha <= 0 || !g_back)
+    /* Callers pass design-space shapes that can sit partly or fully
+     * off-screen (popups/menus at display scale != 100%); never
+     * write outside the backbuffer. */
+    if (alpha <= 0 || !g_back ||
+        px < 0 || py < 0 || px >= (int)g_fb_w || py >= (int)g_fb_h)
         return;
     if (alpha > 255) alpha = 255;
     u32 *dstp = g_back + (u64)py * g_fb_pitch + px;
@@ -832,6 +878,15 @@ static void blend_px(int px, int py, u32 rgb, int alpha)
 }
 static void mark_dirty_rect(int x0, int y0, int x1, int y1)
 {
+    /* The dirty rect feeds present()'s Blt/CPU copy, so it must
+     * never extend past the framebuffer (off-screen text/shapes
+     * used to push it out and corrupt memory on present). */
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)g_fb_w) x1 = (int)g_fb_w;
+    if (y1 > (int)g_fb_h) y1 = (int)g_fb_h;
+    if (x1 <= x0 || y1 <= y0)
+        return;
     if (g_dirty_x1 <= g_dirty_x0) {
         g_dirty_x0 = x0; g_dirty_y0 = y0; g_dirty_x1 = x1; g_dirty_y1 = y1;
     } else {
@@ -843,7 +898,12 @@ static void mark_dirty_rect(int x0, int y0, int x1, int y1)
 }
 static void blend_span(int px, int py, int count, u32 rgb, int alpha)
 {
-    if (count <= 0 || alpha <= 0 || !g_back)
+    if (count <= 0 || alpha <= 0 || !g_back ||
+        py < 0 || py >= (int)g_fb_h)
+        return;
+    if (px < 0) { count += px; px = 0; }
+    if (px + count > (int)g_fb_w) count = (int)g_fb_w - px;
+    if (count <= 0)
         return;
     if (alpha > 255) alpha = 255;
     u32 *dst = g_back + (u64)py * g_fb_pitch + px;
@@ -890,6 +950,8 @@ static void rounded_rect_alpha(int x, int y, int w, int h, int radius,
     if (!g_back || alpha <= 0)
         return;
     int x0 = sx(x), y0 = sy(y), x1 = sx(x + w), y1 = sy(y + h);
+    if (x1 <= 0 || y1 <= 0 || x0 >= (int)g_fb_w || y0 >= (int)g_fb_h)
+        return; /* fully off-screen: no stray AA pixels at the edge */
     int r = sw(radius);
     if (r > (x1 - x0) / 2) r = (x1 - x0) / 2;
     if (r > (y1 - y0) / 2) r = (y1 - y0) / 2;
@@ -919,6 +981,8 @@ static void rounded_frame_alpha(int x, int y, int w, int h, int radius,
     if (!g_back || alpha <= 0)
         return;
     int x0 = sx(x), y0 = sy(y), x1 = sx(x + w), y1 = sy(y + h);
+    if (x1 <= 0 || y1 <= 0 || x0 >= (int)g_fb_w || y0 >= (int)g_fb_h)
+        return; /* fully off-screen: no stray AA pixels at the edge */
     int r = sw(radius);
     if (r > (x1 - x0) / 2) r = (x1 - x0) / 2;
     if (r > (y1 - y0) / 2) r = (y1 - y0) / 2;
@@ -954,10 +1018,15 @@ static void rounded_gradient(int x, int y, int w, int h, int radius,
                              u32 top_rgb, u32 bot_rgb)
 {
     int x0 = sx(x), y0 = sy(y), x1 = sx(x + w), y1 = sy(y + h);
+    if (x1 <= 0 || y1 <= 0 || x0 >= (int)g_fb_w || y0 >= (int)g_fb_h)
+        return; /* fully off-screen (e.g. popup at 150% scale) */
     int r = sw(radius);
     if (r > (x1 - x0) / 2) r = (x1 - x0) / 2;
     if (r > (y1 - y0) / 2) r = (y1 - y0) / 2;
-    for (int py = y0; py < y1; py++) {
+    /* Iterate only on-screen rows; fill_rect_px/blend_px clip x. */
+    int py0 = y0 < 0 ? 0 : y0;
+    int py1 = y1 > (int)g_fb_h ? (int)g_fb_h : y1;
+    for (int py = py0; py < py1; py++) {
         int t = (y1 - y0) > 1 ? (py - y0) * 255 / (y1 - y0 - 1) : 0;
         int rr = (int)((top_rgb >> 16) & 0xff) +
                  ((int)((bot_rgb >> 16) & 0xff) -
@@ -5490,7 +5559,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.39)\r\n"
+                   "MASSANGO-Browser/1.15.41)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -7066,7 +7135,9 @@ static void browser_log_line(const char *text)
 {
     if (g_browser_log_count < 10)
         copy_bounded(g_browser_log[g_browser_log_count++], 160, text);
-    print_line(text);
+#ifndef MASSANGO_HOST_TEST
+    print_line(text);           /* host tests have no console */
+#endif
 }
 static void page_line_begin(int kind)
 {
@@ -9780,6 +9851,17 @@ static int g_js_anon_seq;
 static int g_js_func_count;
 static char g_js_write[8192];
 static int g_js_write_len;
+/* Deferred callbacks (DOMContentLoaded / load / onload /
+ * setTimeout / setInterval): SPA shells render from these, so
+ * they are queued during parsing and run once the page is parsed.
+ * Each entry is the callback expression source, or \x01 + code
+ * for setTimeout("code", ...). */
+#define JS_DEFER_MAX 16
+static char g_js_defer[JS_DEFER_MAX][1024];
+static int g_js_defer_count;
+static int g_js_error_count;    /* uncaught throws this page */
+static char g_js_last_error[160];
+static int g_js_ext_count;      /* external <script src> skipped */
 static int g_js_budget;         /* statements left this page */
 static int g_js_call_depth;
 static int g_js_returning;
@@ -14007,8 +14089,10 @@ static void js_parse_cmp(js_parser *ps, char *out, int cap)
             int n = slen(ops[i]);
             int match = 1;
             for (int j = 0; j < n; j++)
-                if (ps->p[j] != ops[i][j])
+                if (ps->p[j] != ops[i][j]) {
                     match = 0;
+                    break;      /* do not read past the NUL */
+                }
             if (match) {
                 op = ops[i];
                 ps->p += n;
@@ -14248,6 +14332,81 @@ static int js_word_at(const char *p, const char *end, const char *word)
             return 0;
     return p + n >= end || !js_is_ident(p[n]);
 }
+/* Extract the idx-th top-level argument of a call whose '(' is at
+ * open; returns 1 when present. */
+static int js_call_arg(const char *open, int idx, char *out, int cap)
+{
+    const char *p = open + 1;
+    for (int a = 0;; a++) {
+        while (js_is_space(*p))
+            p++;
+        const char *q = p;
+        int depth = 0;
+        char quote = 0;
+        for (; *q; q++) {
+            char c = *q;
+            if (quote) {
+                if (c == quote && q[-1] != '\\')
+                    quote = 0;
+                continue;
+            }
+            if (c == '\'' || c == '"' || c == '`')
+                quote = c;
+            else if (c == '(' || c == '[' || c == '{')
+                depth++;
+            else if (c == ')' || c == ']' || c == '}') {
+                if (depth == 0)
+                    break;
+                depth--;
+            } else if (c == ',' && depth == 0)
+                break;
+        }
+        if (a == idx) {
+            int n = (int)(q - p);
+            while (n > 0 && js_is_space(p[n - 1]))
+                n--;
+            if (n >= cap)
+                n = cap - 1;
+            for (int i = 0; i < n; i++)
+                out[i] = p[i];
+            out[n] = 0;
+            return n > 0;
+        }
+        if (*q != ',')
+            return 0;
+        p = q + 1;
+    }
+}
+static void js_defer_add(const char *expr)
+{
+    while (js_is_space(*expr))
+        expr++;
+    if (!expr[0] || g_js_defer_count >= JS_DEFER_MAX)
+        return;
+    copy_bounded(g_js_defer[g_js_defer_count++], 1024, expr);
+}
+/* Queue a setTimeout/setInterval callback: a function value, or
+ * a quoted code string stored behind a \x01 marker. */
+static void js_defer_timer(const char *cb)
+{
+    while (js_is_space(*cb))
+        cb++;
+    if ((*cb == '\'' || *cb == '"') && g_js_defer_count < JS_DEFER_MAX) {
+        char *dst = g_js_defer[g_js_defer_count];
+        int oi = 0;
+        dst[oi++] = 1;
+        for (const char *p = cb + 1; *p && *p != *cb && oi < 1022; p++) {
+            if (*p == '\\' && p[1])
+                p++;
+            dst[oi++] = *p;
+        }
+        dst[oi] = 0;
+        if (oi > 1)
+            g_js_defer_count++;
+        return;
+    }
+    js_defer_add(cb);
+}
 /* Execute one simple statement (no if/for/while/function header). */
 static void js_exec_stmt(char *st, const char *base_url)
 {
@@ -14469,6 +14628,70 @@ static void js_exec_stmt(char *st, const char *base_url)
             js_eval(eq + 1, val, sizeof(val), base_url);
             if (val[0])
                 page_add_wrapped(val, 0, "");
+        }
+        return;
+    }
+    /* Deferred rendering hooks: queue the callback to run after
+     * the page is parsed (see js_run_deferred). Other event types
+     * (click, ...) never fire in the document browser. */
+    {
+        const char *open = NULL;
+        int kind = 0;           /* 1 = addEventListener, 2 = timer */
+        if (starts(st, "document.addEventListener(") ||
+            starts(st, "window.addEventListener(") ||
+            starts(st, "addEventListener("))
+            kind = 1;
+        else if (starts(st, "setTimeout(") ||
+                 starts(st, "window.setTimeout(") ||
+                 starts(st, "setInterval(") ||
+                 starts(st, "window.setInterval("))
+            kind = 2;           /* interval runs once, after parse */
+        if (kind) {
+            open = st;
+            while (*open != '(')
+                open++;
+            char arg[1024];
+            if (kind == 2) {
+                if (js_call_arg(open, 0, arg, sizeof(arg)))
+                    js_defer_timer(arg);
+            } else if (js_call_arg(open, 0, arg, sizeof(arg))) {
+                /* event name: strip the quotes */
+                char ev[48];
+                int oi = 0;
+                for (int i = 0; arg[i] && oi < 47; i++)
+                    if (arg[i] != '\'' && arg[i] != '"' &&
+                        arg[i] != '`')
+                        ev[oi++] = arg[i];
+                ev[oi] = 0;
+                if ((seq(ev, "DOMContentLoaded") || seq(ev, "load") ||
+                     seq(ev, "readystatechange")) &&
+                    js_call_arg(open, 1, arg, sizeof(arg)))
+                    js_defer_add(arg);
+            }
+            return;
+        }
+        if (starts(st, "window.onload") ||
+            starts(st, "document.onload") ||
+            (starts(st, "onload") && !js_is_ident(st[6]))) {
+            const char *eq = st;
+            while (*eq && *eq != '=')
+                eq++;
+            if (*eq == '=' && eq[1] != '=' && eq[1] != '>')
+                js_defer_add(eq + 1);
+            return;
+        }
+    }
+    if (starts(st, "console.error(") || starts(st, "console.warn(")) {
+        const char *open = st;
+        while (*open != '(')
+            open++;
+        char arg[512];
+        if (js_call_arg(open, 0, arg, sizeof(arg))) {
+            js_eval(arg, val, sizeof(val), base_url);
+            char line[160];
+            copy_bounded(line, sizeof(line), "console: ");
+            append_bounded(line, sizeof(line), val);
+            browser_log_line(line);
         }
         return;
     }
@@ -16310,6 +16533,26 @@ static void js_exec_range(const char *p, const char *end,
         }
     }
 }
+static void parse_html_page(const char *html, const char *base_url_in,
+                            int depth, int append);
+/* Record an uncaught throw so a blank JS shell can say why. */
+static void js_note_error(void)
+{
+    g_js_error_count++;
+    int oi = 0;
+    for (int i = 0; g_js_throw_val[i] && oi < 150; i++) {
+        unsigned char c = (unsigned char)g_js_throw_val[i];
+        g_js_last_error[oi++] = c < 32 ? ' ' : (char)c;
+    }
+    g_js_last_error[oi] = 0;
+    if (!g_js_last_error[0])
+        copy_bounded(g_js_last_error, sizeof(g_js_last_error),
+                     "(no message)");
+    char line[160];
+    copy_bounded(line, sizeof(line), "js error: ");
+    append_bounded(line, sizeof(line), g_js_last_error);
+    browser_log_line(line);
+}
 static void js_run(const char *script, const char *base_url)
 {
     if (g_js_budget <= 0)
@@ -16318,9 +16561,59 @@ static void js_run(const char *script, const char *base_url)
     g_js_flow = 0;
     g_js_throwing = 0;
     js_exec_range(script, script + slen(script), base_url);
+    if (g_js_throwing)
+        js_note_error();
     g_js_returning = 0;
     g_js_flow = 0;
     g_js_throwing = 0;
+}
+/* Run queued DOMContentLoaded/load/timer callbacks after parsing;
+ * their document.write output is parsed and appended to the page,
+ * and getElementById text assignment appends a line as usual.
+ * Callbacks may queue more timers: drain a few rounds. */
+static void js_run_deferred(const char *base_url)
+{
+    for (int round = 0; round < 4 && g_js_defer_count > 0; round++) {
+        static char queue[JS_DEFER_MAX][1024];
+        int n = g_js_defer_count;
+        for (int i = 0; i < n; i++)
+            copy_bounded(queue[i], 1024, g_js_defer[i]);
+        g_js_defer_count = 0;
+        for (int i = 0; i < n; i++) {
+            g_js_write_len = 0;
+            g_js_write[0] = 0;
+            if (g_js_budget < 2000)
+                g_js_budget = 20000;
+            if (queue[i][0] == 1) {
+                js_run(queue[i] + 1, base_url);
+            } else {
+                char enc[512];
+                int is_num = 0, is_arr = 0;
+                js_eval_full(queue[i], enc, sizeof(enc), base_url,
+                             &is_num, &is_arr);
+                const char *fn = enc[0] == JS_FN_MARK ? enc + 1
+                                 : queue[i];
+                char args[4][256];
+                int anum[4] = {0, 0, 0, 0};
+                int aarr[4] = {0, 0, 0, 0};
+                char out[512];
+                int onum = 0, oarr = 0;
+                g_js_throwing = 0;
+                js_call(fn, args, anum, aarr, 0, out, sizeof(out),
+                        &onum, &oarr, base_url);
+                if (g_js_throwing) {
+                    js_note_error();
+                    g_js_throwing = 0;
+                }
+            }
+            if (g_js_write_len > 0) {
+                static char written[8192];
+                copy_bounded(written, sizeof(written), g_js_write);
+                parse_html_page(written, base_url, 1, 1);
+            }
+        }
+    }
+    g_js_defer_count = 0;
 }
 
 /* --- HTML parser: block/inline layout with CSS/JS subset -------------- */
@@ -16512,6 +16805,10 @@ static void parse_html_page(const char *html, const char *base_url_in,
         g_js_class_count = 0;
         g_js_ctx_class[0] = 0;
         g_js_budget = 20000;
+        g_js_defer_count = 0;
+        g_js_error_count = 0;
+        g_js_last_error[0] = 0;
+        g_js_ext_count = 0;
         g_js_redirect[0] = 0;
         g_meta_refresh[0] = 0;
         g_form_action[0] = 0;
@@ -17047,6 +17344,8 @@ static void parse_html_page(const char *html, const char *base_url_in,
                 if (!IN_TAG("noscript")) {
                     if (seq(tag, "style")) {
                         parse_css(raw);
+                    } else if (depth < 3 && src[0]) {
+                        g_js_ext_count++;
                     } else if (depth < 3 && !src[0]) {
                         /* Inline JS only: fetching external frameworks
                          * to run a subset interpreter on them costs
@@ -17908,6 +18207,30 @@ static void parse_html_page(const char *html, const char *base_url_in,
         btn_pending = -1;
     } else {
         FLUSH_PARA(0);
+    }
+    if (depth == 0 && !append) {
+        /* DOMContentLoaded / load / timer callbacks render here */
+        js_run_deferred(base_url);
+        /* A near-blank page that needed JS says why, instead of
+         * silently showing an empty shell (Discord-class SPAs). */
+        if (g_page_count <= 2 &&
+            (g_js_error_count > 0 || g_js_ext_count > 0)) {
+            char line[256];
+            if (g_js_error_count > 0) {
+                copy_bounded(line, sizeof(line),
+                             "JSエラーで止まっています: ");
+                append_bounded(line, sizeof(line), g_js_last_error);
+                page_add_wrapped(line, 9, "");
+            }
+            if (g_js_ext_count > 0) {
+                copy_bounded(line, sizeof(line), "外部JS ");
+                fmt_num(line, sizeof(line), g_js_ext_count);
+                append_bounded(line, sizeof(line),
+                               "件は未実行です。JSで描画するサイト"
+                               "（Discord等）はまだ表示できません。");
+                page_add_wrapped(line, 9, "");
+            }
+        }
     }
     #undef FINALIZE_OPTION
     #undef CLOSE_SELECT
@@ -21801,7 +22124,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.39"
+#define MASSANGO_VERSION "1.15.41"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -23225,7 +23548,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.39 x86_64 uefi");
+        print_line("MASSANGO 1.15.41 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -23703,7 +24026,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.39 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.41 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -24003,9 +24326,18 @@ static void do_dhcp(void);
 
 static void popup_rect(int *x, int *y, int *w, int *h)
 {
-    if (g_popup == 1) { *x = 904; *y = 342; *w = 360; *h = 316; }
-    else if (g_popup == 2) { *x = 884; *y = 186; *w = 380; *h = 472; }
-    else { *x = g_popup_x; *y = g_popup_y; *w = 270; *h = 256; }
+    if (g_popup == 1) { *w = 360; *h = 316; }       /* calendar */
+    else if (g_popup == 2) { *w = 380; *h = 472; }  /* quick settings */
+    else { *x = g_popup_x; *y = g_popup_y; *w = 270; *h = 256; return; }
+    /* Anchor to the bottom-right of the logical desktop, above the
+     * taskbar. The old fixed 1280x720 coordinates put both popups
+     * fully off-screen at 125%/150% display scale (and floating
+     * mid-screen at 50%); at 100% this reproduces them exactly. */
+    *x = g_design_w - *w - 16;
+    *y = TASKBAR_Y - *h - 14;
+    if (*x < 0) *x = 0;
+    if (*y > g_design_h - *h) *y = g_design_h - *h;
+    if (*y < 0) *y = 0;
 }
 /* Slider drag: draw sites register their rect + kind; mouse_poll
  * starts a drag on press and tracks while the button is held.
@@ -24455,6 +24787,7 @@ static void mouse_click(int dx, int dy)
                     g_win_x = g_free_x; g_win_y = g_free_y;
                     g_win_w = g_free_w; g_win_h = g_free_h;
                 }
+                clamp_shell_geometry();
             } else {
                 if (!g_tiling) {
                     g_free_x = g_win_x; g_free_y = g_win_y;
@@ -24816,11 +25149,8 @@ static int shell_drag_press(int super, int dx, int dy, int app_open)
             g_win_h = nh;
             g_win_x = dx - off_x;
             g_win_y = dy - off_y;
-            if (g_win_x < 0) g_win_x = 0;
-            if (g_win_y < 40) g_win_y = 40;
-            if (g_win_x + g_win_w > g_design_w) g_win_x = g_design_w - g_win_w;
-            if (g_win_y + g_win_h > TASKBAR_Y) g_win_y = TASKBAR_Y - g_win_h;
             g_win_max = 0;
+            clamp_shell_geometry();
             g_tiling = 0;
             layout_changed = 1;
         } else if (g_tiling) {
@@ -25061,8 +25391,10 @@ static void mouse_poll(void)
                 int nh = g_drag_start_h + (dy - g_drag_start_y);
                 if (nw < 420) nw = 420;
                 if (nh < 260) nh = 260;
-                if (g_win_x + nw > 1272) nw = 1272 - g_win_x;
-                if (g_win_y + nh > 664) nh = 664 - g_win_y;
+                if (g_win_x + nw > g_design_w - 8)
+                    nw = g_design_w - 8 - g_win_x;
+                if (g_win_y + nh > TASKBAR_Y - 8)
+                    nh = TASKBAR_Y - 8 - g_win_y;
                 if (nw != g_win_w || nh != g_win_h) {
                     g_win_w = nw;
                     g_win_h = nh;
@@ -25185,10 +25517,11 @@ static void mouse_poll(void)
         if (g_drag_mode == 1 && left) {
             int nx = dx - g_drag_off_x;
             int ny = dy - g_drag_off_y;
-            if (nx < 0) nx = 0;
-            if (ny < 40) ny = 40;
+            clamp_shell_geometry();
             if (nx + g_win_w > g_design_w) nx = g_design_w - g_win_w;
+            if (nx < 0) nx = 0;
             if (ny + g_win_h > TASKBAR_Y) ny = TASKBAR_Y - g_win_h;
+            if (ny < 40) ny = 40;
             if (nx != g_win_x || ny != g_win_y) {
                 g_win_x = nx;
                 g_win_y = ny;
@@ -26043,6 +26376,7 @@ static void handle_super_shortcut(u16 ch)
             } else {
                 g_win_x = 180; g_win_y = 90; g_win_w = 920; g_win_h = 520;
             }
+            clamp_shell_geometry();
         }
         draw_shell_static();
         print_line(g_tiling ? "tiling: on (Win+drag moves window, Win+right-drag split)"
@@ -27807,7 +28141,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.39 - Powered by MASSANGO - built from scratch");
+                            "v1.15.41 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -29643,7 +29977,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.39  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.41  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
@@ -29845,6 +30179,10 @@ static void compute_display_scale(void)
     if (g_scale256 < 48) g_scale256 = 48;
     g_xoff = ((int)g_fb_w - (g_design_w * g_scale256) / 256) / 2;
     g_yoff = ((int)g_fb_h - (g_design_h * g_scale256) / 256) / 2;
+    /* The shell window kept its 1280x720-era geometry across scale
+     * changes, ending up partly/fully off the smaller desktop at
+     * 125%/150% with its caption buttons unreachable. */
+    clamp_shell_geometry();
 }
 static void apply_cursor_pref(void)
 {
