@@ -1696,6 +1696,15 @@ static void draw_app_icon(int cx, int cy, int s, int kind)
                          s / 2, s / 2, 3,
                          i == 4 ? COL_ACCENT : 0x35967a);
         circle_aa(cx + s * 2 / 3, cy - s * 2 / 3, 3, COL_GOLD, 255);
+    } else if (kind == 17) {            /* clock */
+        circle_aa(cx, cy, s, 0x0d141f, 255);
+        ring_aa(cx, cy, s, 3, 0x9fd8ff, 255);
+        for (int i = 0; i <= 6; i++)
+            circle_aa(cx, cy - i * s / 8, 2, COL_TEXT, 255);
+        for (int i = 0; i <= 5; i++)
+            circle_aa(cx + i * s / 8, cy + i * s / 16, 2,
+                      COL_TEXT, 255);
+        circle_aa(cx, cy, 3, COL_GOLD, 255);
     } else {                            /* settings gear */
         for (int i = 0; i < 8; i++) {
             static const int dx8[8] = {0, 7, 10, 7, 0, -7, -10, -7};
@@ -3634,7 +3643,7 @@ static const char *const g_commands[] = {
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
     "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
-    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play",
+    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock",
     NULL
 };
 
@@ -5464,7 +5473,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.35)\r\n"
+                   "MASSANGO-Browser/1.15.36)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -21684,7 +21693,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.35"
+#define MASSANGO_VERSION "1.15.36"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -22504,6 +22513,447 @@ static void run_settings(void);
 static void run_lock_screen(void);
 static void input_reset_buttons(void);
 
+/* --- Clock: analog clock + stopwatch + countdown timer --------------
+ * Pure core (hand geometry, stopwatch/timer state machines, duration
+ * formatting) is host-tested in tools/clock_test.c; the GUI loop is
+ * keyboard-first like Snake. Wall time comes from UEFI GetTime,
+ * stopwatch/timer from the TSC millisecond clock. */
+static const short g_sin60[60] = {
+    0, 105, 208, 309, 407, 500, 588, 669, 743, 809,
+    866, 914, 951, 978, 995, 1000, 995, 978, 951, 914,
+    866, 809, 743, 669, 588, 500, 407, 309, 208, 105,
+    0, -105, -208, -309, -407, -500, -588, -669, -743, -809,
+    -866, -914, -951, -978, -995, -1000, -995, -978, -951, -914,
+    -866, -809, -743, -669, -588, -500, -407, -309, -208, -105,
+};
+/* Hand endpoint offset for an angle given in milli-steps of 1/60 turn
+ * (0 = pointing up, 15000 = right, clockwise). Linear interpolation
+ * between table entries keeps the second hand smooth. */
+static void clock_hand(int step60_milli, int len, int *dx, int *dy)
+{
+    int v = step60_milli % 60000;
+    if (v < 0)
+        v += 60000;
+    int i = v / 1000, frac = v % 1000;
+    int s0 = g_sin60[i], s1 = g_sin60[(i + 1) % 60];
+    int c0 = g_sin60[(i + 15) % 60], c1 = g_sin60[(i + 16) % 60];
+    int s = s0 + (s1 - s0) * frac / 1000;
+    int c = c0 + (c1 - c0) * frac / 1000;
+    *dx = len * s / 1000;
+    *dy = -len * c / 1000;
+}
+
+#define CLOCK_LAPS 8
+typedef struct {
+    int running;
+    u64 accum_ms;               /* banked time from earlier runs */
+    u64 start_ms;               /* clock reading at last start */
+    u64 laps[CLOCK_LAPS];       /* total elapsed at each lap */
+    int lap_count;
+} stopwatch;
+static u64 sw_elapsed(const stopwatch *sw, u64 now_ms)
+{
+    u64 t = sw->accum_ms;
+    if (sw->running && now_ms > sw->start_ms)
+        t += now_ms - sw->start_ms;
+    return t;
+}
+static void sw_toggle(stopwatch *sw, u64 now_ms)
+{
+    if (sw->running) {
+        sw->accum_ms = sw_elapsed(sw, now_ms);
+        sw->running = 0;
+    } else {
+        sw->start_ms = now_ms;
+        sw->running = 1;
+    }
+}
+static void sw_reset(stopwatch *sw)
+{
+    sw->running = 0;
+    sw->accum_ms = 0;
+    sw->start_ms = 0;
+    sw->lap_count = 0;
+}
+static int sw_lap(stopwatch *sw, u64 now_ms)
+{
+    if (!sw->running || sw->lap_count >= CLOCK_LAPS)
+        return 0;
+    sw->laps[sw->lap_count++] = sw_elapsed(sw, now_ms);
+    return 1;
+}
+
+#define TIMER_MAX_MS (99ull * 3600 * 1000)
+typedef struct {
+    int running;
+    int fired;                  /* reached zero, alarm pending/done */
+    u64 set_ms;                 /* configured duration */
+    u64 remain_ms;              /* remaining when last paused/set */
+    u64 start_ms;
+} countdown;
+static u64 timer_remaining(const countdown *t, u64 now_ms)
+{
+    if (!t->running)
+        return t->remain_ms;
+    u64 used = now_ms > t->start_ms ? now_ms - t->start_ms : 0;
+    return used >= t->remain_ms ? 0 : t->remain_ms - used;
+}
+static void timer_adjust(countdown *t, i64 delta_ms)
+{
+    if (t->running)
+        return;
+    i64 v = (i64)t->set_ms + delta_ms;
+    if (v < 0)
+        v = 0;
+    if ((u64)v > TIMER_MAX_MS)
+        v = (i64)TIMER_MAX_MS;
+    t->set_ms = (u64)v;
+    t->remain_ms = t->set_ms;
+    t->fired = 0;
+}
+static void timer_toggle(countdown *t, u64 now_ms)
+{
+    if (t->running) {
+        t->remain_ms = timer_remaining(t, now_ms);
+        t->running = 0;
+    } else if (t->remain_ms > 0) {
+        t->start_ms = now_ms;
+        t->running = 1;
+        t->fired = 0;
+    }
+}
+static void timer_reset(countdown *t)
+{
+    t->running = 0;
+    t->fired = 0;
+    t->remain_ms = t->set_ms;
+}
+/* Returns 1 exactly once, on the poll where the timer hits zero. */
+static int timer_poll(countdown *t, u64 now_ms)
+{
+    if (t->running && timer_remaining(t, now_ms) == 0) {
+        t->running = 0;
+        t->remain_ms = 0;
+        t->fired = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/* "MM:SS.cc", or "H:MM:SS.cc" once past an hour. Bounded, no libc. */
+static void clock_fmt_dur(char *buf, int cap, u64 ms)
+{
+    u64 cs = ms / 10;
+    int centis = (int)(cs % 100);
+    u64 sec = cs / 100;
+    int s = (int)(sec % 60), m = (int)((sec / 60) % 60);
+    int h = (int)(sec / 3600);
+    char tmp[24];
+    int n = 0;
+    if (h > 0) {
+        char rev[8];
+        int rn = 0;
+        while (h > 0) {
+            rev[rn++] = (char)('0' + h % 10);
+            h /= 10;
+        }
+        while (rn > 0)
+            tmp[n++] = rev[--rn];
+        tmp[n++] = ':';
+        tmp[n++] = (char)('0' + m / 10);
+        tmp[n++] = (char)('0' + m % 10);
+    } else {
+        tmp[n++] = (char)('0' + m / 10);
+        tmp[n++] = (char)('0' + m % 10);
+    }
+    tmp[n++] = ':';
+    tmp[n++] = (char)('0' + s / 10);
+    tmp[n++] = (char)('0' + s % 10);
+    tmp[n++] = '.';
+    tmp[n++] = (char)('0' + centis / 10);
+    tmp[n++] = (char)('0' + centis % 10);
+    tmp[n] = 0;
+    copy_bounded(buf, cap, tmp);
+}
+
+static u64 clock_now_ms(void)
+{
+    if (!g_tsc_per_ms)
+        return 0;
+    return read_tsc() / g_tsc_per_ms;
+}
+
+enum { CLOCK_MODE_CLOCK = 0, CLOCK_MODE_SW, CLOCK_MODE_TIMER };
+static void clock_draw(int mode, const stopwatch *sw,
+                       const countdown *tm, u64 now_ms, int alarm)
+{
+    mouse_hide();
+    int wx = 240, wy = 70, ww = 800, wh = 560;
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Clock");
+    /* mode tabs */
+    static const char *const tabs[3] = {"1 Clock", "2 Stopwatch",
+                                        "3 Timer"};
+    int tx = wx + ww - 28;
+    for (int i = 2; i >= 0; i--) {
+        int tw = text_width(1, 0, tabs[i]) + 28;
+        tx -= tw;
+        rounded_rect(tx, wy + 20, tw - 8, 34, 10,
+                     i == mode ? COL_ACCENT : 0x232f42);
+        draw_text(tx + 14, wy + 28, 1, 0,
+                  i == mode ? COL_BG_TOP : COL_DIM, tabs[i]);
+    }
+    /* analog face */
+    int cx = wx + 230, cy = wy + 300, r = 185;
+    circle_aa(cx, cy, r, 0x0d141f, 255);
+    ring_aa(cx, cy, r, 3, COL_BORDER, 255);
+    for (int i = 0; i < 60; i++) {
+        int big = i % 5 == 0;
+        int x1, y1, x2, y2;
+        clock_hand(i * 1000, r - (big ? 26 : 14), &x1, &y1);
+        clock_hand(i * 1000, r - 8, &x2, &y2);
+        int steps = big ? 18 : 6;
+        for (int k = 0; k <= steps; k++)
+            circle_aa(cx + x1 + (x2 - x1) * k / steps,
+                      cy + y1 + (y2 - y1) * k / steps,
+                      big ? 3 : 1, big ? COL_TEXT : COL_FAINT, 255);
+    }
+    efi_time now;
+    int have_time = get_time(&now) == 0;
+    if (have_time) {
+        int dx, dy;
+        /* hour hand: 5 steps per hour plus minute drift */
+        clock_hand(((now.hour % 12) * 5 + now.minute / 12) * 1000 +
+                       (now.minute % 12) * 1000 / 12,
+                   r - 78, &dx, &dy);
+        for (int k = 0; k <= 40; k++)
+            circle_aa(cx + dx * k / 40, cy + dy * k / 40, 6,
+                      COL_TEXT, 255);
+        clock_hand(now.minute * 1000 + now.second * 1000 / 60,
+                   r - 46, &dx, &dy);
+        for (int k = 0; k <= 40; k++)
+            circle_aa(cx + dx * k / 40, cy + dy * k / 40, 4,
+                      COL_TEXT, 255);
+        /* second hand from TSC phase within the current second */
+        int sub = g_tsc_per_ms ? (int)(now_ms % 1000) : 0;
+        clock_hand(now.second * 1000 + sub, r - 30, &dx, &dy);
+        for (int k = 0; k <= 40; k++)
+            circle_aa(cx + dx * k / 40, cy + dy * k / 40, 2,
+                      COL_GOLD, 255);
+        int bx, by;
+        clock_hand(now.second * 1000 + sub + 30000, 34, &bx, &by);
+        for (int k = 0; k <= 10; k++)
+            circle_aa(cx + bx * k / 10, cy + by * k / 10, 2,
+                      COL_GOLD, 255);
+    }
+    circle_aa(cx, cy, 8, COL_ACCENT, 255);
+    circle_aa(cx, cy, 3, COL_BG_TOP, 255);
+
+    /* right column */
+    int rx = wx + 470;
+    char line[96];
+    if (have_time) {
+        int hour = now.hour;
+        const char *ampm = "";
+        if (g_clock12) {
+            ampm = hour >= 12 ? " PM" : " AM";
+            hour %= 12;
+            if (hour == 0)
+                hour = 12;
+        }
+        line[0] = 0;
+        fmt_num(line, (int)sizeof(line), hour);
+        sappend(line, ":");
+        char mm[4] = {(char)('0' + now.minute / 10),
+                      (char)('0' + now.minute % 10), 0, 0};
+        sappend(line, mm);
+        sappend(line, ":");
+        char ss[4] = {(char)('0' + now.second / 10),
+                      (char)('0' + now.second % 10), 0, 0};
+        sappend(line, ss);
+        sappend(line, ampm);
+        draw_text(rx, wy + 96, 3, 0, COL_TEXT, line);
+        line[0] = 0;
+        fmt_num(line, (int)sizeof(line), now.year);
+        sappend(line, "-");
+        char mo[4] = {(char)('0' + now.month / 10),
+                      (char)('0' + now.month % 10), 0, 0};
+        sappend(line, mo);
+        sappend(line, "-");
+        char dd[4] = {(char)('0' + now.day / 10),
+                      (char)('0' + now.day % 10), 0, 0};
+        sappend(line, dd);
+        draw_text(rx, wy + 150, 1, 0, COL_DIM, line);
+    } else {
+        draw_text(rx, wy + 96, 2, 0, COL_DIM, "--:--:--");
+    }
+    rect(rx, wy + 196, ww - (rx - wx) - 28, 1, 0x27344a);
+    if (mode == CLOCK_MODE_SW) {
+        char dur[24];
+        clock_fmt_dur(dur, (int)sizeof(dur), sw_elapsed(sw, now_ms));
+        draw_text(rx, wy + 226, 3, 0,
+                  sw->running ? COL_ACCENT : COL_TEXT, dur);
+        draw_text(rx, wy + 280, 1, 0, COL_DIM,
+                  sw->running ? "running" : "stopped");
+        for (int i = 0; i < sw->lap_count; i++) {
+            u64 split = sw->laps[i] -
+                        (i ? sw->laps[i - 1] : 0);
+            char tot[24], spl[24];
+            clock_fmt_dur(tot, (int)sizeof(tot), sw->laps[i]);
+            clock_fmt_dur(spl, (int)sizeof(spl), split);
+            scopy(line, "lap ");
+            fmt_num(line, (int)sizeof(line), i + 1);
+            sappend(line, "   ");
+            sappend(line, tot);
+            sappend(line, "   +");
+            sappend(line, spl);
+            draw_text(rx, wy + 318 + i * 26, 1, 0, COL_DIM, line);
+        }
+    } else if (mode == CLOCK_MODE_TIMER) {
+        char dur[24];
+        u64 remain = timer_remaining(tm, now_ms);
+        clock_fmt_dur(dur, (int)sizeof(dur), remain);
+        draw_text(rx, wy + 226, 3, 0,
+                  alarm ? 0xe5484d
+                        : tm->running ? COL_ACCENT : COL_TEXT,
+                  dur);
+        scopy(line, "set ");
+        clock_fmt_dur(dur, (int)sizeof(dur), tm->set_ms);
+        sappend(line, dur);
+        sappend(line, tm->running ? "   running"
+                     : alarm ? "   time up!"
+                             : "   stopped");
+        draw_text(rx, wy + 280, 1, 0, COL_DIM, line);
+        draw_text(rx, wy + 318, 1, 0, COL_FAINT,
+                  "+ / -    1 minute");
+        draw_text(rx, wy + 344, 1, 0, COL_FAINT,
+                  "[ / ]    10 seconds");
+        draw_text(rx, wy + 370, 1, 0, COL_FAINT,
+                  "Space    start / pause");
+    } else {
+        draw_text(rx, wy + 226, 1, 0, COL_DIM,
+                  "2  stopwatch with laps");
+        draw_text(rx, wy + 252, 1, 0, COL_DIM,
+                  "3  countdown timer with alarm");
+        draw_text(rx, wy + 278, 1, 0, COL_DIM,
+                  "Tab cycles modes");
+    }
+    if (!g_tsc_per_ms)
+        draw_text(rx, wy + wh - 66, 1, 0, 0xe5484d,
+                  "TSC unavailable: stopwatch/timer frozen");
+    const char *foot = mode == CLOCK_MODE_SW
+        ? "Space start/stop    L lap    R reset    Tab mode    Esc quit"
+        : mode == CLOCK_MODE_TIMER
+        ? "Space start/pause    R reset    Tab mode    Esc quit"
+        : "1/2/3 or Tab mode    Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2, wy + wh - 36,
+              1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+
+static void run_clock(void)
+{
+    if (!g_graphics) {
+        print_line("clock: needs the graphical desktop");
+        return;
+    }
+    static stopwatch sw;
+    static countdown tm;
+    if (tm.set_ms == 0 && !tm.running && !tm.fired) {
+        tm.set_ms = 5 * 60 * 1000;
+        tm.remain_ms = tm.set_ms;
+    }
+    int mode = CLOCK_MODE_CLOCK;
+    int alarm_beeps = 0;
+    u64 alarm_next = 0;
+    clock_draw(mode, &sw, &tm, clock_now_ms(), 0);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    u64 last_sig = (u64)-1;
+    for (;;) {
+        g_ime_context = 0;      /* keys must stay ASCII */
+        u64 now_ms = clock_now_ms();
+        if (timer_poll(&tm, now_ms)) {
+            alarm_beeps = 3;
+            alarm_next = now_ms;
+            if (mode != CLOCK_MODE_TIMER)
+                mode = CLOCK_MODE_TIMER;
+        }
+        if (alarm_beeps > 0 && now_ms >= alarm_next) {
+            hda_beep(1046, 160);
+            alarm_beeps--;
+            alarm_next = clock_now_ms() + 260;
+            now_ms = clock_now_ms();
+        }
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (ch >= 'A' && ch <= 'Z')
+                ch = (u16)(ch - 'A' + 'a');
+            if (key.scan_code == 0x17 || ch == 'q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            else if (ch == '1')
+                mode = CLOCK_MODE_CLOCK;
+            else if (ch == '2')
+                mode = CLOCK_MODE_SW;
+            else if (ch == '3')
+                mode = CLOCK_MODE_TIMER;
+            else if (ch == '\t')
+                mode = (mode + 1) % 3;
+            else if (ch == ' ' && mode == CLOCK_MODE_SW)
+                sw_toggle(&sw, now_ms);
+            else if (ch == ' ' && mode == CLOCK_MODE_TIMER)
+                timer_toggle(&tm, now_ms);
+            else if (ch == 'l' && mode == CLOCK_MODE_SW)
+                sw_lap(&sw, now_ms);
+            else if (ch == 'r' && mode == CLOCK_MODE_SW)
+                sw_reset(&sw);
+            else if (ch == 'r' && mode == CLOCK_MODE_TIMER) {
+                timer_reset(&tm);
+                alarm_beeps = 0;
+            } else if (mode == CLOCK_MODE_TIMER && ch == '+')
+                timer_adjust(&tm, 60 * 1000);
+            else if (mode == CLOCK_MODE_TIMER && ch == '-')
+                timer_adjust(&tm, -60 * 1000);
+            else if (mode == CLOCK_MODE_TIMER && ch == ']')
+                timer_adjust(&tm, 10 * 1000);
+            else if (mode == CLOCK_MODE_TIMER && ch == '[')
+                timer_adjust(&tm, -10 * 1000);
+            last_sig = (u64)-1;         /* force redraw on any key */
+        }
+        /* Redraw only when something visible changed: mode, the
+         * displayed centisecond, wall second, alarm flash phase. */
+        efi_time wt;
+        int wsec = get_time(&wt) == 0 ? wt.second : 0;
+        u64 shown = mode == CLOCK_MODE_SW
+                        ? sw_elapsed(&sw, now_ms) / 10
+                    : mode == CLOCK_MODE_TIMER
+                        ? timer_remaining(&tm, now_ms) / 10
+                        : 0;
+        int alarm = tm.fired && (now_ms / 500) % 2 == 0;
+        u64 sig = shown * 131 + (u64)wsec * 7 + (u64)mode * 1000003 +
+                  (u64)(alarm ? 1 : 0) * 17 + (u64)sw.lap_count * 19 +
+                  (u64)(sw.running ? 1 : 0) * 23 +
+                  (u64)(tm.running ? 1 : 0) * 29;
+        if (mode == CLOCK_MODE_CLOCK)
+            sig += (u64)(now_ms / 200); /* smooth second hand */
+        if (sig != last_sig) {
+            last_sig = sig;
+            clock_draw(mode, &sw, &tm, now_ms, alarm);
+        }
+        stall_ms(8);
+    }
+    redraw_shell_full();
+}
+
 static const char *theme_name(int theme)
 {
     return theme == 1 ? "sunset" : theme == 2 ? "graphite" : "bloom";
@@ -22639,6 +23089,7 @@ static void execute(const char *cmdline)
         print_line("misc:  neofetch pacman df free ps dmesg man which sudo date history reboot poweroff");
         print_line("apps:  terminal explorer launcher settings lock battery theme calc uptime sync version");
         print_line("games: snake  (arrows/WASD/hjkl, P pause, R restart, Esc quit)");
+        print_line("apps: clock  (analog clock / stopwatch / timer, Tab modes, Esc quit)");
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
@@ -22666,7 +23117,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.35 x86_64 uefi");
+        print_line("MASSANGO 1.15.36 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -23066,6 +23517,8 @@ static void execute(const char *cmdline)
         print_line(line);
     } else if (seq(cmd, "snake")) {
         run_snake();
+    } else if (seq(cmd, "clock")) {
+        run_clock();
     } else if (seq(cmd, "calc")) {
         do_calc(arg);
     } else if (seq(cmd, "uptime")) {
@@ -23142,7 +23595,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.35 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.36 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -25599,6 +26052,7 @@ static const launcher_app g_launcher_all[] = {
     {"Calc", "Calculator", "calc", 7, 0x2a3648, 1},
     {"Snake", "Native game", "snake", 16, 0x173a2a, 0},
     {"Neofetch", "System info", "neofetch", 8, 0x173a36, 1},
+    {"Clock", "Clock / stopwatch / timer", "clock", 17, 0x1a2f3a, 0},
     {"Help", "Command list", "help", 8, 0x2a3648, 1},
     {"IP address", "Network status", "ip", 9, 0x173a36, 1},
     {"DHCP", "Get an IP address", "dhcp", 9, 0x173a36, 1},
@@ -27167,7 +27621,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.35 - Powered by MASSANGO - built from scratch");
+                            "v1.15.36 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -28799,7 +29253,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.35  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.36  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
