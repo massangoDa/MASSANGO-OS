@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.15 - UEFI USB boot image
+MASSANGO OS v1.15.16 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -225,3 +225,12 @@ v1.15.15 notes:
   `update` in MASSANGO OS (no reboot, no reflash). Note: the
   currently running version must fetch this one first; if its
   settings were RAM-only, set the update URL once more if needed.
+
+v1.15.16 notes:
+- Browser JavaScript default and rest parameters now run:
+  function f(a, b = 10), (a = 5) => a, and function f(...rest)
+  collecting extra arguments into an array (up to 8 arguments
+  per call). Pages using these no longer lose their scripts.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).

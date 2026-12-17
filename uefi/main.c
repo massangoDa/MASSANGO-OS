@@ -5098,7 +5098,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.15)\r\n"
+                   "MASSANGO-Browser/1.15.16)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -9065,7 +9065,8 @@ static void browser_load_images(void)
  * for-in, spread, JSON.stringify/parse) work. Arrow functions and
  * function expressions are values (kind 3) and array callbacks
  * map/filter/forEach/find/findIndex/some/every/reduce/sort run
- * them; closures see globals only (no captured locals). DOM
+ * them; default and ...rest parameters work. Closures see
+ * globals only (no captured locals). DOM
  * trees, classes,
  * async and frameworks are beyond this stage and are skipped, with
  * <noscript>
@@ -9078,6 +9079,9 @@ static int g_js_var_count;
 typedef struct {
     char name[32];
     char params[4][32];
+    char defaults[4][128];      /* default-value expr, if any */
+    int has_default[4];
+    int rest_index;             /* param index of ...rest, or -1 */
     int param_count;
     char body[2048];
 } js_func;
@@ -9727,6 +9731,9 @@ static int js_json_parse_at(const char **pp, char *out, int cap)
 typedef struct { const char *p; const char *base; int is_num;
                  int is_arr; } js_parser;
 static void js_parse_expr(js_parser *ps, char *out, int cap);
+static void js_eval_full(const char *expr, char *out, int cap,
+                         const char *base_url, int *is_num,
+                         int *is_arr);
 static void js_exec_range(const char *p, const char *end,
                           const char *base_url);
 static void js_skip_ws(js_parser *ps)
@@ -9760,8 +9767,92 @@ static int js_eat(js_parser *ps, const char *tok)
     ps->p += n;
     return 1;
 }
+/* Parse a raw parameter list ("a, b = 2, ...rest") into fn.
+ * Segments split at top-level commas only, so defaults may hold
+ * calls, arrays and objects. Destructuring params are skipped
+ * (not counted) for now. */
+static void js_parse_params(js_func *fn, const char *params)
+{
+    fn->param_count = 0;
+    fn->rest_index = -1;
+    for (int i = 0; i < 4; i++) {
+        fn->params[i][0] = 0;
+        fn->defaults[i][0] = 0;
+        fn->has_default[i] = 0;
+    }
+    const char *p = params;
+    while (*p && fn->param_count < 4) {
+        const char *seg = p;
+        int depth = 0;
+        char quote = 0;
+        while (*p) {
+            char c = *p;
+            if (quote) {
+                if (c == quote && p[-1] != '\\')
+                    quote = 0;
+            } else if (c == '\'' || c == '"' || c == '`') {
+                quote = c;
+            } else if (c == '(' || c == '[' || c == '{') {
+                depth++;
+            } else if (c == ')' || c == ']' || c == '}') {
+                depth--;
+            } else if (c == ',' && depth == 0) {
+                break;
+            }
+            p++;
+        }
+        const char *seg_end = p;
+        if (*p == ',')
+            p++;
+        const char *q = seg;
+        while (q < seg_end && js_is_space(*q))
+            q++;
+        if (q >= seg_end)
+            continue;
+        int idx = fn->param_count;
+        if (q + 2 < seg_end && q[0] == '.' && q[1] == '.' &&
+            q[2] == '.') {
+            fn->rest_index = idx;
+            q += 3;
+            while (q < seg_end && js_is_space(*q))
+                q++;
+        }
+        if (q >= seg_end || *q == '{' || *q == '[')
+            continue;           /* destructuring: not yet */
+        int pi = 0;
+        while (q < seg_end && js_is_ident(*q) && pi < 31)
+            fn->params[idx][pi++] = *q++;
+        fn->params[idx][pi] = 0;
+        if (!pi) {
+            if (fn->rest_index == idx)
+                fn->rest_index = -1;
+            continue;
+        }
+        while (q < seg_end && js_is_space(*q))
+            q++;
+        if (q < seg_end && *q == '=' && q + 1 < seg_end &&
+            q[1] != '>' && q[1] != '=') {
+            q++;
+            while (q < seg_end && js_is_space(*q))
+                q++;
+            const char *dend = seg_end;
+            while (dend > q && js_is_space(dend[-1]))
+                dend--;
+            int di = 0;
+            while (q < dend && di < 127)
+                fn->defaults[idx][di++] = *q++;
+            fn->defaults[idx][di] = 0;
+            fn->has_default[idx] = di > 0;
+        }
+        fn->param_count++;
+    }
+}
 /* Call a user function; args already evaluated. Params shadow globals
- * and are restored afterwards. Returns 1 when the function exists. */
+ * and are restored afterwards. A missing/undefined argument takes
+ * the parameter's default expression (evaluated after earlier
+ * params are bound, so b = a * 2 works); ...rest collects the
+ * remaining arguments into an array. Returns 1 when the function
+ * exists. */
 static int js_call(const char *name, char args[][256],
                    const int *arg_is_num, const int *arg_is_arr,
                    int argc, char *out, int cap, int *out_is_num,
@@ -9787,9 +9878,37 @@ static int js_call(const char *name, char args[][256],
                 saved_is_arr[i] = g_js_vars[j].is_arr;
                 copy_bounded(saved[i], 256, g_js_vars[j].val);
             }
-        js_set_full(fn->params[i], i < argc ? args[i] : "",
-                    i < argc ? arg_is_num[i] : 0,
-                    i < argc ? arg_is_arr[i] : 0);
+        if (i == fn->rest_index) {
+            char rest[256];
+            rest[0] = 0;
+            for (int j = i; j < argc; j++) {
+                char one[256];
+                if (arg_is_arr[j])
+                    js_arr_display(args[j], one, sizeof(one));
+                else
+                    copy_bounded(one, sizeof(one), args[j]);
+                if (j > i) {
+                    int rl = slen(rest);
+                    if (rl < 254) {
+                        rest[rl] = JS_ARR_SEP;
+                        rest[rl + 1] = 0;
+                    }
+                }
+                append_bounded(rest, sizeof(rest), one);
+            }
+            js_set_full(fn->params[i], rest, 0, 1);
+        } else if ((i >= argc || seq(args[i], "undefined")) &&
+                   fn->has_default[i]) {
+            char val[256];
+            int d_is_num = 0, d_is_arr = 0;
+            js_eval_full(fn->defaults[i], val, sizeof(val),
+                         base_url, &d_is_num, &d_is_arr);
+            js_set_full(fn->params[i], val, d_is_num, d_is_arr);
+        } else {
+            js_set_full(fn->params[i], i < argc ? args[i] : "",
+                        i < argc ? arg_is_num[i] : 0,
+                        i < argc ? arg_is_arr[i] : 0);
+        }
     }
     int outer_returning = g_js_returning;
     int outer_is_num = g_js_return_is_num;
@@ -9829,7 +9948,7 @@ static int js_call(const char *name, char args[][256],
 /* Register a function value (arrow / function expression) and
  * write its kind-3 encoding (\x1c + name) to out. params is the
  * raw "(a, b)" inside text; body is statement text. Default and
- * rest params keep just the name; destructuring is skipped. */
+ * rest params are kept; destructuring is skipped. */
 static void js_register_fn(const char *name, const char *params,
                            const char *body, char *out, int cap)
 {
@@ -9854,20 +9973,7 @@ static void js_register_fn(const char *name, const char *params,
         return;
     }
     copy_bounded(fn->name, 32, reg);
-    fn->param_count = 0;
-    const char *q = params;
-    while (*q && fn->param_count < 4) {
-        while (js_is_space(*q) || *q == ',' || *q == '.')
-            q++;
-        int pi = 0;
-        while (js_is_ident(*q) && pi < 31)
-            fn->params[fn->param_count][pi++] = *q++;
-        fn->params[fn->param_count][pi] = 0;
-        if (pi > 0)
-            fn->param_count++;
-        while (*q && *q != ',')
-            q++;
-    }
+    js_parse_params(fn, params);
     copy_bounded(fn->body, sizeof(fn->body), body);
     out[0] = JS_FN_MARK;
     out[1] = 0;
@@ -10800,16 +10906,16 @@ static void js_parse_primary(js_parser *ps, char *out, int cap)
         js_skip_ws(ps);
         if (*ps->p == '(') {
             ps->p++;
-            char args[4][256];
-            int arg_is_num[4] = {0, 0, 0, 0};
-            int arg_is_arr[4] = {0, 0, 0, 0};
+            char args[8][256];
+            int arg_is_num[8] = {0};
+            int arg_is_arr[8] = {0};
             int argc = 0;
             js_skip_ws(ps);
             if (*ps->p != ')') {
                 for (;;) {
                     char arg[512];
                     js_parse_expr(ps, arg, sizeof(arg));
-                    if (argc < 4) {
+                    if (argc < 8) {
                         copy_bounded(args[argc], 256, arg);
                         arg_is_num[argc] = ps->is_num;
                         arg_is_arr[argc] = ps->is_arr;
@@ -11062,12 +11168,12 @@ static void js_parse_primary(js_parser *ps, char *out, int cap)
             } else if (js_var_is_arr(name) == 3 &&
                        js_lookup(name)[0] == JS_FN_MARK) {
                 if (!js_call(js_lookup(name) + 1, args, arg_is_num,
-                             arg_is_arr, argc < 4 ? argc : 4,
+                             arg_is_arr, argc < 8 ? argc : 8,
                              out, cap, &ps->is_num, &ps->is_arr,
                              ps->base))
                     out[0] = 0;
             } else if (!js_call(name, args, arg_is_num, arg_is_arr,
-                                argc < 4 ? argc : 4,
+                                argc < 8 ? argc : 8,
                                 out, cap, &ps->is_num, &ps->is_arr,
                                 ps->base)) {
                 out[0] = 0;             /* unknown call: empty */
@@ -11288,16 +11394,16 @@ static void js_parse_unary(js_parser *ps, char *out, int cap)
             char fname[32];
             copy_bounded(fname, sizeof(fname), out + 1);
             ps->p++;
-            char args[4][256];
-            int arg_is_num[4] = {0, 0, 0, 0};
-            int arg_is_arr[4] = {0, 0, 0, 0};
+            char args[8][256];
+            int arg_is_num[8] = {0};
+            int arg_is_arr[8] = {0};
             int argc = 0;
             js_skip_ws(ps);
             if (*ps->p != ')') {
                 for (;;) {
                     char arg[512];
                     js_parse_expr(ps, arg, sizeof(arg));
-                    if (argc < 4) {
+                    if (argc < 8) {
                         copy_bounded(args[argc], 256, arg);
                         arg_is_num[argc] = ps->is_num;
                         arg_is_arr[argc] = ps->is_arr;
@@ -11309,7 +11415,7 @@ static void js_parse_unary(js_parser *ps, char *out, int cap)
             }
             js_eat(ps, ")");
             if (!js_call(fname, args, arg_is_num, arg_is_arr,
-                         argc < 4 ? argc : 4, out, cap,
+                         argc < 8 ? argc : 8, out, cap,
                          &ps->is_num, &ps->is_arr, ps->base)) {
                 out[0] = 0;
                 ps->is_arr = 0;
@@ -12300,20 +12406,7 @@ static void js_exec_range(const char *p, const char *end,
                     fn = &g_js_funcs[g_js_func_count++];
                 if (fn) {
                     copy_bounded(fn->name, 32, name);
-                    fn->param_count = 0;
-                    const char *q = params;
-                    while (*q && fn->param_count < 4) {
-                        while (js_is_space(*q) || *q == ',')
-                            q++;
-                        int pi = 0;
-                        while (js_is_ident(*q) && pi < 31)
-                            fn->params[fn->param_count][pi++] = *q++;
-                        fn->params[fn->param_count][pi] = 0;
-                        if (pi > 0)
-                            fn->param_count++;
-                        while (*q && *q != ',')
-                            q++;
-                    }
+                    js_parse_params(fn, params);
                     int n = (int)(body_end - body_start);
                     if (n > 2047)
                         n = 2047;
@@ -17704,7 +17797,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.15"
+#define MASSANGO_VERSION "1.15.16"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -18268,7 +18361,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.15 x86_64 uefi");
+        print_line("MASSANGO 1.15.16 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -18740,7 +18833,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.15 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.16 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (\\MASSANGO\\FS.DAT)"
                        : "storage: RAM only");
@@ -22368,7 +22461,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.15 - Powered by MASSANGO - built from scratch");
+                            "v1.15.16 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -24003,7 +24096,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.15  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.16  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent

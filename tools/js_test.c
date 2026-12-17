@@ -522,6 +522,58 @@ int main(void)
               run("var f=true?x=>x+1:x=>x+2;"
                   "document.write(f(10));"), "11");
 
+    /* default + rest parameters */
+    check_str("default arg",
+              run("function f(a,b=10){ return a+b; }"
+                  "document.write(f(1)+':'+f(1,2));"), "11:3");
+    check_str("default undefined",
+              run("function f(a=5){ return a; }"
+                  "document.write(f(undefined)+':'+f(0));"), "5:0");
+    check_str("default earlier param",
+              run("function f(a,b=a*2){ return b; }"
+                  "document.write(f(3)+':'+f(3,9));"), "6:9");
+    check_str("default string comma",
+              run("function f(a='x,y',b=1){ return a+b; }"
+                  "document.write(f());"), "x,y1");
+    check_str("default array",
+              run("function f(a=[1,2]){ return a.length; }"
+                  "document.write(f()+':'+f([9]));"), "2:1");
+    check_str("default call",
+              run("function g(){ return 7; }"
+                  "function f(a=g()){ return a; }"
+                  "document.write(f());"), "7");
+    check_str("arrow default",
+              run("var f=(a,b=3)=>a*b;"
+                  "document.write(f(2)+':'+f(2,4));"), "6:8");
+    check_str("fn expr default",
+              run("var f=function(a=8){ return a; };"
+                  "document.write(f());"), "8");
+    check_str("rest collect",
+              run("function f(a,...r){ return a+':'+r.join('-')"
+                  "+':'+r.length; }"
+                  "document.write(f(1,2,3,4));"), "1:2-3-4:3");
+    check_str("rest empty",
+              run("function f(a,...r){ return r.length; }"
+                  "document.write(f(1)+':'+f());"), "0:0");
+    check_str("rest only",
+              run("var f=(...r)=>r.reduce((a,x)=>a+x,0);"
+                  "document.write(f(1,2,3,4,5,6));"), "21");
+    check_str("rest strings",
+              run("function f(...r){ return r.join(' '); }"
+                  "document.write(f('a','b','c'));"), "a b c");
+    check_str("default+rest",
+              run("function f(a=1,...r){ return a+'/'+r.length; }"
+                  "document.write(f()+':'+f(9,8,7));"), "1/0:9/2");
+    check_str("rest index",
+              run("function f(...r){ return r[1]; }"
+                  "document.write(f(10,20,30));"), "20");
+    check_str("iife rest",
+              run("document.write(((...r)=>r.length)(1,2,3,4,5));"),
+              "5");
+    check_str("param shadow restore",
+              run("var b=99; function f(a,b=1){ return b; }"
+                  "document.write(f(0)+':'+b);"), "1:99");
+
     /* update URL: default, FS.DAT v5 round-trip, v4 compat,
      * corrupt URL falls back to keeping the current value */
     check_str("default url", g_update_url, UPDATE_URL_DEFAULT);
