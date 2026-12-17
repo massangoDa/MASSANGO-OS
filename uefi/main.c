@@ -1802,6 +1802,15 @@ static int g_battery_state;
 static void fmt_num(char *out, int cap, int value);
 static void fmt_hex(char *out, int cap, int value, int digits);
 static void append_bounded(char *dst, int cap, const char *src);
+/* Japanese input: JIS layout by default, hankaku/zenkaku toggles
+ * romaji->hiragana IME (no kanji conversion). g_ime_context is set
+ * by each input loop: 1 in text fields, 0 in navigation-only
+ * screens so j/k/q shortcuts keep working while JA is on. */
+static int g_kbd_jis = 1;
+static int g_ime_ja;
+static int g_ime_context = 1;
+static char g_ime_pending[8];
+static int g_ime_pending_len;
 static void draw_dock(void)
 {
     /* Solid Windows-11-style taskbar: full width, opaque, no blur,
@@ -1846,6 +1855,24 @@ static void draw_dock(void)
             rounded_rect(x + 16, TASKBAR_Y + TASKBAR_H - 4, 8, 3, 2,
                          0x5b6b80);
         x += 48;
+    }
+    /* input language indicator: EN / あ + pending romaji */
+    {
+        int ix = 940;
+        rounded_rect(ix, TASKBAR_Y + 10, 78, 28, 14,
+                     g_ime_ja ? 0x27344a : 0x1e2a3c);
+        if (g_ime_ja) {
+            char ind[24];
+            copy_bounded(ind, sizeof(ind), "あ");
+            if (g_ime_pending_len > 0) {
+                append_bounded(ind, sizeof(ind), " ");
+                append_bounded(ind, sizeof(ind), g_ime_pending);
+            }
+            draw_text(ix + 39 - text_width(1, 0, ind) / 2,
+                      TASKBAR_Y + 16, 1, 0, COL_ACCENT, ind);
+        } else {
+            draw_text(ix + 30, TASKBAR_Y + 16, 1, 0, COL_DIM, "EN");
+        }
     }
     /* system tray */
     int tx = 1280 - 248;
@@ -3598,12 +3625,14 @@ static const char *const g_commands[] = {
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
     "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
-    "terminal", "lock", "files", "start", "battery", "update", "reload",
+    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd",
     NULL
 };
 
 static void notepad_editor(const char *path);
 static int ps2_keyboard_poll(efi_input_key *key);
+static int buf_append_cp(char *buf, int cap, u16 cp);
+static int buf_backspace_utf8(char *buf);
 static int g_ps2_alt;
 
 static void do_ls(const char *arg)
@@ -5426,7 +5455,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.18)\r\n"
+                   "MASSANGO-Browser/1.15.32)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -7336,13 +7365,38 @@ typedef struct {
     int space_top;              /* own margin/padding-top, spacers */
     int space_bottom;           /* own margin/padding-bottom, -1 unset */
     int line_height;            /* px, 0 = normal; inherited */
+    int max_width;              /* own max-width/width px, 0 = none */
+    int margin_auto;            /* own auto margins: 1 left, 2 right */
+    int col_px;                 /* content column width; inherited */
+    int flex_disp;              /* own display: 0 unset 1 flex 2 other */
+    int flex_dir;               /* own flex-direction: 0 unset 1 row
+                                 * 2 column */
+    int flex_gap;               /* own gap/column-gap, indent units */
+    int grid_cols;              /* own grid-template-columns count */
+    int list_none;              /* list-style none; inherited */
 } css_style;
+static int css_is_flex_row(const css_style *st)
+{
+    return st->flex_disp == 1 && st->flex_dir != 2;
+}
+/* grid with >=2 columns lays children out in rows like flex,
+ * breaking to a new line every grid_cols children; a bare
+ * display:grid (or 1 column) stacks as blocks normally do */
+static int css_is_row_parent(const css_style *st)
+{
+    return css_is_flex_row(st) ||
+           (st->flex_disp == 3 && st->grid_cols >= 2);
+}
 typedef struct {
     char sel[48];
     css_style st;
     int has_color, has_bg, has_size, has_align, has_hidden;
     int has_indent, has_space_top, has_space_bottom;
     int has_line_height;
+    int has_max_width, has_margin_auto;
+    int has_flex;               /* bits: 1 disp, 2 dir, 4 gap,
+                                 * 8 grid columns */
+    int has_justify, has_list;
 } css_rule;
 #define CSS_MAX_RULES 2048
 static css_rule g_css[CSS_MAX_RULES];
@@ -7479,6 +7533,110 @@ static int css_length_units(const char *v)
     int units = (css_length_px100(v) + 450) / 900;
     return units > 24 ? 24 : units;
 }
+/* max-width/width -> px against the ~900px text column:
+ * %/vw are relative to that column, so 100% = full width. */
+static int css_width_px(const char *v)
+{
+    while (*v == ' ')
+        v++;
+    if (ci_starts(v, "auto") || ci_starts(v, "none") ||
+        ci_starts(v, "var(") || ci_starts(v, "calc(") || *v == '-')
+        return 0;
+    const char *q = v;
+    while ((*q >= '0' && *q <= '9') || *q == '.')
+        q++;
+    int px100 = css_length_px100(v);
+    if (*q == '%' || ci_starts(q, "vw"))
+        return px100 * 9 / 800; /* 800px base -> 900px column */
+    return px100 / 100;
+}
+/* grid-template-columns -> column count (0 = none/unknown):
+ * repeat(3, 1fr) / repeat(2, 1fr 1fr) / 1fr 2fr 200px /
+ * [name] 1fr [name] 1fr; repeat(auto-fit, minmax(240px, 1fr))
+ * is estimated against the ~900px column. Cap 8. */
+static int css_grid_columns(const char *v)
+{
+    while (*v == ' ')
+        v++;
+    if (ci_starts(v, "none") || ci_starts(v, "var(") ||
+        ci_starts(v, "subgrid"))
+        return 0;
+    int cols = 0;
+    while (*v) {
+        while (*v == ' ' || *v == '\t')
+            v++;
+        if (!*v || *v == '!')
+            break;
+        if (*v == '[') {                /* line names */
+            while (*v && *v != ']')
+                v++;
+            if (*v) v++;
+            continue;
+        }
+        if (ci_starts(v, "repeat(")) {
+            v += 7;
+            while (*v == ' ')
+                v++;
+            if (ci_starts(v, "auto-fill") || ci_starts(v, "auto-fit")) {
+                /* estimate from the minmax() minimum track */
+                const char *m = v;
+                while (*m && !ci_starts(m, "minmax("))
+                    m++;
+                int min_px = ci_starts(m, "minmax(")
+                                 ? css_width_px(m + 7) : 0;
+                cols += min_px > 60 ? 900 / (min_px + 16) : 3;
+            } else {
+                int n = 0;
+                while (*v >= '0' && *v <= '9')
+                    n = n * 10 + (*v++ - '0');
+                while (*v && *v != ',')
+                    v++;
+                if (*v == ',')
+                    v++;
+                /* count tracks inside the repeat body */
+                int inner = 0, depth = 1, in_tok = 0;
+                while (*v && depth > 0) {
+                    if (*v == '(') depth++;
+                    else if (*v == ')') {
+                        if (--depth == 0) { v++; break; }
+                    } else if (depth == 1 && *v == ' ')
+                        in_tok = 0;
+                    else if (depth == 1 && !in_tok) {
+                        inner++;
+                        in_tok = 1;
+                    }
+                    v++;
+                }
+                cols += n * (inner > 0 ? inner : 1);
+                continue;       /* body loop ate the closing ')' */
+            }
+            /* auto-*: skip to the repeat's closing paren */
+            int depth = 1;
+            while (*v && depth > 0) {
+                if (*v == '(') depth++;
+                else if (*v == ')') depth--;
+                v++;
+            }
+            continue;
+        }
+        /* one track token (minmax()/fit-content() count once) */
+        int depth = 0;
+        while (*v && (depth > 0 || (*v != ' ' && *v != '\t'))) {
+            if (*v == '(') depth++;
+            else if (*v == ')' && depth > 0) depth--;
+            v++;
+        }
+        cols++;
+    }
+    return cols > 8 ? 8 : cols;
+}
+static int css_val_is_auto(const char *v)
+{
+    while (*v == ' ')
+        v++;
+    return ci_starts(v, "auto") &&
+           (v[4] == 0 || v[4] == ' ' || v[4] == '!');
+}
 /* vertical space: spacer lines of 12px, capped at 8 (96px) */
 static int css_space_lines(const char *v)
 {
@@ -7568,7 +7726,10 @@ static void css_apply_decls(const char *decls, css_style *st,
                             int *has_align, int *has_hidden,
                             int *has_indent, int *has_space_top,
                             int *has_space_bottom,
-                            int *has_line_height)
+                            int *has_line_height,
+                            int *has_max_width, int *has_margin_auto,
+                            int *has_flex, int *has_justify,
+                            int *has_list)
 {
     const char *p = decls;
     /* margin-top + padding-top in one block add up; the first
@@ -7653,8 +7814,40 @@ static void css_apply_decls(const char *decls, css_style *st,
                            ci_starts(val, "end")) ? 2 : 0;
             if (has_align) *has_align = 1;
         } else if (seq(prop, "margin-left") ||
-                   seq(prop, "padding-left") ||
-                   seq(prop, "margin-inline-start") ||
+                   seq(prop, "margin-inline-start")) {
+            if (css_val_is_auto(val)) {
+                st->margin_auto |= 1;
+                if (has_margin_auto) *has_margin_auto |= 1;
+            } else {
+                st->margin_auto &= ~1;
+                if (has_margin_auto) *has_margin_auto |= 1;
+                st->indent = css_length_units(val);
+                if (has_indent) *has_indent = 1;
+            }
+        } else if (seq(prop, "margin-right") ||
+                   seq(prop, "margin-inline-end")) {
+            if (css_val_is_auto(val))
+                st->margin_auto |= 2;
+            else
+                st->margin_auto &= ~2;
+            if (has_margin_auto) *has_margin_auto |= 2;
+        } else if (seq(prop, "margin-inline")) {
+            char tok[32];
+            css_shorthand_tok(val, 3, tok, sizeof(tok));
+            if (css_val_is_auto(tok))
+                st->margin_auto |= 1;
+            else
+                st->margin_auto &= ~1;
+            css_shorthand_tok(val, 1, tok, sizeof(tok));
+            if (css_val_is_auto(tok))
+                st->margin_auto |= 2;
+            else
+                st->margin_auto &= ~2;
+            if (has_margin_auto) *has_margin_auto |= 3;
+        } else if (seq(prop, "max-width") || seq(prop, "width")) {
+            st->max_width = css_width_px(val);
+            if (has_max_width) *has_max_width = 1;
+        } else if (seq(prop, "padding-left") ||
                    seq(prop, "padding-inline-start") ||
                    seq(prop, "text-indent")) {
             st->indent = css_length_units(val);
@@ -7680,6 +7873,20 @@ static void css_apply_decls(const char *decls, css_style *st,
             seen_bottom = 1;
             if (has_space_bottom) *has_space_bottom = 1;
         } else if (seq(prop, "margin") || seq(prop, "padding")) {
+            if (seq(prop, "margin")) {
+                char tok[32];
+                css_shorthand_tok(val, 3, tok, sizeof(tok));
+                if (css_val_is_auto(tok))
+                    st->margin_auto |= 1;
+                else
+                    st->margin_auto &= ~1;
+                css_shorthand_tok(val, 1, tok, sizeof(tok));
+                if (css_val_is_auto(tok))
+                    st->margin_auto |= 2;
+                else
+                    st->margin_auto &= ~2;
+                if (has_margin_auto) *has_margin_auto |= 3;
+            }
             st->indent = css_shorthand_left_units(val);
             if (has_indent) *has_indent = 1;
             int top = css_shorthand_space_lines(val, 0);
@@ -7714,6 +7921,62 @@ static void css_apply_decls(const char *decls, css_style *st,
         } else if (seq(prop, "display")) {
             st->hidden = ci_starts(val, "none");
             if (has_hidden) *has_hidden = 1;
+            if (ci_starts(val, "flex") ||
+                ci_starts(val, "inline-flex") ||
+                ci_starts(val, "-webkit-flex") ||
+                ci_starts(val, "-webkit-inline-flex"))
+                st->flex_disp = 1;
+            else if (ci_starts(val, "grid") ||
+                     ci_starts(val, "inline-grid"))
+                st->flex_disp = 3;
+            else
+                st->flex_disp = 2;
+            if (has_flex) *has_flex |= 1;
+        } else if (seq(prop, "grid-template-columns")) {
+            st->grid_cols = css_grid_columns(val);
+            if (has_flex) *has_flex |= 8;
+        } else if (seq(prop, "grid-template")) {
+            /* grid-template: <rows> / <columns> */
+            const char *slash = val;
+            while (*slash && *slash != '/')
+                slash++;
+            if (*slash == '/') {
+                st->grid_cols = css_grid_columns(slash + 1);
+                if (has_flex) *has_flex |= 8;
+            }
+        } else if (seq(prop, "flex-direction")) {
+            st->flex_dir = ci_starts(val, "column") ? 2 : 1;
+            if (has_flex) *has_flex |= 2;
+        } else if (seq(prop, "gap") || seq(prop, "column-gap")) {
+            char tok[32];
+            if (seq(prop, "gap"))
+                css_shorthand_tok(val, 1, tok, sizeof(tok));
+            else
+                copy_bounded(tok, sizeof(tok), val);
+            st->flex_gap = css_length_units(tok);
+            if (has_flex) *has_flex |= 4;
+        } else if (seq(prop, "justify-content")) {
+            /* row alignment maps onto the line align; space-*
+             * distribution has no line-model equivalent, so it
+             * leaves alignment alone */
+            if (ci_starts(val, "center")) {
+                st->align = 1;
+                if (has_justify) *has_justify = 1;
+            } else if (ci_starts(val, "flex-end") ||
+                       ci_starts(val, "end") ||
+                       ci_starts(val, "right")) {
+                st->align = 2;
+                if (has_justify) *has_justify = 1;
+            } else if (ci_starts(val, "flex-start") ||
+                       ci_starts(val, "start") ||
+                       ci_starts(val, "left")) {
+                st->align = 0;
+                if (has_justify) *has_justify = 1;
+            }
+        } else if (seq(prop, "list-style") ||
+                   seq(prop, "list-style-type")) {
+            st->list_none = ci_starts(val, "none");
+            if (has_list) *has_list = 1;
         } else if (seq(prop, "visibility")) {
             st->hidden = ci_starts(val, "hidden");
             if (has_hidden) *has_hidden = 1;
@@ -7828,15 +8091,26 @@ static void parse_css(const char *css)
                 r->st.indent = 0;
                 r->st.space_top = 0; r->st.space_bottom = 0;
                 r->st.line_height = 0;
+                r->st.max_width = 0; r->st.margin_auto = 0;
+                r->st.col_px = 900;
+                r->st.flex_disp = 0; r->st.flex_dir = 0;
+                r->st.flex_gap = 0; r->st.grid_cols = 0;
+                r->st.list_none = 0;
                 r->has_color = r->has_bg = r->has_size = 0;
                 r->has_align = r->has_hidden = r->has_indent = 0;
                 r->has_space_top = r->has_space_bottom = 0;
                 r->has_line_height = 0;
+                r->has_max_width = r->has_margin_auto = 0;
+                r->has_flex = 0; r->has_justify = 0; r->has_list = 0;
                 css_apply_decls(decls, &r->st, &r->has_color, &r->has_bg,
                                 &r->has_size, &r->has_align, &r->has_hidden,
                                 &r->has_indent, &r->has_space_top,
                                 &r->has_space_bottom,
-                                &r->has_line_height);
+                                &r->has_line_height,
+                                &r->has_max_width,
+                                &r->has_margin_auto,
+                                &r->has_flex, &r->has_justify,
+                                &r->has_list);
                 g_css_count++;
             }
             if (last)
@@ -9393,10 +9667,18 @@ static void browser_load_images(void)
  * for-in, spread, JSON.stringify/parse) work. Arrow functions and
  * function expressions are values (kind 3) and array callbacks
  * map/filter/forEach/find/findIndex/some/every/reduce/sort run
- * them; default and ...rest parameters work. Closures see
- * globals only (no captured locals). DOM
- * trees, classes,
- * async and frameworks are beyond this stage and are skipped, with
+ * them; default and ...rest parameters work, and destructuring
+ * declarations / parameters / assignment bind object and array
+ * patterns (rename, defaults, ...rest). Classes work: declaration
+ * and expression, constructor, methods, get/set, instance and
+ * static fields, static methods/blocks, extends with super() and
+ * super.method(), instanceof; object-literal method shorthand and
+ * get/set too. `this` is a variable bound for the call and written
+ * back to the receiver variable afterwards (values travel by copy),
+ * so mutations through an alias or a stored arrow's lexical this
+ * are not tracked. Closures see globals only (no captured locals).
+ * DOM trees, async and frameworks are beyond this stage and are
+ * skipped, with
  * <noscript>
  * content shown instead. A statement budget keeps hostile or broken
  * scripts from hanging the page load. */
@@ -9407,13 +9689,14 @@ static int g_js_var_count;
 typedef struct {
     char name[32];
     char params[4][32];
+    char patterns[4][192];      /* destructuring pattern, or "" */
     char defaults[4][128];      /* default-value expr, if any */
     int has_default[4];
     int rest_index;             /* param index of ...rest, or -1 */
     int param_count;
     char body[2048];
 } js_func;
-static js_func g_js_funcs[32];
+static js_func g_js_funcs[48];
 static int g_js_anon_seq;
 static int g_js_func_count;
 static char g_js_write[8192];
@@ -9421,10 +9704,32 @@ static int g_js_write_len;
 static int g_js_budget;         /* statements left this page */
 static int g_js_call_depth;
 static int g_js_returning;
+static int g_js_flow;           /* 1 = break, 2 = continue */
+static int g_js_throwing;
+static char g_js_throw_val[512];
+static int g_js_throw_is_num;
+static int g_js_throw_is_arr;
 static char g_js_return_val[512];
 static int g_js_return_is_num;
 static int g_js_return_is_arr;
 static int g_js_of_depth;
+/* Classes: methods register as functions named "Cls.method"
+ * (static: "Cls$method", accessors "Cls.get x" / "Cls$set x").
+ * An instance is a kind-2 object carrying a hidden "\x1bclass"
+ * entry (filtered from keys/JSON); static fields live in a
+ * "Cls$static" object variable. Instance field initializers are
+ * kept as name\x1eexpr entries joined by \x1f and run (parent
+ * first) before the constructor body. g_js_ctx_class is the
+ * defining class of the method/constructor now running, which is
+ * what super resolves against. */
+typedef struct {
+    char name[32];
+    char parent[32];
+    char fields[512];
+} js_class;
+static js_class g_js_classes[16];
+static int g_js_class_count;
+static char g_js_ctx_class[32];
 static const char *js_lookup(const char *name)
 {
     for (int i = 0; i < g_js_var_count; i++)
@@ -9691,6 +9996,11 @@ static void js_obj_keys(const char *enc, int values,
             entry_end++;
         const char *from = values && *kv == JS_KV_SEP ? kv + 1 : p;
         const char *to = values ? entry_end : kv;
+        if (*p == '\x1b') {            /* hidden entry (class tag,
+                                         * literal get/set) */
+            p = *entry_end == JS_ARR_SEP ? entry_end + 1 : entry_end;
+            continue;
+        }
         if (made) {
             char sep[2] = { JS_ARR_SEP, 0 };
             append_bounded(out, cap, sep);
@@ -9800,6 +10110,13 @@ static void js_fmt_num(double v, char *out, int cap)
     }
     long long ip = (long long)v;
     double frac = v - (double)ip;
+    if (frac > 0.0000005) {             /* round to 6 digits */
+        frac += 0.0000005;
+        if (frac >= 1.0) {
+            ip++;
+            frac -= 1.0;
+        }
+    }
     char rev[24];
     int ri = 0;
     if (ip == 0)
@@ -9840,6 +10157,125 @@ static int js_truthy(const char *s)
     if (js_parse_num(s, &v))
         return v != 0;
     return 1;
+}
+/* JS ToUint32: exact via the double bit pattern (truncates toward
+ * zero, wraps modulo 2^32; NaN/Infinity become 0). */
+static unsigned int js_to_uint32(double v)
+{
+    union { double d; unsigned long long u; } cv;
+    cv.d = v;
+    int exp = (int)((cv.u >> 52) & 0x7ff);
+    if (exp == 0x7ff)
+        return 0;                       /* NaN / Infinity */
+    unsigned long long mant = cv.u & 0xfffffffffffffULL;
+    if (exp == 0) {
+        if (!mant)
+            return 0;
+        /* subnormal: far below 1, truncates to 0 */
+        return 0;
+    }
+    mant |= 0x10000000000000ULL;
+    int shift = exp - 1023 - 52;
+    unsigned int r;
+    if (shift >= 32)
+        r = 0;
+    else if (shift >= 0)
+        r = (unsigned int)(mant << shift);
+    else if (shift <= -64)
+        r = 0;
+    else
+        r = (unsigned int)(mant >> (-shift));
+    return (cv.u >> 63) ? (unsigned int)(0u - r) : r;
+}
+/* Numeric coercion for bitwise operands: true -> 1,
+ * false/null/undefined/"" -> 0, numeric strings parse. */
+static double js_coerce_num(const char *s)
+{
+    double v;
+    if (js_parse_num(s, &v))
+        return v;
+    return seq(s, "true") ? 1 : 0;
+}
+static double js_to_int32(double v)
+{
+    unsigned int u = js_to_uint32(v);
+    return u >= 0x80000000u ? (double)u - 4294967296.0 : (double)u;
+}
+/* Bitwise / shift operators with JS 32-bit semantics.
+ * op: '&' '|' '^' '~' '<' (<<) '>' (>>) 'u' (>>>) */
+static double js_bitwise(char op, double a, double b)
+{
+    unsigned int x = js_to_uint32(a);
+    unsigned int y = js_to_uint32(b) & 31u;
+    switch (op) {
+    case '&': return js_to_int32((double)(x & js_to_uint32(b)));
+    case '|': return js_to_int32((double)(x | js_to_uint32(b)));
+    case '^': return js_to_int32((double)(x ^ js_to_uint32(b)));
+    case '~': return js_to_int32((double)(~x));
+    case '<': return js_to_int32((double)(x << y));
+    case '>': {
+        int sx = (int)x;
+        return (double)(sx >> (int)y);
+    }
+    default:  return (double)(x >> y);  /* >>> unsigned */
+    }
+}
+static double js_ln(double x)
+{
+    int k = 0;
+    while (x >= 2.0) { x /= 2.0; k++; }
+    while (x < 1.0) { x *= 2.0; k--; }
+    double t = (x - 1.0) / (x + 1.0);
+    double t2 = t * t, term = t, sum = 0;
+    for (int i = 1; i <= 41; i += 2) {
+        sum += term / i;
+        term *= t2;
+    }
+    return 2.0 * sum + k * 0.6931471805599453;
+}
+static double js_exp(double y)
+{
+    if (y > 709.0)
+        return 1e308 * 10.0;            /* Infinity-ish */
+    if (y < -745.0)
+        return 0;
+    int k = (int)(y / 0.6931471805599453 +
+                  (y >= 0 ? 0.5 : -0.5));
+    double r = y - k * 0.6931471805599453;
+    double term = 1.0, sum = 1.0;
+    for (int i = 1; i <= 24; i++) {
+        term *= r / i;
+        sum += term;
+    }
+    while (k > 0) { sum *= 2.0; k--; }
+    while (k < 0) { sum /= 2.0; k++; }
+    return sum;
+}
+/* a ** b / Math.pow: integer exponents exact by squaring,
+ * fractional via exp(b * ln a). */
+static double js_pow_num(double a, double b)
+{
+    if (b == 0)
+        return 1;
+    if (a != a || b != b)
+        return a + b;                   /* NaN */
+    double ib = b < 0 ? -b : b;
+    if (ib == (double)(long long)ib && ib <= 100000.0) {
+        long long e = (long long)ib;
+        double r = 1.0, base = a;
+        while (e > 0) {
+            if (e & 1)
+                r *= base;
+            base *= base;
+            e >>= 1;
+        }
+        return b < 0 ? 1.0 / r : r;
+    }
+    if (a < 0)
+        return 0.0 / 0.0;               /* NaN */
+    if (a == 0)
+        return b > 0 ? 0 : 1e308 * 10.0;
+    return js_exp(b * js_ln(a));
 }
 static int js_strcmp(const char *a, const char *b)
 {
@@ -10064,6 +10500,11 @@ static void js_eval_full(const char *expr, char *out, int cap,
                          int *is_arr);
 static void js_exec_range(const char *p, const char *end,
                           const char *base_url);
+static void js_define_class(const char *name_in,
+                            const char *parent_in,
+                            const char *body, const char *end,
+                            const char *base_url, int bind,
+                            char *out, int cap);
 static void js_skip_ws(js_parser *ps)
 {
     for (;;) {
@@ -10095,16 +10536,440 @@ static int js_eat(js_parser *ps, const char *tok)
     ps->p += n;
     return 1;
 }
+
+/* Destructuring patterns: const {a, b: c = 1, ...rest} = obj,
+ * const [x, , y = 2, ...rest] = arr, function f({a}, [b]) {},
+ * and bare assignment ({a} = obj) / [x, y] = arr. Nested
+ * patterns recurse, but nested values flatten in this engine
+ * (objects to "[object Object]", arrays to display form), so
+ * inner names usually take their default / undefined unless the
+ * default supplies the nested value. */
+static int js_utf8_len(unsigned char c);
+static void js_pat_trim(const char *s, char *out, int cap)
+{
+    while (js_is_space(*s))
+        s++;
+    int n = slen(s);
+    while (n > 0 && js_is_space(s[n - 1]))
+        n--;
+    if (n > cap - 1)
+        n = cap - 1;
+    for (int i = 0; i < n; i++)
+        out[i] = s[i];
+    out[n] = 0;
+}
+/* p at '{' or '[': pointer to the matching close, or to the NUL. */
+static const char *js_pat_close(const char *p)
+{
+    int depth = 0;
+    char quote = 0;
+    for (; *p; p++) {
+        char c = *p;
+        if (quote) {
+            if (c == quote && p[-1] != '\\')
+                quote = 0;
+            continue;
+        }
+        if (c == '\'' || c == '"' || c == '`')
+            quote = c;
+        else if (c == '(' || c == '[' || c == '{')
+            depth++;
+        else if (c == ')' || c == ']' || c == '}') {
+            if (--depth == 0)
+                return p;
+        }
+    }
+    return p;
+}
+/* Index of a top-level assignment '=' in s, or -1. */
+static int js_pat_top_eq(const char *s)
+{
+    int depth = 0;
+    char quote = 0;
+    for (int i = 0; s[i]; i++) {
+        char c = s[i];
+        if (quote) {
+            if (c == quote && s[i - 1] != '\\')
+                quote = 0;
+            continue;
+        }
+        if (c == '\'' || c == '"' || c == '`')
+            quote = c;
+        else if (c == '(' || c == '[' || c == '{')
+            depth++;
+        else if (c == ')' || c == ']' || c == '}')
+            depth--;
+        else if (c == '=' && depth == 0 && s[i + 1] != '=' &&
+                 s[i + 1] != '>' &&
+                 (i == 0 || (s[i - 1] != '=' && s[i - 1] != '!' &&
+                             s[i - 1] != '<' && s[i - 1] != '>' &&
+                             s[i - 1] != '+' && s[i - 1] != '-' &&
+                             s[i - 1] != '*' && s[i - 1] != '/' &&
+                             s[i - 1] != '%' && s[i - 1] != '&' &&
+                             s[i - 1] != '|' && s[i - 1] != '^')))
+            return i;
+    }
+    return -1;
+}
+static int js_pat_top_colon(const char *s, int limit)
+{
+    int depth = 0;
+    char quote = 0;
+    for (int i = 0; s[i] && i < limit; i++) {
+        char c = s[i];
+        if (quote) {
+            if (c == quote && s[i - 1] != '\\')
+                quote = 0;
+            continue;
+        }
+        if (c == '\'' || c == '"' || c == '`')
+            quote = c;
+        else if (c == '(' || c == '[' || c == '{')
+            depth++;
+        else if (c == ')' || c == ']' || c == '}')
+            depth--;
+        else if (c == ':' && depth == 0)
+            return i;
+    }
+    return -1;
+}
+/* Next top-level segment inside a pattern body. p points just
+ * past the opening brace/bracket (or past a comma). Copies the
+ * segment (untrimmed) to seg; returns the pointer past the
+ * comma, or NULL when the closing brace/bracket ends it. */
+static const char *js_pat_next_seg(const char *p, char *seg, int cap)
+{
+    int depth = 0;
+    char quote = 0;
+    const char *q = p;
+    for (; *q; q++) {
+        char c = *q;
+        if (quote) {
+            if (c == quote && q[-1] != '\\')
+                quote = 0;
+            continue;
+        }
+        if (c == '\'' || c == '"' || c == '`')
+            quote = c;
+        else if (c == '(' || c == '[' || c == '{')
+            depth++;
+        else if (c == ')' || c == ']' || c == '}') {
+            if (depth == 0)
+                break;
+            depth--;
+        } else if (c == ',' && depth == 0)
+            break;
+    }
+    int n = (int)(q - p);
+    if (n > cap - 1)
+        n = cap - 1;
+    for (int i = 0; i < n; i++)
+        seg[i] = p[i];
+    seg[n] = 0;
+    return *q == ',' ? q + 1 : NULL;
+}
+static void js_bind_pattern(const char *pattern, const char *val,
+                            int kind, const char *base_url, int rec);
+/* Bind one target: a name, or a nested pattern, each with an
+ * optional "= default" (used when the value is missing or
+ * undefined, like JS). */
+static void js_bind_target(const char *target_in, const char *val,
+                           int found, int kind,
+                           const char *base_url, int rec)
+{
+    char target[256];
+    js_pat_trim(target_in, target, sizeof(target));
+    char dflt[256];
+    dflt[0] = 0;
+    int eq = js_pat_top_eq(target);
+    if (eq >= 0) {
+        js_pat_trim(target + eq + 1, dflt, sizeof(dflt));
+        target[eq] = 0;
+        char t2[256];
+        js_pat_trim(target, t2, sizeof(t2));
+        copy_bounded(target, sizeof(target), t2);
+    }
+    if (!found || seq(val, "undefined")) {
+        if (dflt[0]) {
+            char dv[512];
+            int dn = 0, da = 0;
+            js_eval_full(dflt, dv, sizeof(dv), base_url, &dn, &da);
+            if (target[0] == '{' || target[0] == '[')
+                js_bind_pattern(target, dv, da, base_url, rec + 1);
+            else if (target[0])
+                js_set_full(target, dv, dn, da);
+            return;
+        }
+        if (target[0] == '{' || target[0] == '[')
+            js_bind_pattern(target, "undefined", 0, base_url,
+                            rec + 1);
+        else if (target[0])
+            js_set_full(target, "undefined", 0, 0);
+        return;
+    }
+    if (target[0] == '{' || target[0] == '[') {
+        js_bind_pattern(target, val, kind, base_url, rec + 1);
+    } else if (target[0]) {
+        double dv;
+        int is_num = kind == 0 && js_parse_num(val, &dv);
+        js_set_full(target, val, is_num, kind);
+    }
+}
+static void js_bind_pattern(const char *pattern, const char *val,
+                            int kind, const char *base_url, int rec)
+{
+    if (rec > 4)
+        return;
+    char pat[256];
+    js_pat_trim(pattern, pat, sizeof(pat));
+    int is_obj = pat[0] == '{';
+    if (!is_obj && pat[0] != '[')
+        return;
+    if (seq(val, "undefined") || seq(val, "null"))
+        kind = -1;              /* every name takes default/undef */
+    char picked[16][64];
+    int picked_count = 0;
+    char rest_name[32];
+    rest_name[0] = 0;
+    int rest_idx = 0;
+    int idx = 0;
+    const char *p = pat + 1;
+    for (;;) {
+        char seg_raw[256];
+        const char *next = js_pat_next_seg(p, seg_raw,
+                                           sizeof(seg_raw));
+        char seg[256];
+        js_pat_trim(seg_raw, seg, sizeof(seg));
+        if (seg[0]) {
+            if (seg[0] == '.' && seg[1] == '.' && seg[2] == '.') {
+                js_pat_trim(seg + 3, rest_name, sizeof(rest_name));
+                rest_idx = idx;
+            } else if (is_obj) {
+                int eq = js_pat_top_eq(seg);
+                int colon = js_pat_top_colon(seg,
+                                             eq >= 0 ? eq
+                                                     : slen(seg));
+                char key[128];
+                char target[256];
+                key[0] = 0;
+                if (colon >= 0) {
+                    char kp[128];
+                    seg[colon] = 0;
+                    js_pat_trim(seg, kp, sizeof(kp));
+                    js_pat_trim(seg + colon + 1, target,
+                                sizeof(target));
+                    if ((kp[0] == '\'' || kp[0] == '"') && kp[1]) {
+                        int n = slen(kp);
+                        if (n > 1 && kp[n - 1] == kp[0])
+                            kp[n - 1] = 0;
+                        copy_bounded(key, sizeof(key), kp + 1);
+                    } else if (kp[0] == '[') {
+                        char expr[128];
+                        copy_bounded(expr, sizeof(expr), kp + 1);
+                        int n = slen(expr);
+                        if (n > 0 && expr[n - 1] == ']')
+                            expr[n - 1] = 0;
+                        int en = 0, ea = 0;
+                        js_eval_full(expr, key, sizeof(key),
+                                     base_url, &en, &ea);
+                    } else {
+                        copy_bounded(key, sizeof(key), kp);
+                    }
+                } else {
+                    int ki = 0;
+                    while (js_is_ident(seg[ki]) && ki < 127) {
+                        key[ki] = seg[ki];
+                        ki++;
+                    }
+                    key[ki] = 0;
+                    copy_bounded(target, sizeof(target), seg);
+                }
+                if (picked_count < 16)
+                    copy_bounded(picked[picked_count++], 64, key);
+                char extract[512];
+                extract[0] = 0;
+                int found = 0;
+                if (kind == 2) {
+                    found = js_obj_get(val, key, extract,
+                                       sizeof(extract));
+                } else if (seq(key, "length") &&
+                           (kind == 1 || kind == 0)) {
+                    js_fmt_num((double)(kind == 1
+                                            ? js_arr_count(val)
+                                            : slen(val)),
+                               extract, sizeof(extract));
+                    found = 1;
+                } else if (kind == 1) {
+                    double dv;
+                    if (js_parse_num(key, &dv))
+                        found = js_arr_get(val, (int)dv, extract,
+                                           sizeof(extract));
+                }
+                js_bind_target(target, extract, found, 0, base_url,
+                               rec);
+            } else {
+                char extract[512];
+                extract[0] = 0;
+                int found = 0;
+                if (kind == 1) {
+                    found = js_arr_get(val, idx, extract,
+                                       sizeof(extract));
+                } else if (kind == 0) { /* string: UTF-8 chars */
+                    int pos = 0, cur = 0;
+                    while (val[pos] && cur < idx) {
+                        pos += js_utf8_len((unsigned char)val[pos]);
+                        cur++;
+                    }
+                    if (val[pos] && cur == idx) {
+                        int len = js_utf8_len(
+                            (unsigned char)val[pos]);
+                        int n = slen(val);
+                        if (pos + len > n)
+                            len = n - pos;
+                        for (int i = 0; i < len; i++)
+                            extract[i] = val[pos + i];
+                        extract[len] = 0;
+                        found = 1;
+                    }
+                }
+                js_bind_target(seg, extract, found, 0, base_url,
+                               rec);
+            }
+        }
+        idx++;
+        if (!next)
+            break;
+        p = next;
+    }
+    if (!rest_name[0])
+        return;
+    if (is_obj) {
+        char enc[512];
+        if (kind == 2)
+            copy_bounded(enc, sizeof(enc), val);
+        else {
+            enc[0] = JS_OBJ_MARK;
+            enc[1] = 0;
+        }
+        for (int i = 0; i < picked_count; i++)
+            js_obj_delete(enc, sizeof(enc), picked[i]);
+        js_set_full(rest_name, enc, 0, 2);
+    } else {
+        char enc[512];
+        enc[0] = 0;
+        int made = 0;
+        if (kind == 1) {
+            int count = js_arr_count(val);
+            for (int i = rest_idx; i < count; i++) {
+                char el[256];
+                if (!js_arr_get(val, i, el, sizeof(el)))
+                    el[0] = 0;
+                if (made) {
+                    char sep[2] = { JS_ARR_SEP, 0 };
+                    append_bounded(enc, sizeof(enc), sep);
+                }
+                append_bounded(enc, sizeof(enc), el);
+                made++;
+            }
+        } else if (kind == 0) {
+            int pos = 0, cur = 0;
+            while (val[pos]) {
+                int len = js_utf8_len((unsigned char)val[pos]);
+                if (cur >= rest_idx) {
+                    char el[8];
+                    int n = slen(val);
+                    if (pos + len > n)
+                        len = n - pos;
+                    for (int i = 0; i < len; i++)
+                        el[i] = val[pos + i];
+                    el[len] = 0;
+                    if (made) {
+                        char sep[2] = { JS_ARR_SEP, 0 };
+                        append_bounded(enc, sizeof(enc), sep);
+                    }
+                    append_bounded(enc, sizeof(enc), el);
+                    made++;
+                }
+                pos += len;
+                cur++;
+            }
+        }
+        js_set_full(rest_name, enc, 0, 1);
+    }
+}
+/* Collect the names a pattern binds (for param save/restore). */
+static void js_pat_names(const char *pattern, char names[][32],
+                         int max, int *count)
+{
+    char pat[256];
+    js_pat_trim(pattern, pat, sizeof(pat));
+    int is_obj = pat[0] == '{';
+    if (!is_obj && pat[0] != '[')
+        return;
+    const char *p = pat + 1;
+    for (;;) {
+        char seg_raw[256];
+        const char *next = js_pat_next_seg(p, seg_raw,
+                                           sizeof(seg_raw));
+        char seg[256];
+        js_pat_trim(seg_raw, seg, sizeof(seg));
+        if (seg[0]) {
+            char target[256];
+            if (seg[0] == '.' && seg[1] == '.' && seg[2] == '.') {
+                js_pat_trim(seg + 3, target, sizeof(target));
+            } else if (is_obj) {
+                int eq = js_pat_top_eq(seg);
+                int colon = js_pat_top_colon(seg,
+                                             eq >= 0 ? eq
+                                                     : slen(seg));
+                if (colon >= 0)
+                    js_pat_trim(seg + colon + 1, target,
+                                sizeof(target));
+                else
+                    copy_bounded(target, sizeof(target), seg);
+            } else {
+                copy_bounded(target, sizeof(target), seg);
+            }
+            int eq = js_pat_top_eq(target);
+            if (eq >= 0)
+                target[eq] = 0;
+            char t2[256];
+            js_pat_trim(target, t2, sizeof(t2));
+            if (t2[0] == '{' || t2[0] == '[') {
+                js_pat_names(t2, names, max, count);
+            } else if (t2[0] && *count < max) {
+                char name[32];
+                int ni = 0;
+                while (js_is_ident(t2[ni]) && ni < 31) {
+                    name[ni] = t2[ni];
+                    ni++;
+                }
+                name[ni] = 0;
+                int dup = 0;
+                for (int i = 0; i < *count; i++)
+                    if (seq(names[i], name))
+                        dup = 1;
+                if (name[0] && !dup)
+                    copy_bounded(names[(*count)++], 32, name);
+            }
+        }
+        if (!next)
+            break;
+        p = next;
+    }
+}
+
 /* Parse a raw parameter list ("a, b = 2, ...rest") into fn.
  * Segments split at top-level commas only, so defaults may hold
- * calls, arrays and objects. Destructuring params are skipped
- * (not counted) for now. */
+ * calls, arrays and objects. Destructuring params keep their
+ * pattern text and bind at call time. */
 static void js_parse_params(js_func *fn, const char *params)
 {
     fn->param_count = 0;
     fn->rest_index = -1;
     for (int i = 0; i < 4; i++) {
         fn->params[i][0] = 0;
+        fn->patterns[i][0] = 0;
         fn->defaults[i][0] = 0;
         fn->has_default[i] = 0;
     }
@@ -10145,16 +11010,36 @@ static void js_parse_params(js_func *fn, const char *params)
             while (q < seg_end && js_is_space(*q))
                 q++;
         }
-        if (q >= seg_end || *q == '{' || *q == '[')
-            continue;           /* destructuring: not yet */
-        int pi = 0;
-        while (q < seg_end && js_is_ident(*q) && pi < 31)
-            fn->params[idx][pi++] = *q++;
-        fn->params[idx][pi] = 0;
-        if (!pi) {
-            if (fn->rest_index == idx)
-                fn->rest_index = -1;
+        if (q >= seg_end)
             continue;
+        if (*q == '{' || *q == '[') {
+            /* destructuring param: keep the pattern text; the
+             * param name is synthetic and never read directly.
+             * A "= default" after the pattern is parsed below. */
+            const char *close = js_pat_close(q);
+            int n = (int)(close - q + 1);
+            if (n > 191)
+                n = 191;
+            for (int i = 0; i < n; i++)
+                fn->patterns[idx][i] = q[i];
+            fn->patterns[idx][n] = 0;
+            copy_bounded(fn->params[idx], 32, "$pat");
+            char num[8];
+            js_fmt_num((double)idx, num, sizeof(num));
+            append_bounded(fn->params[idx], 32, num);
+            q = close + 1;
+            if (q > seg_end)
+                q = seg_end;
+        } else {
+            int pi = 0;
+            while (q < seg_end && js_is_ident(*q) && pi < 31)
+                fn->params[idx][pi++] = *q++;
+            fn->params[idx][pi] = 0;
+            if (!pi) {
+                if (fn->rest_index == idx)
+                    fn->rest_index = -1;
+                continue;
+            }
         }
         while (q < seg_end && js_is_space(*q))
             q++;
@@ -10196,6 +11081,30 @@ static int js_call(const char *name, char args[][256],
     int saved_is_num[4];
     int saved_is_arr[4];
     int existed[4];
+    /* names bound by destructuring params shadow globals too */
+    char pat_names[12][32];
+    int pat_name_count = 0;
+    for (int i = 0; i < fn->param_count; i++)
+        if (fn->patterns[i][0])
+            js_pat_names(fn->patterns[i], pat_names, 12,
+                         &pat_name_count);
+    char pat_saved[12][256];
+    int pat_saved_num[12];
+    int pat_saved_arr[12];
+    int pat_existed[12];
+    for (int i = 0; i < pat_name_count; i++) {
+        pat_existed[i] = 0;
+        pat_saved[i][0] = 0;
+        pat_saved_num[i] = 0;
+        pat_saved_arr[i] = 0;
+        for (int j = 0; j < g_js_var_count; j++)
+            if (seq(g_js_vars[j].name, pat_names[i])) {
+                pat_existed[i] = 1;
+                pat_saved_num[i] = g_js_vars[j].is_num;
+                pat_saved_arr[i] = g_js_vars[j].is_arr;
+                copy_bounded(pat_saved[i], 256, g_js_vars[j].val);
+            }
+    }
     for (int i = 0; i < fn->param_count; i++) {
         existed[i] = 0;
         saved[i][0] = 0;
@@ -10231,7 +11140,16 @@ static int js_call(const char *name, char args[][256],
             int d_is_num = 0, d_is_arr = 0;
             js_eval_full(fn->defaults[i], val, sizeof(val),
                          base_url, &d_is_num, &d_is_arr);
-            js_set_full(fn->params[i], val, d_is_num, d_is_arr);
+            if (fn->patterns[i][0])
+                js_bind_pattern(fn->patterns[i], val, d_is_arr,
+                                base_url, 0);
+            else
+                js_set_full(fn->params[i], val, d_is_num, d_is_arr);
+        } else if (fn->patterns[i][0]) {
+            js_bind_pattern(fn->patterns[i],
+                            i < argc ? args[i] : "undefined",
+                            i < argc ? arg_is_arr[i] : 0, base_url,
+                            0);
         } else {
             js_set_full(fn->params[i], i < argc ? args[i] : "",
                         i < argc ? arg_is_num[i] : 0,
@@ -10239,6 +11157,10 @@ static int js_call(const char *name, char args[][256],
         }
     }
     int outer_returning = g_js_returning;
+    int outer_flow = g_js_flow;
+    int outer_throwing = g_js_throwing;
+    g_js_flow = 0;
+    g_js_throwing = 0;
     int outer_is_num = g_js_return_is_num;
     int outer_is_arr = g_js_return_is_arr;
     char outer_val[512];
@@ -10254,6 +11176,9 @@ static int js_call(const char *name, char args[][256],
     *out_is_num = g_js_return_is_num;
     *out_is_arr = g_js_return_is_arr;
     g_js_returning = outer_returning;
+    g_js_flow = outer_flow;
+    if (!g_js_throwing)
+        g_js_throwing = outer_throwing;
     g_js_return_is_num = outer_is_num;
     g_js_return_is_arr = outer_is_arr;
     copy_bounded(g_js_return_val, sizeof(g_js_return_val), outer_val);
@@ -10269,6 +11194,18 @@ static int js_call(const char *name, char args[][256],
                 }
         }
     }
+    for (int i = 0; i < pat_name_count; i++) {
+        if (pat_existed[i]) {
+            js_set_full(pat_names[i], pat_saved[i],
+                        pat_saved_num[i], pat_saved_arr[i]);
+        } else {
+            for (int j = 0; j < g_js_var_count; j++)
+                if (seq(g_js_vars[j].name, pat_names[i])) {
+                    g_js_vars[j].val[0] = 0;
+                    g_js_vars[j].is_arr = 0;
+                }
+        }
+    }
     return 1;
 }
 
@@ -10276,7 +11213,7 @@ static int js_call(const char *name, char args[][256],
 /* Register a function value (arrow / function expression) and
  * write its kind-3 encoding (\x1c + name) to out. params is the
  * raw "(a, b)" inside text; body is statement text. Default and
- * rest params are kept; destructuring is skipped. */
+ * rest and destructuring params are kept. */
 static void js_register_fn(const char *name, const char *params,
                            const char *body, char *out, int cap)
 {
@@ -10294,7 +11231,7 @@ static void js_register_fn(const char *name, const char *params,
     for (int i = 0; i < g_js_func_count; i++)
         if (seq(g_js_funcs[i].name, reg))
             fn = &g_js_funcs[i];
-    if (!fn && g_js_func_count < 32)
+    if (!fn && g_js_func_count < 48)
         fn = &g_js_funcs[g_js_func_count++];
     if (!fn) {                          /* table full: empty value */
         out[0] = 0;
@@ -10359,7 +11296,8 @@ static void js_capture_fn_body(js_parser *ps, char *body, int cap)
         } else if (depth == 0 && (c == ',' || c == ';' ||
                                   c == '\n')) {
             break;
-        } else if (depth == 0 && c == '?' && ps->p[1] != '.') {
+        } else if (depth == 0 && c == '?' && ps->p[1] != '.' &&
+                   ps->p[1] != '?') {
             qdepth++;
         } else if (depth == 0 && c == ':') {
             if (qdepth == 0)
@@ -10374,6 +11312,373 @@ static void js_capture_fn_body(js_parser *ps, char *body, int cap)
     append_bounded(body, cap, ");");
 }
 
+
+/* --- classes ---------------------------------------------------- */
+static js_class *js_class_find(const char *name)
+{
+    for (int i = 0; i < g_js_class_count; i++)
+        if (seq(g_js_classes[i].name, name))
+            return &g_js_classes[i];
+    return NULL;
+}
+static int js_fn_exists(const char *name)
+{
+    for (int i = 0; i < g_js_func_count; i++)
+        if (seq(g_js_funcs[i].name, name))
+            return 1;
+    return 0;
+}
+/* Class tag of an instance encoding, or "" for a plain object. */
+static void js_class_of(const char *enc, char *out, int cap)
+{
+    if (!js_obj_get(enc, "\x1b""class", out, cap))
+        out[0] = 0;
+}
+static int js_is_instance(const char *enc, const char *target)
+{
+    char cur[32];
+    js_class_of(enc, cur, sizeof(cur));
+    for (int guard = 0; cur[0] && guard < 20; guard++) {
+        if (seq(cur, target))
+            return 1;
+        js_class *cl = js_class_find(cur);
+        if (!cl || !cl->parent[0])
+            return 0;
+        copy_bounded(cur, sizeof(cur), cl->parent);
+    }
+    return 0;
+}
+/* Find member ("m", "get x", "set x", "constructor") starting at
+ * start_class and walking parents. Writes the registered function
+ * name and the defining class (for super). */
+static int js_method_lookup(const char *start_class,
+                            const char *member, int is_static,
+                            char *fnname, int fncap,
+                            char *defining, int defcap)
+{
+    char cur[32];
+    copy_bounded(cur, sizeof(cur), start_class);
+    for (int guard = 0; cur[0] && guard < 20; guard++) {
+        char cand[64];
+        copy_bounded(cand, sizeof(cand), cur);
+        append_bounded(cand, sizeof(cand), is_static ? "$" : ".");
+        append_bounded(cand, sizeof(cand), member);
+        if (slen(cand) < 32 && js_fn_exists(cand)) {
+            copy_bounded(fnname, fncap, cand);
+            copy_bounded(defining, defcap, cur);
+            return 1;
+        }
+        js_class *cl = js_class_find(cur);
+        if (!cl || !cl->parent[0])
+            return 0;
+        copy_bounded(cur, sizeof(cur), cl->parent);
+    }
+    return 0;
+}
+/* Call fnname with `this` bound to this_enc. this_var (may be NULL
+ * or "this") receives the possibly-mutated instance afterwards,
+ * since values travel by copy. The caller's this is restored,
+ * unless it was the same encoding, in which case it sees the
+ * mutation. defining becomes the super context. */
+static int js_call_with_this(const char *fnname,
+                             const char *defining,
+                             const char *this_enc,
+                             const char *this_var,
+                             char args[][256],
+                             const int *arg_is_num,
+                             const int *arg_is_arr, int argc,
+                             char *out, int cap, int *out_is_num,
+                             int *out_is_arr, const char *base_url,
+                             char *this_after, int this_cap)
+{
+    char saved_this[256];
+    copy_bounded(saved_this, sizeof(saved_this), js_lookup("this"));
+    int saved_kind = js_var_is_arr("this");
+    int same_this = saved_kind == 2 && seq(saved_this, this_enc);
+    char saved_ctx[32];
+    copy_bounded(saved_ctx, sizeof(saved_ctx), g_js_ctx_class);
+    js_set_full("this", this_enc, 0, 2);
+    copy_bounded(g_js_ctx_class, sizeof(g_js_ctx_class),
+                 defining ? defining : "");
+    int ok = js_call(fnname, args, arg_is_num, arg_is_arr, argc,
+                     out, cap, out_is_num, out_is_arr, base_url);
+    char after[512];
+    copy_bounded(after, sizeof(after), js_lookup("this"));
+    int after_kind = js_var_is_arr("this");
+    if (this_after)
+        copy_bounded(this_after, this_cap, after);
+    /* Write back, unless the body mutated the receiver through
+     * its variable name (S.count++ in a static method) while this
+     * itself stayed untouched: then the variable is newer. */
+    if (this_var && !seq(this_var, "this") && after_kind == 2 &&
+        !(seq(after, this_enc) &&
+          !seq(js_lookup(this_var), this_enc)))
+        js_set_full(this_var, after, 0, 2);
+    if (this_var && seq(this_var, "this")) {
+        /* the caller is managing this itself (constructor/super) */
+    } else if (same_this && after_kind == 2) {
+        js_set_full("this", after, 0, 2);
+    } else {
+        js_set_full("this", saved_this, 0, saved_kind);
+    }
+    copy_bounded(g_js_ctx_class, sizeof(g_js_ctx_class), saved_ctx);
+    return ok;
+}
+/* Static storage object for a class (created on demand). */
+static void js_static_var(const char *classname, char *var, int cap)
+{
+    copy_bounded(var, cap, classname);
+    append_bounded(var, cap, "$static");
+    if (js_var_is_arr(var) != 2) {
+        char enc[512];
+        enc[0] = JS_OBJ_MARK;
+        enc[1] = 0;
+        js_obj_set(enc, sizeof(enc), "\x1b""class", classname);
+        js_set_full(var, enc, 0, 2);
+    }
+}
+/* Try an instance method / own function property call on a kind-2
+ * base. Returns 1 when handled. */
+static int js_try_method_call(const char *base_enc,
+                              const char *base_var,
+                              const char *method,
+                              char args[][256],
+                              const int *arg_is_num,
+                              const int *arg_is_arr, int argc,
+                              char *out, int cap, int *out_is_num,
+                              int *out_is_arr, const char *base_url)
+{
+    char own[512];
+    if (js_obj_get(base_enc, method, own, sizeof(own))) {
+        if (own[0] != JS_FN_MARK)
+            return 0;           /* data property: not callable here */
+        char cls[32];
+        js_class_of(base_enc, cls, sizeof(cls));
+        return js_call_with_this(own + 1, cls, base_enc, base_var,
+                                 args, arg_is_num, arg_is_arr, argc,
+                                 out, cap, out_is_num, out_is_arr,
+                                 base_url, NULL, 0);
+    }
+    char cls[32], fnname[64], defining[32];
+    js_class_of(base_enc, cls, sizeof(cls));
+    if (!cls[0] ||
+        !js_method_lookup(cls, method, 0, fnname, sizeof(fnname),
+                          defining, sizeof(defining)))
+        return 0;
+    return js_call_with_this(fnname, defining, base_enc, base_var,
+                             args, arg_is_num, arg_is_arr, argc,
+                             out, cap, out_is_num, out_is_arr,
+                             base_url, NULL, 0);
+}
+/* Try a static method call Cls.method(...). */
+static int js_try_static_call(const char *classname,
+                              const char *method,
+                              char args[][256],
+                              const int *arg_is_num,
+                              const int *arg_is_arr, int argc,
+                              char *out, int cap, int *out_is_num,
+                              int *out_is_arr, const char *base_url)
+{
+    char fnname[64], defining[32];
+    if (!js_method_lookup(classname, method, 1, fnname,
+                          sizeof(fnname), defining, sizeof(defining)))
+        return 0;
+    char var[40];
+    js_static_var(defining, var, sizeof(var));
+    char enc[512];
+    copy_bounded(enc, sizeof(enc), js_lookup(var));
+    return js_call_with_this(fnname, defining, enc, var,
+                             args, arg_is_num, arg_is_arr, argc,
+                             out, cap, out_is_num, out_is_arr,
+                             base_url, NULL, 0);
+}
+/* Property read on a kind-2 base: own value, then get accessor
+ * (literal hidden entry or class), then a method as a function
+ * value. Returns 1 when handled. */
+static int js_get_prop(const char *base_enc, const char *base_var,
+                       const char *prop, int is_static,
+                       const char *base_url,
+                       char *out, int cap, int *out_is_num,
+                       int *out_is_arr)
+{
+    char own[512];
+    if (js_obj_get(base_enc, prop, own, sizeof(own))) {
+        copy_bounded(out, cap, own);
+        *out_is_arr = own[0] == JS_FN_MARK ? 3 : 0;
+        double v;
+        *out_is_num = !*out_is_arr && js_parse_num(out, &v);
+        return 1;
+    }
+    char key[80];
+    copy_bounded(key, sizeof(key), "\x1b""get:");
+    append_bounded(key, sizeof(key), prop);
+    char cls[32];
+    js_class_of(base_enc, cls, sizeof(cls));
+    char fnname[64], defining[32];
+    char member[80];
+    copy_bounded(member, sizeof(member), "get ");
+    append_bounded(member, sizeof(member), prop);
+    char noargs[1][256];
+    int nonum[1] = {0}, noarr[1] = {0};
+    if (js_obj_get(base_enc, key, own, sizeof(own)) &&
+        own[0] == JS_FN_MARK)
+        return js_call_with_this(own + 1, cls, base_enc, base_var,
+                                 noargs, nonum, noarr, 0,
+                                 out, cap, out_is_num, out_is_arr,
+                                 base_url, NULL, 0);
+    if (cls[0] &&
+        js_method_lookup(cls, member, is_static, fnname,
+                         sizeof(fnname), defining, sizeof(defining)))
+        return js_call_with_this(fnname, defining, base_enc,
+                                 base_var, noargs, nonum, noarr, 0,
+                                 out, cap, out_is_num, out_is_arr,
+                                 base_url, NULL, 0);
+    if (cls[0] &&
+        js_method_lookup(cls, prop, is_static, fnname,
+                         sizeof(fnname), defining, sizeof(defining))) {
+        out[0] = JS_FN_MARK;
+        out[1] = 0;
+        append_bounded(out, cap, fnname);
+        *out_is_num = 0;
+        *out_is_arr = 3;
+        return 1;
+    }
+    return 0;
+}
+/* Property write through a set accessor, if one exists. base_var
+ * holds the instance (or static) object. Returns 1 when a setter
+ * ran; the caller then skips the plain store. */
+static int js_set_prop(const char *base_var, const char *prop,
+                       const char *val, const char *base_url)
+{
+    char enc[512];
+    copy_bounded(enc, sizeof(enc), js_lookup(base_var));
+    if (enc[0] != JS_OBJ_MARK)
+        return 0;
+    char key[80], own[512];
+    copy_bounded(key, sizeof(key), "\x1b""set:");
+    append_bounded(key, sizeof(key), prop);
+    char cls[32];
+    js_class_of(enc, cls, sizeof(cls));
+    char fnname[64], defining[32], member[80];
+    copy_bounded(member, sizeof(member), "set ");
+    append_bounded(member, sizeof(member), prop);
+    char args[1][256];
+    copy_bounded(args[0], 256, val);
+    double v;
+    int arg_num[1] = { js_parse_num(val, &v) };
+    int arg_arr[1] = {0};
+    char out[512];
+    int on = 0, oa = 0;
+    if (js_obj_get(enc, key, own, sizeof(own)) &&
+        own[0] == JS_FN_MARK)
+        return js_call_with_this(own + 1, cls, enc, base_var,
+                                 args, arg_num, arg_arr, 1,
+                                 out, sizeof(out), &on, &oa,
+                                 base_url, NULL, 0);
+    int nlen = slen(base_var);
+    int is_static = nlen > 7 && seq(base_var + nlen - 7, "$static");
+    if (cls[0] &&
+        js_method_lookup(cls, member, is_static, fnname,
+                         sizeof(fnname), defining, sizeof(defining)))
+        return js_call_with_this(fnname, defining, enc, base_var,
+                                 args, arg_num, arg_arr, 1,
+                                 out, sizeof(out), &on, &oa,
+                                 base_url, NULL, 0);
+    return 0;
+}
+/* Run instance field initializers, parent class first, with this
+ * bound to the instance being built (kept in the this variable). */
+static void js_init_fields(const char *classname,
+                           const char *base_url)
+{
+    js_class *cl = js_class_find(classname);
+    if (!cl)
+        return;
+    if (cl->parent[0])
+        js_init_fields(cl->parent, base_url);
+    char fields[512];
+    copy_bounded(fields, sizeof(fields), cl->fields);
+    if (!fields[0])
+        return;
+    int count = js_arr_count(fields);
+    for (int i = 0; i < count; i++) {
+        char entry[512];
+        js_arr_get(fields, i, entry, sizeof(entry));
+        char *sep = entry;
+        while (*sep && *sep != JS_KV_SEP)
+            sep++;
+        if (!*sep)
+            continue;
+        *sep = 0;
+        char val[512];
+        int vn = 0, va = 0;
+        copy_bounded(g_js_ctx_class, sizeof(g_js_ctx_class),
+                     classname);
+        js_eval_full(sep + 1, val, sizeof(val), base_url, &vn, &va);
+        if (va == 1 || va == 2) {
+            char disp[512];
+            js_arr_display(val, disp, sizeof(disp));
+            copy_bounded(val, sizeof(val), disp);
+        }
+        char enc[512];
+        copy_bounded(enc, sizeof(enc), js_lookup("this"));
+        if (enc[0] != JS_OBJ_MARK) {
+            enc[0] = JS_OBJ_MARK;
+            enc[1] = 0;
+        }
+        js_obj_set(enc, sizeof(enc), entry, val);
+        js_set_full("this", enc, 0, 2);
+    }
+}
+/* new Cls(args): fields, then the nearest constructor in the
+ * chain (a derived class without one forwards its arguments). */
+static void js_construct(const char *classname,
+                         char args[][256],
+                         const int *arg_is_num,
+                         const int *arg_is_arr, int argc,
+                         const char *base_url,
+                         char *out, int cap, int *out_is_arr)
+{
+    char saved_this[256];
+    copy_bounded(saved_this, sizeof(saved_this), js_lookup("this"));
+    int saved_kind = js_var_is_arr("this");
+    char saved_ctx[32];
+    copy_bounded(saved_ctx, sizeof(saved_ctx), g_js_ctx_class);
+    char enc[512];
+    enc[0] = JS_OBJ_MARK;
+    enc[1] = 0;
+    js_obj_set(enc, sizeof(enc), "\x1b""class", classname);
+    js_set_full("this", enc, 0, 2);
+    g_js_ctx_class[0] = 0;
+    js_init_fields(classname, base_url);
+    char fnname[64], defining[32], ret[512];
+    int rn = 0, ra = 0;
+    ret[0] = 0;
+    if (js_method_lookup(classname, "constructor", 0, fnname,
+                         sizeof(fnname), defining, sizeof(defining))) {
+        char cur[512];
+        copy_bounded(cur, sizeof(cur), js_lookup("this"));
+        js_call_with_this(fnname, defining, cur, "this",
+                          args, arg_is_num, arg_is_arr, argc,
+                          ret, sizeof(ret), &rn, &ra, base_url,
+                          NULL, 0);
+    }
+    if (ra == 2 && ret[0] == JS_OBJ_MARK) {
+        copy_bounded(out, cap, ret);    /* constructor returned
+                                         * an object: it wins */
+    } else {
+        copy_bounded(out, cap, js_lookup("this"));
+        if (out[0] != JS_OBJ_MARK) {
+            out[0] = JS_OBJ_MARK;
+            out[1] = 0;
+            js_obj_set(out, cap, "\x1b""class", classname);
+        }
+    }
+    *out_is_arr = 2;
+    js_set_full("this", saved_this, 0, saved_kind);
+    copy_bounded(g_js_ctx_class, sizeof(g_js_ctx_class), saved_ctx);
+}
 /* String/array methods (byte offsets; ASCII case folding;
  * charAt/index return one whole UTF-8 character). Returns 1 when
  * the method is known. replace() takes a plain string needle and
@@ -10880,6 +12185,130 @@ static int js_str_method(const char *base, int base_is_arr,
     }
     return 1;
 }
+/* Optional chaining / nullish: a missing value travels as "",
+ * "null" or "undefined" in this engine (typeof "" is already
+ * "undefined"), so all three count as nullish here. */
+static int js_is_nullish(const char *v, int is_arr)
+{
+    return !is_arr && (!v[0] || seq(v, "null") ||
+                       seq(v, "undefined"));
+}
+/* p at '(' or '[': skip the balanced group, quote-aware, without
+ * evaluating anything inside (short-circuited ?. arguments). */
+static void js_skip_balanced(js_parser *ps)
+{
+    char open = *ps->p;
+    char close = open == '(' ? ')' : ']';
+    int depth = 0;
+    char quote = 0;
+    for (; *ps->p; ps->p++) {
+        char c = *ps->p;
+        if (quote) {
+            if (c == '\\' && ps->p[1])
+                ps->p++;
+            else if (c == quote)
+                quote = 0;
+            continue;
+        }
+        if (c == '\'' || c == '"' || c == '`')
+            quote = c;
+        else if (c == open)
+            depth++;
+        else if (c == close && --depth == 0) {
+            ps->p++;
+            return;
+        }
+    }
+}
+/* Skip the rest of a member chain (.x / ?.x / [..] / (..)) after
+ * a short-circuited ?. so the parser stays in sync. */
+static void js_skip_chain(js_parser *ps)
+{
+    for (;;) {
+        js_skip_ws(ps);
+        if (ps->p[0] == '?' && ps->p[1] == '.' &&
+            !(ps->p[2] >= '0' && ps->p[2] <= '9'))
+            ps->p += 2;
+        else if (*ps->p == '.')
+            ps->p++;
+        else if (*ps->p == '[' || *ps->p == '(') {
+            js_skip_balanced(ps);
+            continue;
+        } else
+            return;
+        while (js_is_ident(*ps->p))
+            ps->p++;
+    }
+}
+/* Parse a call argument list; ps->p is just past '('. Spread
+ * arguments f(...arr) / f(...'str') expand element by element
+ * (array elements, or one arg per UTF-8 char for a string).
+ * Returns argc, which may exceed max: extra arguments are still
+ * evaluated but dropped, matching the fixed-size arg arrays. */
+static int js_parse_call_args(js_parser *ps, char args[][256],
+                              int *arg_is_num, int *arg_is_arr,
+                              int max)
+{
+    int argc = 0;
+    js_skip_ws(ps);
+    if (*ps->p != ')') {
+        for (;;) {
+            char arg[512];
+            js_skip_ws(ps);
+            int spread = ps->p[0] == '.' && ps->p[1] == '.' &&
+                         ps->p[2] == '.';
+            if (spread)
+                ps->p += 3;
+            js_parse_expr(ps, arg, sizeof(arg));
+            if (spread && ps->is_arr == 1) {
+                int count = js_arr_count(arg);
+                for (int i = 0; i < count; i++) {
+                    char one[256];
+                    double v;
+                    js_arr_get(arg, i, one, sizeof(one));
+                    if (argc < max) {
+                        copy_bounded(args[argc], 256, one);
+                        if (arg_is_num)
+                            arg_is_num[argc] =
+                                js_parse_num(one, &v);
+                        arg_is_arr[argc] = 0;
+                    }
+                    argc++;
+                }
+            } else if (spread && !ps->is_arr) {
+                for (int i = 0; arg[i]; ) {
+                    int len = js_utf8_len((unsigned char)arg[i]);
+                    if (argc < max) {
+                        int n = len < 255 ? len : 255;
+                        for (int k = 0; k < n; k++)
+                            args[argc][k] = arg[i + k];
+                        args[argc][n] = 0;
+                        if (arg_is_num)
+                            arg_is_num[argc] = 0;
+                        arg_is_arr[argc] = 0;
+                    }
+                    argc++;
+                    i += len;
+                }
+            } else {
+                if (argc < max) {
+                    copy_bounded(args[argc], 256, arg);
+                    if (arg_is_num)
+                        arg_is_num[argc] = ps->is_num;
+                    arg_is_arr[argc] = ps->is_arr;
+                }
+                argc++;
+            }
+            if (!js_eat(ps, ","))
+                break;
+            js_skip_ws(ps);
+            if (*ps->p == ')')          /* trailing comma */
+                break;
+        }
+    }
+    js_eat(ps, ")");
+    return argc;
+}
 static void js_parse_primary(js_parser *ps, char *out, int cap)
 {
     js_skip_ws(ps);
@@ -11080,46 +12509,81 @@ static void js_parse_primary(js_parser *ps, char *out, int cap)
                 js_skip_ws(ps);
                 char val[512];
                 val[0] = 0;
-                if (*ps->p == ':') {
+                if ((seq(key, "get") || seq(key, "set")) &&
+                    (js_is_ident(*ps->p) || *ps->p == '\'' ||
+                     *ps->p == '"')) {
+                    /* get x() {} / set x(v) {} in a literal: stored
+                     * under a hidden key, run on access */
+                    int is_get = seq(key, "get");
+                    char real[128];
+                    int ri = 0;
+                    if (*ps->p == '\'' || *ps->p == '"') {
+                        char quote = *ps->p++;
+                        while (*ps->p && *ps->p != quote && ri < 127)
+                            real[ri++] = *ps->p++;
+                        if (*ps->p == quote)
+                            ps->p++;
+                    } else {
+                        while (js_is_ident(*ps->p) && ri < 127)
+                            real[ri++] = *ps->p++;
+                    }
+                    real[ri] = 0;
+                    js_skip_ws(ps);
+                    if (*ps->p == '(') {
+                        ps->p++;
+                        char params[256];
+                        int pi = 0, depth = 1;
+                        while (*ps->p && depth > 0) {
+                            char ch = *ps->p;
+                            if (ch == '(') depth++;
+                            else if (ch == ')' && --depth == 0) {
+                                ps->p++;
+                                break;
+                            }
+                            if (pi < 255)
+                                params[pi++] = ch;
+                            ps->p++;
+                        }
+                        params[pi] = 0;
+                        char mbody[2048];
+                        js_capture_fn_body(ps, mbody, sizeof(mbody));
+                        js_register_fn(NULL, params, mbody, val,
+                                       sizeof(val));
+                        copy_bounded(key, sizeof(key),
+                                     is_get ? "\x1b""get:"
+                                            : "\x1b""set:");
+                        append_bounded(key, sizeof(key), real);
+                    }
+                } else if (*ps->p == ':') {
                     ps->p++;
                     js_parse_expr(ps, val, sizeof(val));
-                    if (ps->is_arr) {
+                    if (ps->is_arr == 1 || ps->is_arr == 2) {
                         char disp[512];
                         js_arr_display(val, disp, sizeof(disp));
                         copy_bounded(val, sizeof(val), disp);
                     }
                 } else if (*ps->p == '(') {
-                    /* method shorthand: unsupported, skip it */
-                    int depth = 0;
-                    while (*ps->p) {
-                        if (*ps->p == '(') depth++;
-                        else if (*ps->p == ')' && --depth == 0) {
+                    /* method shorthand { m(a) { ... } }: this is
+                     * the object when called as o.m() */
+                    ps->p++;
+                    char params[256];
+                    int pi = 0, depth = 1;
+                    while (*ps->p && depth > 0) {
+                        char ch = *ps->p;
+                        if (ch == '(') depth++;
+                        else if (ch == ')' && --depth == 0) {
                             ps->p++;
                             break;
                         }
+                        if (pi < 255)
+                            params[pi++] = ch;
                         ps->p++;
                     }
-                    js_skip_ws(ps);
-                    if (*ps->p == '{') {
-                        depth = 0;
-                        char quote = 0;
-                        while (*ps->p) {
-                            char ch = *ps->p;
-                            if (quote) {
-                                if (ch == quote && ps->p[-1] != '\\')
-                                    quote = 0;
-                            } else if (ch == '\'' || ch == '"' ||
-                                       ch == '`') {
-                                quote = ch;
-                            } else if (ch == '{') {
-                                depth++;
-                            } else if (ch == '}' && --depth == 0) {
-                                ps->p++;
-                                break;
-                            }
-                            ps->p++;
-                        }
-                    }
+                    params[pi] = 0;
+                    char mbody[2048];
+                    js_capture_fn_body(ps, mbody, sizeof(mbody));
+                    js_register_fn(NULL, params, mbody, val,
+                                   sizeof(val));
                 } else {
                     /* shorthand {x}: value of variable x */
                     copy_bounded(val, sizeof(val), js_lookup(key));
@@ -11173,6 +12637,239 @@ static void js_parse_primary(js_parser *ps, char *out, int cap)
         while (js_is_ident(*ps->p) && ni < 95)
             name[ni++] = *ps->p++;
         name[ni] = 0;
+        if (seq(name, "new")) {
+            /* new Cls(args) constructs an instance; anything else
+             * (new Error('x'), unknown names) evaluates like a
+             * plain call in this subset */
+            const char *save = ps->p;
+            js_skip_ws(ps);
+            char target[32];
+            int ti = 0;
+            while (js_is_ident(*ps->p) && ti < 31)
+                target[ti++] = *ps->p++;
+            target[ti] = 0;
+            char classname[32];
+            classname[0] = 0;
+            if (target[0] && js_class_find(target)) {
+                copy_bounded(classname, sizeof(classname), target);
+            } else if (target[0] &&
+                       js_var_is_arr(target) == 3 &&
+                       js_lookup(target)[0] == JS_FN_MARK &&
+                       js_class_find(js_lookup(target) + 1)) {
+                copy_bounded(classname, sizeof(classname),
+                             js_lookup(target) + 1);
+            }
+            if (!classname[0]) {
+                ps->p = save;
+                js_parse_primary(ps, out, cap);
+                return;
+            }
+            js_skip_ws(ps);
+            char args[8][256];
+            int arg_is_num[8] = {0};
+            int arg_is_arr[8] = {0};
+            int argc = 0;
+            if (*ps->p == '(') {
+                ps->p++;
+                argc = js_parse_call_args(ps, args, arg_is_num,
+                                          arg_is_arr, 8);
+            }
+            js_construct(classname, args, arg_is_num, arg_is_arr,
+                         argc < 8 ? argc : 8, ps->base, out, cap,
+                         &ps->is_arr);
+            ps->is_num = 0;
+            return;
+        }
+        if (seq(name, "class")) {
+            /* class [Name] [extends Parent] { ... } as a value */
+            js_skip_ws(ps);
+            char cname[32];
+            int ci = 0;
+            const char *save = ps->p;
+            while (js_is_ident(*ps->p) && ci < 31)
+                cname[ci++] = *ps->p++;
+            cname[ci] = 0;
+            if (seq(cname, "extends")) {
+                cname[0] = 0;
+                ps->p = save;
+            }
+            char parent[32];
+            parent[0] = 0;
+            js_skip_ws(ps);
+            if (starts(ps->p, "extends") &&
+                !js_is_ident(ps->p[7])) {
+                ps->p += 7;
+                js_skip_ws(ps);
+                /* parent expression: take the last dotted segment */
+                for (;;) {
+                    int pi = 0;
+                    while (js_is_ident(*ps->p) && pi < 31)
+                        parent[pi++] = *ps->p++;
+                    parent[pi] = 0;
+                    if (*ps->p == '.' && js_is_ident(ps->p[1])) {
+                        ps->p++;
+                        continue;
+                    }
+                    break;
+                }
+                /* skip any remaining parent expression to '{' */
+                int depth = 0;
+                char quote = 0;
+                while (*ps->p && !(*ps->p == '{' && depth == 0)) {
+                    char ch = *ps->p;
+                    if (quote) {
+                        if (ch == quote && ps->p[-1] != '\\')
+                            quote = 0;
+                    } else if (ch == '\'' || ch == '"' ||
+                               ch == '`') {
+                        quote = ch;
+                    } else if (ch == '(' || ch == '[') {
+                        depth++;
+                    } else if (ch == ')' || ch == ']') {
+                        depth--;
+                    }
+                    ps->p++;
+                }
+            }
+            js_skip_ws(ps);
+            char body[4096];
+            body[0] = 0;
+            if (*ps->p == '{') {
+                ps->p++;
+                int depth = 1, oi = 0;
+                char quote = 0;
+                while (*ps->p && depth > 0) {
+                    char ch = *ps->p;
+                    if (quote) {
+                        if (ch == quote && ps->p[-1] != '\\')
+                            quote = 0;
+                    } else if (ch == '\'' || ch == '"' ||
+                               ch == '`') {
+                        quote = ch;
+                    } else if (ch == '{') {
+                        depth++;
+                    } else if (ch == '}' && --depth == 0) {
+                        ps->p++;
+                        break;
+                    }
+                    if (oi < (int)sizeof(body) - 1)
+                        body[oi++] = ch;
+                    ps->p++;
+                }
+                body[oi] = 0;
+            }
+            js_define_class(cname, parent, body,
+                            body + slen(body), ps->base,
+                            cname[0] == 0, out, cap);
+            ps->is_num = 0;
+            ps->is_arr = out[0] ? 3 : 0;
+            return;
+        }
+        if (seq(name, "super")) {
+            /* super(args) / super.method(args) / super.prop,
+             * resolved against the parent of the defining class */
+            js_class *ctx = js_class_find(g_js_ctx_class);
+            const char *parent = ctx ? ctx->parent : "";
+            js_skip_ws(ps);
+            if (*ps->p == '(') {
+                ps->p++;
+                char args[8][256];
+                int arg_is_num[8] = {0};
+                int arg_is_arr[8] = {0};
+                int argc = js_parse_call_args(ps, args, arg_is_num,
+                                              arg_is_arr, 8);
+                char fnname[64], defining[32], ret[512];
+                int rn = 0, ra = 0;
+                ret[0] = 0;
+                if (parent[0] &&
+                    js_method_lookup(parent, "constructor", 0,
+                                     fnname, sizeof(fnname),
+                                     defining, sizeof(defining))) {
+                    char cur[512];
+                    copy_bounded(cur, sizeof(cur), js_lookup("this"));
+                    js_call_with_this(fnname, defining, cur, "this",
+                                      args, arg_is_num, arg_is_arr,
+                                      argc < 8 ? argc : 8,
+                                      ret, sizeof(ret), &rn, &ra,
+                                      ps->base, NULL, 0);
+                }
+                copy_bounded(out, cap, js_lookup("this"));
+                ps->is_num = 0;
+                ps->is_arr = js_var_is_arr("this");
+                return;
+            }
+            if (*ps->p == '.' && js_is_ident(ps->p[1])) {
+                ps->p++;
+                char member[64];
+                int mi = 0;
+                while (js_is_ident(*ps->p) && mi < 63)
+                    member[mi++] = *ps->p++;
+                member[mi] = 0;
+                js_skip_ws(ps);
+                char fnname[64], defining[32];
+                char cur[512];
+                copy_bounded(cur, sizeof(cur), js_lookup("this"));
+                if (*ps->p == '(') {
+                    ps->p++;
+                    char args[8][256];
+                    int arg_is_num[8] = {0};
+                    int arg_is_arr[8] = {0};
+                    int argc = js_parse_call_args(ps, args,
+                                                  arg_is_num,
+                                                  arg_is_arr, 8);
+                    if (parent[0] &&
+                        js_method_lookup(parent, member, 0, fnname,
+                                         sizeof(fnname), defining,
+                                         sizeof(defining)) &&
+                        js_call_with_this(fnname, defining, cur,
+                                          "this", args, arg_is_num,
+                                          arg_is_arr,
+                                          argc < 8 ? argc : 8,
+                                          out, cap, &ps->is_num,
+                                          &ps->is_arr, ps->base,
+                                          NULL, 0))
+                        return;
+                    out[0] = 0;
+                    ps->is_num = 0;
+                    ps->is_arr = 0;
+                    return;
+                }
+                char getmember[80];
+                copy_bounded(getmember, sizeof(getmember), "get ");
+                append_bounded(getmember, sizeof(getmember), member);
+                char noargs[1][256];
+                int nonum[1] = {0}, noarr[1] = {0};
+                if (parent[0] &&
+                    js_method_lookup(parent, getmember, 0, fnname,
+                                     sizeof(fnname), defining,
+                                     sizeof(defining)) &&
+                    js_call_with_this(fnname, defining, cur, "this",
+                                      noargs, nonum, noarr, 0,
+                                      out, cap, &ps->is_num,
+                                      &ps->is_arr, ps->base,
+                                      NULL, 0))
+                    return;
+                if (parent[0] &&
+                    js_method_lookup(parent, member, 0, fnname,
+                                     sizeof(fnname), defining,
+                                     sizeof(defining))) {
+                    out[0] = JS_FN_MARK;
+                    out[1] = 0;
+                    append_bounded(out, cap, fnname);
+                    ps->is_num = 0;
+                    ps->is_arr = 3;
+                    return;
+                }
+                out[0] = 0;
+                ps->is_num = 0;
+                ps->is_arr = 0;
+                return;
+            }
+            out[0] = 0;
+            ps->is_num = 0;
+            ps->is_arr = 0;
+            return;
+        }
         if (seq(name, "function")) {
             /* function [name] (params) { body } as a value */
             js_skip_ws(ps);
@@ -11223,37 +12920,90 @@ static void js_parse_primary(js_parser *ps, char *out, int cap)
             }
             ps->p = save;
         }
-        /* dotted path: document.title, Math.floor, x.length ... */
-        while (*ps->p == '.' && js_is_ident(ps->p[1]) &&
-               !(ps->p[1] >= '0' && ps->p[1] <= '9') && ni < 94) {
+        /* dotted path: document.title, Math.floor, x.length ...
+         * ?. segments join the same path (o?.a.b) and set
+         * optional, so a nullish base short-circuits below. */
+        int optional = 0;
+        for (;;) {
+            int opt_seg = ps->p[0] == '?' && ps->p[1] == '.' &&
+                          js_is_ident(ps->p[2]) &&
+                          !(ps->p[2] >= '0' && ps->p[2] <= '9');
+            if (!opt_seg &&
+                !(*ps->p == '.' && js_is_ident(ps->p[1]) &&
+                  !(ps->p[1] >= '0' && ps->p[1] <= '9')))
+                break;
+            if (ni >= 94)
+                break;
+            if (opt_seg) {
+                optional = 1;
+                ps->p++;        /* now at '.', appended below */
+            }
             name[ni++] = *ps->p++;
             while (js_is_ident(*ps->p) && ni < 95)
                 name[ni++] = *ps->p++;
         }
         name[ni] = 0;
         js_skip_ws(ps);
+        if (ps->p[0] == '?' && ps->p[1] == '.' &&
+            ps->p[2] == '(') {
+            optional = 1;       /* f?.(...) optional call */
+            ps->p += 2;         /* now at '(' */
+        }
         if (*ps->p == '(') {
+            if (optional && !starts(name, "Math.") &&
+                !starts(name, "document") &&
+                !starts(name, "window") &&
+                !starts(name, "console.") &&
+                !starts(name, "Object.") &&
+                !starts(name, "JSON.")) {
+                /* nullish base: skip the call and its arguments
+                 * unevaluated, result is undefined */
+                char base_name[96];
+                copy_bounded(base_name, sizeof(base_name), name);
+                int dot = -1;
+                for (int i = 0; base_name[i]; i++)
+                    if (base_name[i] == '.')
+                        dot = i;
+                if (dot > 0)
+                    base_name[dot] = 0;
+                const char *bv = js_lookup(base_name);
+                int barr = js_var_is_arr(base_name);
+                char prop_val[512];
+                prop_val[0] = 0;
+                int fd = -1;
+                for (int i = 0; base_name[i]; i++)
+                    if (base_name[i] == '.') { fd = i; break; }
+                if (fd > 0) {
+                    char head[96];
+                    copy_bounded(head, sizeof(head), base_name);
+                    head[fd] = 0;
+                    if (js_var_is_arr(head) == 2 &&
+                        js_obj_get(js_lookup(head),
+                                   base_name + fd + 1, prop_val,
+                                   sizeof(prop_val))) {
+                        bv = prop_val;
+                        barr = 0;
+                    }
+                }
+                int is_fn = barr == 3;
+                if (!is_fn && dot < 0)
+                    for (int i = 0; i < g_js_func_count; i++)
+                        if (seq(g_js_funcs[i].name, name))
+                            is_fn = 1;
+                if (!is_fn && js_is_nullish(bv, barr)) {
+                    js_skip_balanced(ps);
+                    copy_bounded(out, cap, "undefined");
+                    ps->is_num = 0;
+                    ps->is_arr = 0;
+                    return;
+                }
+            }
             ps->p++;
             char args[8][256];
             int arg_is_num[8] = {0};
             int arg_is_arr[8] = {0};
-            int argc = 0;
-            js_skip_ws(ps);
-            if (*ps->p != ')') {
-                for (;;) {
-                    char arg[512];
-                    js_parse_expr(ps, arg, sizeof(arg));
-                    if (argc < 8) {
-                        copy_bounded(args[argc], 256, arg);
-                        arg_is_num[argc] = ps->is_num;
-                        arg_is_arr[argc] = ps->is_arr;
-                    }
-                    argc++;
-                    if (!js_eat(ps, ","))
-                        break;
-                }
-            }
-            js_eat(ps, ")");
+            int argc = js_parse_call_args(ps, args, arg_is_num,
+                                          arg_is_arr, 8);
             double a = 0, b = 0;
             int na = argc > 0 && js_parse_num(args[0], &a);
             /* s.method(...) on a variable / document.title */
@@ -11315,7 +13065,7 @@ static void js_parse_primary(js_parser *ps, char *out, int cap)
                         char enc[512];
                         copy_bounded(enc, sizeof(enc), base_val);
                         if (seq(method, "push")) {
-                            for (int i = 0; i < argc && i < 4; i++) {
+                            for (int i = 0; i < argc && i < 8; i++) {
                                 char el[256];
                                 copy_bounded(el, sizeof(el), args[i]);
                                 if (arg_is_arr[i]) {
@@ -11354,7 +13104,20 @@ static void js_parse_primary(js_parser *ps, char *out, int cap)
                         ps->is_arr = 0;
                         return;
                     }
-                    if (base_val)
+                    if (base_val && base_kind == 2)
+                        handled = js_try_method_call(
+                            base_val,
+                            plain_var ? base_name : NULL, method,
+                            args, arg_is_num, arg_is_arr,
+                            argc < 8 ? argc : 8, out, cap,
+                            &ps->is_num, &ps->is_arr, ps->base);
+                    if (!handled && plain_var &&
+                        js_class_find(base_name))
+                        handled = js_try_static_call(
+                            base_name, method, args, arg_is_num,
+                            arg_is_arr, argc < 8 ? argc : 8, out,
+                            cap, &ps->is_num, &ps->is_arr, ps->base);
+                    if (!handled && base_val)
                         handled = js_str_method(
                             base_val, base_kind,
                             method, args, argc < 4 ? argc : 4,
@@ -11467,6 +13230,18 @@ static void js_parse_primary(js_parser *ps, char *out, int cap)
                 }
                 enc[ei] = 0;
                 copy_bounded(out, cap, enc);
+            } else if (seq(name, "Error") ||
+                       seq(name, "TypeError") ||
+                       seq(name, "RangeError") ||
+                       seq(name, "ReferenceError") ||
+                       seq(name, "SyntaxError")) {
+                out[0] = JS_OBJ_MARK;
+                out[1] = 0;
+                js_obj_set(out, cap, "name", name);
+                js_obj_set(out, cap, "message",
+                           argc > 0 ? args[0] : "");
+                ps->is_num = 0;
+                ps->is_arr = 2;
             } else if (seq(name, "String")) {
                 if (argc > 0 && arg_is_arr[0])
                     js_arr_display(args[0], out, cap);
@@ -11487,12 +13262,25 @@ static void js_parse_primary(js_parser *ps, char *out, int cap)
             } else if (seq(name, "Math.round") && na) {
                 long long i = (long long)(a + (a >= 0 ? 0.5 : -0.5));
                 js_fmt_num((double)i, out, cap);
+            } else if (seq(name, "Math.pow") && na) {
+                js_fmt_num(nb ? js_pow_num(a, b) : 0.0 / 0.0,
+                           out, cap);
+            } else if (seq(name, "Math.sqrt") && na) {
+                js_fmt_num(a < 0 ? 0.0 / 0.0
+                                 : js_pow_num(a, 0.5), out, cap);
             } else if (seq(name, "Math.abs") && na) {
                 js_fmt_num(a < 0 ? -a : a, out, cap);
-            } else if (seq(name, "Math.max") && na) {
-                js_fmt_num(nb && b > a ? b : a, out, cap);
-            } else if (seq(name, "Math.min") && na) {
-                js_fmt_num(nb && b < a ? b : a, out, cap);
+            } else if ((seq(name, "Math.max") ||
+                        seq(name, "Math.min")) && na) {
+                double best = a;
+                for (int i = 1; i < argc && i < 8; i++) {
+                    double v;
+                    if (js_parse_num(args[i], &v) &&
+                        (seq(name, "Math.max") ? v > best
+                                               : v < best))
+                        best = v;
+                }
+                js_fmt_num(best, out, cap);
             } else if (js_var_is_arr(name) == 3 &&
                        js_lookup(name)[0] == JS_FN_MARK) {
                 if (!js_call(js_lookup(name) + 1, args, arg_is_num,
@@ -11500,16 +13288,64 @@ static void js_parse_primary(js_parser *ps, char *out, int cap)
                              out, cap, &ps->is_num, &ps->is_arr,
                              ps->base))
                     out[0] = 0;
-            } else if (!js_call(name, args, arg_is_num, arg_is_arr,
-                                argc < 8 ? argc : 8,
-                                out, cap, &ps->is_num, &ps->is_arr,
-                                ps->base)) {
-                out[0] = 0;             /* unknown call: empty */
+            } else {
+                /* Cls.method() without a receiver must not run
+                 * the instance method as a plain function */
+                char head[96];
+                copy_bounded(head, sizeof(head), name);
+                int is_class_method = 0;
+                for (int i = 0; head[i]; i++)
+                    if (head[i] == '.') {
+                        head[i] = 0;
+                        is_class_method = js_class_find(head) != NULL;
+                        break;
+                    }
+                if (is_class_method ||
+                    !js_call(name, args, arg_is_num, arg_is_arr,
+                             argc < 8 ? argc : 8,
+                             out, cap, &ps->is_num, &ps->is_arr,
+                             ps->base))
+                    out[0] = 0;         /* unknown call: empty */
             }
             if (seq(name, "parseInt") || seq(name, "parseFloat") ||
                 seq(name, "Number") || starts(name, "Math."))
                 ps->is_num = 1;
+            if (optional && !out[0] && !ps->is_arr &&
+                !starts(name, "document") &&
+                !starts(name, "window"))
+                copy_bounded(out, cap, "undefined");
             return;
+        }
+        if (optional && !starts(name, "document") &&
+            !starts(name, "window") && !starts(name, "Math.") &&
+            !starts(name, "location")) {
+            /* o?.a / t?.length on a nullish base: undefined,
+             * not the flattened empty / length of "null" */
+            char base_name[96];
+            copy_bounded(base_name, sizeof(base_name), name);
+            int dot = -1;
+            for (int i = 0; base_name[i]; i++)
+                if (base_name[i] == '.')
+                    dot = i;
+            if (dot > 0)
+                base_name[dot] = 0;
+            int head_obj = 0;
+            for (int i = 0; base_name[i]; i++)
+                if (base_name[i] == '.') {
+                    char head[96];
+                    copy_bounded(head, sizeof(head), base_name);
+                    head[i] = 0;
+                    head_obj = js_var_is_arr(head) == 2;
+                    break;
+                }
+            if (!head_obj &&
+                js_is_nullish(js_lookup(base_name),
+                              js_var_is_arr(base_name))) {
+                copy_bounded(out, cap, "undefined");
+                ps->is_num = 0;
+                ps->is_arr = 0;
+                return;
+            }
         }
         if (seq(name, "true") || seq(name, "false") ||
             seq(name, "null") || seq(name, "undefined")) {
@@ -11534,7 +13370,25 @@ static void js_parse_primary(js_parser *ps, char *out, int cap)
                 char head[96];
                 copy_bounded(head, sizeof(head), name);
                 head[fd] = 0;
-                if (js_var_is_arr(head) == 2) {
+                const char *rest0 = name + fd + 1;
+                int rest_dot = 0;
+                for (int i = 0; rest0[i]; i++)
+                    if (rest0[i] == '.')
+                        rest_dot = 1;
+                if (!rest_dot && js_var_is_arr(head) == 2 &&
+                    js_get_prop(js_lookup(head), head, rest0, 0,
+                                ps->base, out, cap, &ps->is_num,
+                                &ps->is_arr)) {
+                    done = 1;
+                } else if (!rest_dot && js_class_find(head)) {
+                    char var[40];
+                    js_static_var(head, var, sizeof(var));
+                    if (js_get_prop(js_lookup(var), var, rest0, 1,
+                                    ps->base, out, cap, &ps->is_num,
+                                    &ps->is_arr))
+                        done = 1;
+                }
+                if (!done && js_var_is_arr(head) == 2) {
                     const char *rest = name + fd + 1;
                     int rlen = slen(rest);
                     if (rlen > 7 &&
@@ -11593,6 +13447,9 @@ static void js_parse_primary(js_parser *ps, char *out, int cap)
                 }
             }
         }
+        if (optional && !out[0] && !ps->is_arr &&
+            !starts(name, "document") && !starts(name, "window"))
+            copy_bounded(out, cap, "undefined");
         return;
     }
     if (c)
@@ -11613,6 +13470,17 @@ static void js_parse_unary(js_parser *ps, char *out, int cap)
                      : seq(v, "undefined") || !v[0] ? "undefined"
                                                      : "string");
         ps->is_num = 0;
+        ps->is_arr = 0;
+        return;
+    }
+    if (js_eat(ps, "~")) {
+        char v[512];
+        js_parse_unary(ps, v, sizeof(v));
+        double n;
+        (void)n;
+        js_fmt_num(js_bitwise('~', js_coerce_num(v), 0),
+                   out, cap);
+        ps->is_num = 1;
         ps->is_arr = 0;
         return;
     }
@@ -11653,6 +13521,21 @@ static void js_parse_unary(js_parser *ps, char *out, int cap)
     for (;;) {
         const char *save = ps->p;
         js_skip_ws(ps);
+        if (ps->p[0] == '?' && ps->p[1] == '.' &&
+            !(ps->p[2] >= '0' && ps->p[2] <= '9')) {
+            /* ?. on a literal / call result: f()?.x, a?.[0],
+             * fn?.() - nullish base skips the whole chain */
+            if (js_is_nullish(out, ps->is_arr)) {
+                js_skip_chain(ps);
+                copy_bounded(out, cap, "undefined");
+                ps->is_num = 0;
+                ps->is_arr = 0;
+                continue;
+            }
+            ps->p++;            /* at '.', '[' or '(' next */
+            if (ps->p[1] == '[' || ps->p[1] == '(')
+                ps->p++;        /* at '[' / '(': fall through */
+        }
         if (*ps->p == '.' && js_is_ident(ps->p[1]) &&
             !(ps->p[1] >= '0' && ps->p[1] <= '9')) {
             ps->p++;
@@ -11662,15 +13545,26 @@ static void js_parse_unary(js_parser *ps, char *out, int cap)
                 method[mi++] = *ps->p++;
             method[mi] = 0;
             js_skip_ws(ps);
+            if (js_is_nullish(out, ps->is_arr)) {
+                if (*ps->p == '(')
+                    js_skip_balanced(ps);
+                js_skip_chain(ps);
+                copy_bounded(out, cap, "undefined");
+                ps->is_num = 0;
+                ps->is_arr = 0;
+                continue;
+            }
             if (*ps->p != '(' && ps->is_arr == 2) {
-                /* ({a:1}).a / f().a; o.length reads the property */
+                /* ({a:1}).a / f().a / (new Cls).x; getters run */
                 char base[512];
                 copy_bounded(base, sizeof(base), out);
-                if (!js_obj_get(base, method, out, cap))
+                if (!js_get_prop(base, NULL, method, 0, ps->base,
+                                 out, cap, &ps->is_num,
+                                 &ps->is_arr)) {
                     out[0] = 0;
-                double v;
-                ps->is_num = js_parse_num(out, &v);
-                ps->is_arr = 0;
+                    ps->is_num = 0;
+                    ps->is_arr = 0;
+                }
                 continue;
             }
             if (seq(method, "length") && *ps->p != '(') {
@@ -11688,33 +13582,35 @@ static void js_parse_unary(js_parser *ps, char *out, int cap)
             }
             ps->p++;
             int base_is_arr = ps->is_arr;
-            char args[4][256];
-            int arg_is_arr[4] = {0, 0, 0, 0};
-            int argc = 0;
-            js_skip_ws(ps);
-            if (*ps->p != ')') {
-                for (;;) {
-                    char arg[512];
-                    js_parse_expr(ps, arg, sizeof(arg));
-                    if (argc < 4) {
-                        copy_bounded(args[argc], 256, arg);
-                        arg_is_arr[argc] = ps->is_arr;
-                    }
-                    argc++;
-                    if (!js_eat(ps, ","))
-                        break;
-                }
-            }
-            js_eat(ps, ")");
+            char args[8][256];
+            int arg_is_num[8] = {0};
+            int arg_is_arr[8] = {0};
+            int argc = js_parse_call_args(ps, args, arg_is_num,
+                                          arg_is_arr, 8);
             char base[512];
             copy_bounded(base, sizeof(base), out);
-            if (!js_str_method(base, base_is_arr, method, args,
+            int handled = 0;
+            if (base_is_arr == 2)
+                handled = js_try_method_call(
+                    base, NULL, method, args, arg_is_num,
+                    arg_is_arr, argc < 8 ? argc : 8, out, cap,
+                    &ps->is_num, &ps->is_arr, ps->base);
+            if (!handled &&
+                !js_str_method(base, base_is_arr, method, args,
                                argc < 4 ? argc : 4,
                                arg_is_arr, ps->base,
                                out, cap, &ps->is_num, &ps->is_arr)) {
                 out[0] = 0;     /* unknown method: empty */
                 ps->is_arr = 0;
             }
+            continue;
+        }
+        if (*ps->p == '(' && js_is_nullish(out, ps->is_arr)) {
+            js_skip_balanced(ps);
+            js_skip_chain(ps);
+            copy_bounded(out, cap, "undefined");
+            ps->is_num = 0;
+            ps->is_arr = 0;
             continue;
         }
         if (*ps->p == '(' && ps->is_arr == 3 &&
@@ -11725,23 +13621,8 @@ static void js_parse_unary(js_parser *ps, char *out, int cap)
             char args[8][256];
             int arg_is_num[8] = {0};
             int arg_is_arr[8] = {0};
-            int argc = 0;
-            js_skip_ws(ps);
-            if (*ps->p != ')') {
-                for (;;) {
-                    char arg[512];
-                    js_parse_expr(ps, arg, sizeof(arg));
-                    if (argc < 8) {
-                        copy_bounded(args[argc], 256, arg);
-                        arg_is_num[argc] = ps->is_num;
-                        arg_is_arr[argc] = ps->is_arr;
-                    }
-                    argc++;
-                    if (!js_eat(ps, ","))
-                        break;
-                }
-            }
-            js_eat(ps, ")");
+            int argc = js_parse_call_args(ps, args, arg_is_num,
+                                          arg_is_arr, 8);
             if (!js_call(fname, args, arg_is_num, arg_is_arr,
                          argc < 8 ? argc : 8, out, cap,
                          &ps->is_num, &ps->is_arr, ps->base)) {
@@ -11751,6 +13632,14 @@ static void js_parse_unary(js_parser *ps, char *out, int cap)
             continue;
         }
         if (*ps->p == '[') {
+            if (js_is_nullish(out, ps->is_arr)) {
+                js_skip_balanced(ps);
+                js_skip_chain(ps);
+                copy_bounded(out, cap, "undefined");
+                ps->is_num = 0;
+                ps->is_arr = 0;
+                continue;
+            }
             ps->p++;
             int base_is_arr = ps->is_arr;
             char idx[512];
@@ -11795,14 +13684,43 @@ static void js_parse_unary(js_parser *ps, char *out, int cap)
     /* postfix ++/-- on a bare variable name is handled at statement
      * level; inside expressions it is rare enough to ignore. */
 }
-static void js_parse_mul(js_parser *ps, char *out, int cap)
+/* ** is right-associative and binds tighter than * / %. */
+static void js_parse_pow(js_parser *ps, char *out, int cap)
 {
     js_parse_unary(ps, out, cap);
+    js_skip_ws(ps);
+    if (!(ps->p[0] == '*' && ps->p[1] == '*'))
+        return;
+    ps->p += 2;
+    if (ps->is_arr) {
+        char disp[512];
+        js_arr_display(out, disp, sizeof(disp));
+        copy_bounded(out, cap, disp);
+    }
+    char rhs[512];
+    js_parse_pow(ps, rhs, sizeof(rhs));
+    if (ps->is_arr) {
+        char disp[512];
+        js_arr_display(rhs, disp, sizeof(disp));
+        copy_bounded(rhs, sizeof(rhs), disp);
+    }
+    double a, b;
+    if (!js_parse_num(out, &a) || !js_parse_num(rhs, &b))
+        copy_bounded(out, cap, "NaN");
+    else
+        js_fmt_num(js_pow_num(a, b), out, cap);
+    ps->is_num = 1;
+    ps->is_arr = 0;
+}
+static void js_parse_mul(js_parser *ps, char *out, int cap)
+{
+    js_parse_pow(ps, out, cap);
     int left_is_arr = ps->is_arr;
     for (;;) {
         js_skip_ws(ps);
         char op = *ps->p;
-        if (op != '*' && op != '/' && op != '%') {
+        if ((op != '*' && op != '/' && op != '%') ||
+            (op == '*' && ps->p[1] == '*')) {
             ps->is_arr = left_is_arr;
             return;
         }
@@ -11814,7 +13732,7 @@ static void js_parse_mul(js_parser *ps, char *out, int cap)
             left_is_arr = 0;
         }
         char rhs[512];
-        js_parse_unary(ps, rhs, sizeof(rhs));
+        js_parse_pow(ps, rhs, sizeof(rhs));
         if (ps->is_arr) {
             char disp[512];
             js_arr_display(rhs, disp, sizeof(disp));
@@ -11895,12 +13813,77 @@ static void js_parse_add(js_parser *ps, char *out, int cap)
         left_is_num = ps->is_num;
     }
 }
-static void js_parse_cmp(js_parser *ps, char *out, int cap)
+/* << >> >>> bind looser than + -, tighter than comparisons. */
+static void js_parse_shift(js_parser *ps, char *out, int cap)
 {
     js_parse_add(ps, out, cap);
     int left_is_arr = ps->is_arr;
     for (;;) {
         js_skip_ws(ps);
+        char op = 0;
+        int oplen = 0;
+        if (ps->p[0] == '<' && ps->p[1] == '<' &&
+            ps->p[2] != '=') {
+            op = '<'; oplen = 2;
+        } else if (ps->p[0] == '>' && ps->p[1] == '>' &&
+                   ps->p[2] == '>' && ps->p[3] != '=') {
+            op = 'u'; oplen = 3;
+        } else if (ps->p[0] == '>' && ps->p[1] == '>' &&
+                   ps->p[2] != '=') {
+            op = '>'; oplen = 2;
+        }
+        if (!op) {
+            ps->is_arr = left_is_arr;
+            return;
+        }
+        ps->p += oplen;
+        if (left_is_arr) {
+            char disp[512];
+            js_arr_display(out, disp, sizeof(disp));
+            copy_bounded(out, cap, disp);
+            left_is_arr = 0;
+        }
+        char rhs[512];
+        js_parse_add(ps, rhs, sizeof(rhs));
+        if (ps->is_arr) {
+            char disp[512];
+            js_arr_display(rhs, disp, sizeof(disp));
+            copy_bounded(rhs, sizeof(rhs), disp);
+        }
+        double a, b;
+        (void)a; (void)b;
+        js_fmt_num(js_bitwise(op, js_coerce_num(out),
+                              js_coerce_num(rhs)),
+                   out, cap);
+        ps->is_num = 1;
+        ps->is_arr = 0;
+    }
+}
+static void js_parse_cmp(js_parser *ps, char *out, int cap)
+{
+    js_parse_shift(ps, out, cap);
+    int left_is_arr = ps->is_arr;
+    for (;;) {
+        js_skip_ws(ps);
+        if (starts(ps->p, "instanceof") &&
+            !js_is_ident(ps->p[10])) {
+            char left[512];
+            copy_bounded(left, sizeof(left), out);
+            int left_kind = left_is_arr;
+            ps->p += 10;
+            char rhs[512];
+            js_parse_shift(ps, rhs, sizeof(rhs));
+            const char *target = rhs[0] == JS_FN_MARK ? rhs + 1
+                                                      : rhs;
+            copy_bounded(out, cap,
+                         left_kind == 2 &&
+                         js_is_instance(left, target)
+                             ? "true" : "false");
+            ps->is_num = 0;
+            ps->is_arr = 0;
+            left_is_arr = 0;
+            continue;
+        }
         if (starts(ps->p, "in") && !js_is_ident(ps->p[2]) &&
             !left_is_arr) {
             /* 'key' in obj / index in arr */
@@ -11908,11 +13891,25 @@ static void js_parse_cmp(js_parser *ps, char *out, int cap)
             copy_bounded(key, sizeof(key), out);
             ps->p += 2;
             char rhs[512];
-            js_parse_add(ps, rhs, sizeof(rhs));
+            js_parse_shift(ps, rhs, sizeof(rhs));
             int found = 0;
             if (ps->is_arr == 2) {
                 char tmp[512];
                 found = js_obj_get(rhs, key, tmp, sizeof(tmp));
+                if (!found) {   /* prototype method / accessor */
+                    char cls[32], fnname[64], defining[32];
+                    char member[80];
+                    js_class_of(rhs, cls, sizeof(cls));
+                    copy_bounded(member, sizeof(member), "get ");
+                    append_bounded(member, sizeof(member), key);
+                    found = cls[0] &&
+                        (js_method_lookup(cls, key, 0, fnname,
+                                          sizeof(fnname), defining,
+                                          sizeof(defining)) ||
+                         js_method_lookup(cls, member, 0, fnname,
+                                          sizeof(fnname), defining,
+                                          sizeof(defining)));
+                }
             } else if (ps->is_arr == 1) {
                 double dv;
                 int idx = js_parse_num(key, &dv) ? (int)dv : -1;
@@ -11950,7 +13947,7 @@ static void js_parse_cmp(js_parser *ps, char *out, int cap)
             left_is_arr = 0;
         }
         char rhs[512];
-        js_parse_add(ps, rhs, sizeof(rhs));
+        js_parse_shift(ps, rhs, sizeof(rhs));
         if (ps->is_arr) {
             char disp[512];
             js_arr_display(rhs, disp, sizeof(disp));
@@ -11979,14 +13976,54 @@ static void js_parse_cmp(js_parser *ps, char *out, int cap)
         ps->is_arr = 0;
     }
 }
+/* Single & ^ | (not && / ||): & tightest, then ^, then |;
+ * all looser than comparisons, tighter than &&. */
+static void js_parse_bit(js_parser *ps, char *out, int cap, char op)
+{
+    if (op == '&')
+        js_parse_cmp(ps, out, cap);
+    else
+        js_parse_bit(ps, out, cap, op == '^' ? '&' : '^');
+    int left_is_arr = ps->is_arr;
+    for (;;) {
+        js_skip_ws(ps);
+        if (ps->p[0] != op || ps->p[1] == op || ps->p[1] == '=') {
+            ps->is_arr = left_is_arr;
+            return;
+        }
+        ps->p++;
+        if (left_is_arr) {
+            char disp[512];
+            js_arr_display(out, disp, sizeof(disp));
+            copy_bounded(out, cap, disp);
+            left_is_arr = 0;
+        }
+        char rhs[512];
+        if (op == '&')
+            js_parse_cmp(ps, rhs, sizeof(rhs));
+        else
+            js_parse_bit(ps, rhs, sizeof(rhs),
+                         op == '^' ? '&' : '^');
+        if (ps->is_arr) {
+            char disp[512];
+            js_arr_display(rhs, disp, sizeof(disp));
+            copy_bounded(rhs, sizeof(rhs), disp);
+        }
+        js_fmt_num(js_bitwise(op, js_coerce_num(out),
+                              js_coerce_num(rhs)),
+                   out, cap);
+        ps->is_num = 1;
+        ps->is_arr = 0;
+    }
+}
 static void js_parse_and(js_parser *ps, char *out, int cap)
 {
-    js_parse_cmp(ps, out, cap);
+    js_parse_bit(ps, out, cap, '|');
     int left_is_num = ps->is_num;
     int left_is_arr = ps->is_arr;
     while (js_eat(ps, "&&")) {
         char rhs[512];
-        js_parse_cmp(ps, rhs, sizeof(rhs));
+        js_parse_bit(ps, rhs, sizeof(rhs), '|');
         if (left_is_arr || js_truthy(out)) {
             copy_bounded(out, cap, rhs);
             left_is_num = ps->is_num;
@@ -12015,11 +14052,29 @@ static void js_parse_or(js_parser *ps, char *out, int cap)
     }
     ps->is_arr = left_is_arr;
 }
-static void js_parse_expr(js_parser *ps, char *out, int cap)
+static void js_parse_nullish(js_parser *ps, char *out, int cap)
 {
     js_parse_or(ps, out, cap);
+    int left_is_num = ps->is_num;
+    int left_is_arr = ps->is_arr;
+    while (js_eat(ps, "??")) {
+        char rhs[512];
+        js_parse_or(ps, rhs, sizeof(rhs));
+        if (js_is_nullish(out, left_is_arr)) {
+            copy_bounded(out, cap, rhs);
+            left_is_num = ps->is_num;
+            left_is_arr = ps->is_arr;
+        }
+        ps->is_num = left_is_num;
+        ps->is_arr = left_is_arr;
+    }
+    ps->is_arr = left_is_arr;
+}
+static void js_parse_expr(js_parser *ps, char *out, int cap)
+{
+    js_parse_nullish(ps, out, cap);
     js_skip_ws(ps);
-    if (*ps->p == '?' && ps->p[1] != '.') {
+    if (*ps->p == '?' && ps->p[1] != '.' && ps->p[1] != '?') {
         ps->p++;
         int cond_is_arr = ps->is_arr;
         char yes[512], no[512];
@@ -12127,15 +14182,51 @@ static void js_exec_stmt(char *st, const char *base_url)
     if (--g_js_budget < 0)
         return;
     char val[512];
+    if (starts(st, "break") && !js_is_ident(st[5])) {
+        g_js_flow = 1;          /* label, if any, is ignored */
+        return;
+    }
+    if (starts(st, "continue") && !js_is_ident(st[8])) {
+        g_js_flow = 2;
+        return;
+    }
+    if (starts(st, "throw") && !js_is_ident(st[5])) {
+        const char *p = st + 5;
+        while (js_is_space(*p))
+            p++;
+        if (*p) {
+            /* eval into a local: a nested call restores the
+             * saved g_js_throw_val/g_js_return_val on exit,
+             * which would erase a value evaluated in place */
+            int tn = 0, ta = 0;
+            js_eval_full(p, val, sizeof(val), base_url, &tn, &ta);
+            copy_bounded(g_js_throw_val, sizeof(g_js_throw_val),
+                         val);
+            g_js_throw_is_num = tn;
+            g_js_throw_is_arr = ta;
+        }
+        else {
+            copy_bounded(g_js_throw_val, sizeof(g_js_throw_val),
+                         "undefined");
+            g_js_throw_is_num = 0;
+            g_js_throw_is_arr = 0;
+        }
+        g_js_throwing = 1;
+        return;
+    }
     if (starts(st, "return") &&
         !js_is_ident(st[6])) {
         const char *p = st + 6;
         while (js_is_space(*p))
             p++;
-        if (*p)
-            js_eval_full(p, g_js_return_val,
-                         sizeof(g_js_return_val), base_url,
-                         &g_js_return_is_num, &g_js_return_is_arr);
+        if (*p) {
+            int rn = 0, ra = 0;
+            js_eval_full(p, val, sizeof(val), base_url, &rn, &ra);
+            copy_bounded(g_js_return_val,
+                         sizeof(g_js_return_val), val);
+            g_js_return_is_num = rn;
+            g_js_return_is_arr = ra;
+        }
         else {
             g_js_return_val[0] = 0;
             g_js_return_is_num = 0;
@@ -12205,12 +14296,24 @@ static void js_exec_stmt(char *st, const char *base_url)
         for (;;) {
             while (js_is_space(*p) || *p == ',')
                 p++;
+            char pattern[256];
+            pattern[0] = 0;
+            if (*p == '{' || *p == '[') {
+                const char *close = js_pat_close(p);
+                int n = (int)(close - p + 1);
+                if (n > 255)
+                    n = 255;
+                for (int i = 0; i < n; i++)
+                    pattern[i] = p[i];
+                pattern[n] = 0;
+                p = close + 1;
+            }
             char name[32];
             int ni = 0;
             while (js_is_ident(*p) && ni < 31)
                 name[ni++] = *p++;
             name[ni] = 0;
-            if (!name[0])
+            if (!name[0] && !pattern[0])
                 return;
             while (js_is_space(*p))
                 p++;
@@ -12243,8 +14346,15 @@ static void js_exec_stmt(char *st, const char *base_url)
                 int is_num, is_arr;
                 js_eval_full(expr, val, sizeof(val), base_url,
                              &is_num, &is_arr);
-                js_set_full(name, val, is_num, is_arr);
+                if (pattern[0])
+                    js_bind_pattern(pattern, val, is_arr, base_url,
+                                    0);
+                else
+                    js_set_full(name, val, is_num, is_arr);
                 p = q;
+            } else if (pattern[0]) {
+                js_bind_pattern(pattern, "undefined", 0, base_url,
+                                0);
             } else {
                 js_set(name, "");
             }
@@ -12285,6 +14395,47 @@ static void js_exec_stmt(char *st, const char *base_url)
     }
     if (starts(st, "console.") || starts(st, "alert("))
         return;
+    /* destructuring assignment: [a, b] = arr / ({a} = obj);
+     * the RHS is fully evaluated first, so swaps work */
+    {
+        const char *p = st;
+        int paren = 0;
+        if (*p == '(') {
+            paren = 1;
+            p++;
+            while (js_is_space(*p))
+                p++;
+        }
+        if (*p == '{' || *p == '[') {
+            const char *close = js_pat_close(p);
+            const char *eq = close + 1;
+            while (js_is_space(*eq))
+                eq++;
+            if (*eq == '=' && eq[1] != '=' && eq[1] != '>') {
+                char pattern[256];
+                int n = (int)(close - p + 1);
+                if (n > 255)
+                    n = 255;
+                for (int i = 0; i < n; i++)
+                    pattern[i] = p[i];
+                pattern[n] = 0;
+                char expr[512];
+                copy_bounded(expr, sizeof(expr), eq + 1);
+                if (paren) {
+                    int len = slen(expr);
+                    while (len > 0 && js_is_space(expr[len - 1]))
+                        len--;
+                    if (len > 0 && expr[len - 1] == ')')
+                        expr[len - 1] = 0;
+                }
+                int is_num, is_arr;
+                js_eval_full(expr, val, sizeof(val), base_url,
+                             &is_num, &is_arr);
+                js_bind_pattern(pattern, val, is_arr, base_url, 0);
+                return;
+            }
+        }
+    }
     /* name++/name-- and ++name/--name */
     {
         const char *p = st;
@@ -12349,7 +14500,13 @@ static void js_exec_stmt(char *st, const char *base_url)
             const char *eq = close + 1;
             while (js_is_space(*eq))
                 eq++;
-            if (*close == ']' && *eq == '=' && eq[1] != '=' &&
+            /* logical assignment a[i] ??= / ||= / &&= expr */
+            char lop = 0;
+            if ((eq[0] == '?' || eq[0] == '|' || eq[0] == '&') &&
+                eq[1] == eq[0] && eq[2] == '=')
+                lop = eq[0];
+            if (*close == ']' &&
+                (lop || (*eq == '=' && eq[1] != '=')) &&
                 js_var_is_arr(name)) {
                 char idx_expr[256];
                 int n = (int)(close - p - 1);
@@ -12361,9 +14518,25 @@ static void js_exec_stmt(char *st, const char *base_url)
                 js_eval(idx_expr, idx_val, sizeof(idx_val), base_url);
                 double dv;
                 int idx = js_parse_num(idx_val, &dv) ? (int)dv : -1;
+                if (lop) {
+                    /* short-circuit: RHS runs only when assigning */
+                    char cur[512];
+                    cur[0] = 0;
+                    if (js_var_is_arr(name) == 2)
+                        js_obj_get(js_lookup(name), idx_val, cur,
+                                   sizeof(cur));
+                    else if (idx >= 0)
+                        js_arr_get(js_lookup(name), idx, cur,
+                                   sizeof(cur));
+                    int assign = lop == '?' ? js_is_nullish(cur, 0)
+                                 : lop == '|' ? !js_truthy(cur)
+                                              : js_truthy(cur);
+                    if (!assign)
+                        return;
+                }
                 int is_num, is_arr;
-                js_eval_full(eq + 1, val, sizeof(val), base_url,
-                             &is_num, &is_arr);
+                js_eval_full(eq + (lop ? 3 : 1), val, sizeof(val),
+                             base_url, &is_num, &is_arr);
                 if (is_arr) {
                     char disp[512];
                     js_arr_display(val, disp, sizeof(disp));
@@ -12437,14 +14610,21 @@ static void js_exec_stmt(char *st, const char *base_url)
         }
         return;
     }
-    /* o.prop = expr / o.prop += expr / o.prop++ (object vars) */
+    /* o.prop = expr / o.prop += expr / o.prop++ (object vars,
+     * and Cls.prop for static fields via the static storage) */
     {
-        char name[32];
+        char name[40];
         int ni = 0;
         const char *p = st;
         while (js_is_ident(*p) && ni < 31)
             name[ni++] = *p++;
         name[ni] = 0;
+        if (name[0] && *p == '.' && js_var_is_arr(name) != 2 &&
+            js_class_find(name)) {
+            char var[40];
+            js_static_var(name, var, sizeof(var));
+            copy_bounded(name, sizeof(name), var);
+        }
         if (name[0] && *p == '.' && js_var_is_arr(name) == 2) {
             p++;
             char prop[64];
@@ -12456,8 +14636,15 @@ static void js_exec_stmt(char *st, const char *base_url)
                 p++;
             char enc[512], cur[512];
             copy_bounded(enc, sizeof(enc), js_lookup(name));
-            if (!js_obj_get(enc, prop, cur, sizeof(cur)))
+            int cur_num = 0, cur_arr = 0;
+            int nlen = slen(name);
+            if (!js_get_prop(enc, name, prop,
+                             nlen > 7 &&
+                                 seq(name + nlen - 7, "$static"),
+                             base_url, cur, sizeof(cur), &cur_num,
+                             &cur_arr))
                 cur[0] = 0;
+            copy_bounded(enc, sizeof(enc), js_lookup(name));
             if ((p[0] == '+' && p[1] == '+') ||
                 (p[0] == '-' && p[1] == '-')) {
                 double v;
@@ -12465,8 +14652,11 @@ static void js_exec_stmt(char *st, const char *base_url)
                     v = 0;
                 js_fmt_num(v + (p[0] == '+' ? 1 : -1),
                            val, sizeof(val));
-                js_obj_set(enc, sizeof(enc), prop, val);
-                js_set_full(name, enc, 0, 2);
+                if (!js_set_prop(name, prop, val, base_url)) {
+                    copy_bounded(enc, sizeof(enc), js_lookup(name));
+                    js_obj_set(enc, sizeof(enc), prop, val);
+                    js_set_full(name, enc, 0, 2);
+                }
                 return;
             }
             char op = 0;
@@ -12474,17 +14664,45 @@ static void js_exec_stmt(char *st, const char *base_url)
             if (*p == '=' && p[1] != '=') {
                 op = '=';
                 expr = p + 1;
+            } else if (p[0] == '*' && p[1] == '*' && p[2] == '=') {
+                op = 'p';               /* **= */
+                expr = p + 3;
+            } else if (p[0] == '>' && p[1] == '>' && p[2] == '>' &&
+                       p[3] == '=') {
+                op = 'u';               /* >>>= */
+                expr = p + 4;
+            } else if ((p[0] == '<' && p[1] == '<') ||
+                       (p[0] == '>' && p[1] == '>')) {
+                if (p[2] == '=') {
+                    op = p[0];          /* <<= / >>= */
+                    expr = p + 3;
+                }
             } else if (p[1] == '=' &&
                        (p[0] == '+' || p[0] == '-' || p[0] == '*' ||
-                        p[0] == '/' || p[0] == '%')) {
+                        p[0] == '/' || p[0] == '%' || p[0] == '&' ||
+                        p[0] == '|' || p[0] == '^')) {
                 op = p[0];
                 expr = p + 2;
+            } else if ((p[0] == '?' || p[0] == '|' || p[0] == '&') &&
+                       p[1] == p[0] && p[2] == '=') {
+                /* logical assignment o.prop ??= / ||= / &&=
+                 * (codes distinct from bitwise |= / &=) */
+                op = p[0] == '?' ? '?' : p[0] == '|' ? 'L' : 'M';
+                expr = p + 3;
             }
             if (op && prop[0]) {
+                if (op == '?' || op == 'L' || op == 'M') {
+                    int assign = op == '?' ? js_is_nullish(cur, 0)
+                                 : op == 'L' ? !js_truthy(cur)
+                                             : js_truthy(cur);
+                    if (!assign)
+                        return;   /* RHS not evaluated */
+                    op = '=';     /* plain store below */
+                }
                 int val_is_num, val_is_arr;
                 js_eval_full(expr, val, sizeof(val), base_url,
                              &val_is_num, &val_is_arr);
-                if (val_is_arr) {
+                if (val_is_arr == 1 || val_is_arr == 2) {
                     char disp[512];
                     js_arr_display(val, disp, sizeof(disp));
                     copy_bounded(val, sizeof(val), disp);
@@ -12499,6 +14717,17 @@ static void js_exec_stmt(char *st, const char *base_url)
                         !(cur_is_num && val_is_num && nb)) {
                         copy_bounded(result, sizeof(result), cur);
                         append_bounded(result, sizeof(result), val);
+                    } else if (op == '&' || op == '|' ||
+                               op == '^' || op == '<' ||
+                               op == '>' || op == 'u') {
+                        js_fmt_num(js_bitwise(op, cur_is_num ? a : 0,
+                                              nb ? b : 0),
+                                   result, sizeof(result));
+                    } else if (op == 'p') {
+                        js_fmt_num(cur_is_num && nb
+                                       ? js_pow_num(a, b)
+                                       : 0.0 / 0.0,
+                                   result, sizeof(result));
                     } else if (cur_is_num && nb) {
                         double r = op == '+' ? a + b
                                    : op == '-' ? a - b
@@ -12511,8 +14740,11 @@ static void js_exec_stmt(char *st, const char *base_url)
                     }
                     copy_bounded(val, sizeof(val), result);
                 }
-                js_obj_set(enc, sizeof(enc), prop, val);
-                js_set_full(name, enc, 0, 2);
+                if (!js_set_prop(name, prop, val, base_url)) {
+                    copy_bounded(enc, sizeof(enc), js_lookup(name));
+                    js_obj_set(enc, sizeof(enc), prop, val);
+                    js_set_full(name, enc, 0, 2);
+                }
                 return;
             }
         }
@@ -12532,11 +14764,41 @@ static void js_exec_stmt(char *st, const char *base_url)
         if (name[0] && *p == '=' && p[1] != '=') {
             op = '=';
             expr = p + 1;
+        } else if (name[0] && p[0] == '*' && p[1] == '*' &&
+                   p[2] == '=') {
+            op = 'p';                   /* **= */
+            expr = p + 3;
+        } else if (name[0] && p[0] == '>' && p[1] == '>' &&
+                   p[2] == '>' && p[3] == '=') {
+            op = 'u';                   /* >>>= */
+            expr = p + 4;
+        } else if (name[0] && p[2] == '=' &&
+                   ((p[0] == '<' && p[1] == '<') ||
+                    (p[0] == '>' && p[1] == '>'))) {
+            op = p[0];                  /* <<= / >>= */
+            expr = p + 3;
         } else if (name[0] && p[1] == '=' &&
                    (p[0] == '+' || p[0] == '-' || p[0] == '*' ||
-                    p[0] == '/' || p[0] == '%')) {
+                    p[0] == '/' || p[0] == '%' || p[0] == '&' ||
+                    p[0] == '|' || p[0] == '^')) {
             op = p[0];
             expr = p + 2;
+        } else if (name[0] &&
+                   (p[0] == '?' || p[0] == '|' || p[0] == '&') &&
+                   p[1] == p[0] && p[2] == '=') {
+            /* logical assignment name ??= / ||= / &&= expr:
+             * assign only when nullish / falsy / truthy, and the
+             * RHS is not evaluated otherwise (short-circuit) */
+            int cur_arr = js_var_is_arr(name);
+            const char *cur = js_lookup(name);
+            int assign = p[0] == '?' ? js_is_nullish(cur, cur_arr)
+                         : p[0] == '|'
+                             ? !(cur_arr || js_truthy(cur))
+                             : (cur_arr || js_truthy(cur));
+            if (!assign)
+                return;
+            op = '=';
+            expr = p + 3;
         }
         if (op) {
             int val_is_num, val_is_arr;
@@ -12569,6 +14831,15 @@ static void js_exec_stmt(char *st, const char *base_url)
                     copy_bounded(result, sizeof(result), cur);
                     append_bounded(result, sizeof(result), val);
                     result_is_num = 0;
+                } else if (op == '&' || op == '|' || op == '^' ||
+                           op == '<' || op == '>' || op == 'u') {
+                    js_fmt_num(js_bitwise(op, na ? a : 0,
+                                          nb ? b : 0),
+                               result, sizeof(result));
+                } else if (op == 'p') {
+                    js_fmt_num(na && nb ? js_pow_num(a, b)
+                                        : 0.0 / 0.0,
+                               result, sizeof(result));
                 } else if (na && nb) {
                     double r = op == '+' ? a + b
                                : op == '-' ? a - b
@@ -12622,6 +14893,324 @@ static const char *js_read_parens(const char *p, const char *end,
     buf[n] = 0;
     return end;
 }
+/* End of a do/try construct at p (past its trailing while/catch/
+ * finally clauses), so it can be an if/loop body without swallowing
+ * a following else or statement. */
+static const char *js_do_try_end(const char *p, const char *end)
+{
+    char buf[256];
+    if (js_word_at(p, end, "do")) {
+        const char *q = js_skip_ws_range(p + 2, end);
+        if (q < end && *q == '{') {
+            const char *close = js_match_brace(q, end);
+            q = close < end ? close + 1 : end;
+        } else {
+            int depth = 0;
+            char quote = 0;
+            for (; q < end; q++) {
+                char c = *q;
+                if (quote) {
+                    if (c == quote && q[-1] != '\\')
+                        quote = 0;
+                    continue;
+                }
+                if (c == '\'' || c == '"' || c == '`')
+                    quote = c;
+                else if (c == '(' || c == '[' || c == '{')
+                    depth++;
+                else if (c == ')' || c == ']' || c == '}')
+                    depth--;
+                else if (c == ';' && depth == 0) {
+                    q++;
+                    break;
+                }
+            }
+        }
+        q = js_skip_ws_range(q, end);
+        if (js_word_at(q, end, "while")) {
+            q = js_skip_ws_range(q + 5, end);
+            if (q < end && *q == '(')
+                q = js_read_parens(q, end, buf, sizeof(buf));
+        }
+        q = js_skip_ws_range(q, end);
+        if (q < end && *q == ';')
+            q++;
+        return q;
+    }
+    /* try { } [catch [(e)] { }] [finally { }] */
+    const char *q = js_skip_ws_range(p + 3, end);
+    if (q < end && *q == '{') {
+        const char *close = js_match_brace(q, end);
+        q = close < end ? close + 1 : end;
+    }
+    q = js_skip_ws_range(q, end);
+    if (js_word_at(q, end, "catch")) {
+        q = js_skip_ws_range(q + 5, end);
+        if (q < end && *q == '(')
+            q = js_read_parens(q, end, buf, sizeof(buf));
+        q = js_skip_ws_range(q, end);
+        if (q < end && *q == '{') {
+            const char *close = js_match_brace(q, end);
+            q = close < end ? close + 1 : end;
+        }
+        q = js_skip_ws_range(q, end);
+    }
+    if (js_word_at(q, end, "finally")) {
+        q = js_skip_ws_range(q + 7, end);
+        if (q < end && *q == '{') {
+            const char *close = js_match_brace(q, end);
+            q = close < end ? close + 1 : end;
+        }
+    }
+    return q;
+}
+
+/* Parse and register a class body (the text between the braces).
+ * Members: constructor / methods / get / set / static variants /
+ * instance and static fields / static blocks. Field initializers
+ * without a semicolon end at the newline. bind=1 also binds the
+ * class name as a variable (declaration, or an anonymous class
+ * expression under its generated name). Writes the kind-3 class
+ * value to out. */
+static void js_define_class(const char *name_in,
+                            const char *parent_in,
+                            const char *body, const char *end,
+                            const char *base_url, int bind,
+                            char *out, int cap)
+{
+    char name[32], parent[32];
+    if (name_in && name_in[0]) {
+        copy_bounded(name, sizeof(name), name_in);
+    } else {
+        char num[16];
+        js_fmt_num((double)g_js_anon_seq++, num, sizeof(num));
+        copy_bounded(name, sizeof(name), "__cls");
+        append_bounded(name, sizeof(name), num);
+        bind = 1;
+    }
+    copy_bounded(parent, sizeof(parent), parent_in ? parent_in : "");
+    if (parent[0] && js_var_is_arr(parent) == 3 &&
+        js_lookup(parent)[0] == JS_FN_MARK)
+        copy_bounded(parent, sizeof(parent), js_lookup(parent) + 1);
+    js_class *cl = js_class_find(name);
+    if (!cl && g_js_class_count < 16)
+        cl = &g_js_classes[g_js_class_count++];
+    if (!cl) {
+        out[0] = 0;
+        return;
+    }
+    copy_bounded(cl->name, 32, name);
+    copy_bounded(cl->parent, 32, parent);
+    cl->fields[0] = 0;
+    out[0] = JS_FN_MARK;
+    out[1] = 0;
+    append_bounded(out, cap, name);
+    if (bind)
+        js_set_full(name, out, 0, 3);
+    const char *p = body;
+    while (p < end) {
+        p = js_skip_ws_range(p, end);
+        while (p < end && *p == ';')
+            p = js_skip_ws_range(p + 1, end);
+        if (p >= end)
+            break;
+        int is_static = 0;
+        const char *accessor = NULL;    /* "get " / "set " */
+        for (;;) {
+            const char *q = js_skip_ws_range(p, end);
+            const char *after = js_skip_ws_range(
+                q + (js_word_at(q, end, "static") ? 6
+                     : js_word_at(q, end, "async") ? 5 : 3), end);
+            if (js_word_at(q, end, "static") && after < end &&
+                *after != '(' && *after != '=' && *after != ';') {
+                is_static = 1;
+                p = after;
+            } else if (js_word_at(q, end, "async") && after < end &&
+                       *after != '(' && *after != '=' &&
+                       *after != ';') {
+                p = after;              /* async: run synchronously */
+            } else if ((js_word_at(q, end, "get") ||
+                        js_word_at(q, end, "set")) &&
+                       after < end &&
+                       (js_is_ident(*after) || *after == '#' ||
+                        *after == '\'' || *after == '"' ||
+                        *after == '[')) {
+                accessor = js_word_at(q, end, "get") ? "get "
+                                                     : "set ";
+                p = after;
+            } else {
+                break;
+            }
+        }
+        p = js_skip_ws_range(p, end);
+        if (is_static && p < end && *p == '{') {
+            /* static block: run now with this = static storage */
+            const char *close = js_match_brace(p, end);
+            char var[40];
+            js_static_var(name, var, sizeof(var));
+            char saved_this[256];
+            copy_bounded(saved_this, sizeof(saved_this),
+                         js_lookup("this"));
+            int saved_kind = js_var_is_arr("this");
+            char saved_ctx[32];
+            copy_bounded(saved_ctx, sizeof(saved_ctx),
+                         g_js_ctx_class);
+            js_set_full("this", js_lookup(var), 0, 2);
+            copy_bounded(g_js_ctx_class, sizeof(g_js_ctx_class),
+                         name);
+            char var_before[512];
+            copy_bounded(var_before, sizeof(var_before),
+                         js_lookup(var));
+            js_exec_range(p + 1, close, base_url);
+            if (js_var_is_arr("this") == 2 &&
+                !(seq(js_lookup("this"), var_before) &&
+                  !seq(js_lookup(var), var_before)))
+                js_set_full(var, js_lookup("this"), 0, 2);
+            js_set_full("this", saved_this, 0, saved_kind);
+            copy_bounded(g_js_ctx_class, sizeof(g_js_ctx_class),
+                         saved_ctx);
+            p = close < end ? close + 1 : end;
+            continue;
+        }
+        if (p < end && *p == '*')
+            p++;                        /* generator: plain method */
+        char member[64];
+        int mi = 0;
+        if (p < end && *p == '#')
+            p++;                        /* #private reads as plain */
+        if (p < end && (*p == '\'' || *p == '"')) {
+            char quote = *p++;
+            while (p < end && *p != quote && mi < 63)
+                member[mi++] = *p++;
+            if (p < end)
+                p++;
+        } else if (p < end && *p == '[') {
+            const char *close = p;
+            int depth = 0;
+            for (; close < end; close++) {
+                if (*close == '[') depth++;
+                else if (*close == ']' && --depth == 0) break;
+            }
+            char expr[256];
+            int n = (int)(close - p - 1);
+            if (n > 255) n = 255;
+            for (int i = 0; i < n; i++)
+                expr[i] = p[1 + i];
+            expr[n] = 0;
+            js_eval(expr, member, sizeof(member), base_url);
+            mi = slen(member);
+            p = close < end ? close + 1 : end;
+        } else {
+            while (p < end && js_is_ident(*p) && mi < 63)
+                member[mi++] = *p++;
+        }
+        member[mi] = 0;
+        if (!member[0]) {               /* stray token: resync */
+            while (p < end && *p != ';' && *p != '\n')
+                p++;
+            continue;
+        }
+        p = js_skip_ws_range(p, end);
+        if (p < end && *p == '(') {
+            char params[256];
+            p = js_read_parens(p, end, params, sizeof(params));
+            p = js_skip_ws_range(p, end);
+            char mbody[2048];
+            mbody[0] = 0;
+            if (p < end && *p == '{') {
+                const char *close = js_match_brace(p, end);
+                int n = (int)(close - p - 1);
+                if (n > 2047) n = 2047;
+                for (int i = 0; i < n; i++)
+                    mbody[i] = p[1 + i];
+                mbody[n] = 0;
+                p = close < end ? close + 1 : end;
+            }
+            char reg[64], dummy[64];
+            copy_bounded(reg, sizeof(reg), name);
+            append_bounded(reg, sizeof(reg), is_static ? "$" : ".");
+            if (accessor)
+                append_bounded(reg, sizeof(reg), accessor);
+            append_bounded(reg, sizeof(reg), member);
+            if (slen(reg) < 32)
+                js_register_fn(reg, params, mbody, dummy,
+                               sizeof(dummy));
+            continue;
+        }
+        /* field: name [= expr] (';' or newline ends it) */
+        char expr[384];
+        copy_bounded(expr, sizeof(expr), "undefined");
+        if (p < end && *p == '=') {
+            p++;
+            const char *q = p;
+            int depth = 0;
+            char quote = 0;
+            for (; q < end; q++) {
+                char c = *q;
+                if (quote) {
+                    if (c == quote && q[-1] != '\\')
+                        quote = 0;
+                    continue;
+                }
+                if (c == '\'' || c == '"' || c == '`')
+                    quote = c;
+                else if (c == '(' || c == '[' || c == '{')
+                    depth++;
+                else if (c == ')' || c == ']' || c == '}')
+                    depth--;
+                else if (depth == 0 && (c == ';' || c == '\n'))
+                    break;
+            }
+            int n = (int)(q - p);
+            if (n > 383) n = 383;
+            for (int i = 0; i < n; i++)
+                expr[i] = p[i];
+            expr[n] = 0;
+            p = q;
+        }
+        if (is_static) {
+            char var[40];
+            js_static_var(name, var, sizeof(var));
+            char saved_this[256];
+            copy_bounded(saved_this, sizeof(saved_this),
+                         js_lookup("this"));
+            int saved_kind = js_var_is_arr("this");
+            char saved_ctx[32];
+            copy_bounded(saved_ctx, sizeof(saved_ctx),
+                         g_js_ctx_class);
+            js_set_full("this", js_lookup(var), 0, 2);
+            copy_bounded(g_js_ctx_class, sizeof(g_js_ctx_class),
+                         name);
+            char val[512];
+            int vn = 0, va = 0;
+            js_eval_full(expr, val, sizeof(val), base_url, &vn,
+                         &va);
+            if (va == 1 || va == 2) {
+                char disp[512];
+                js_arr_display(val, disp, sizeof(disp));
+                copy_bounded(val, sizeof(val), disp);
+            }
+            char enc[512];
+            copy_bounded(enc, sizeof(enc), js_lookup("this"));
+            if (enc[0] != JS_OBJ_MARK)
+                copy_bounded(enc, sizeof(enc), js_lookup(var));
+            js_obj_set(enc, sizeof(enc), member, val);
+            js_set_full(var, enc, 0, 2);
+            js_set_full("this", saved_this, 0, saved_kind);
+            copy_bounded(g_js_ctx_class, sizeof(g_js_ctx_class),
+                         saved_ctx);
+        } else {
+            if (cl->fields[0]) {
+                char sep[2] = { JS_ARR_SEP, 0 };
+                append_bounded(cl->fields, sizeof(cl->fields), sep);
+            }
+            append_bounded(cl->fields, sizeof(cl->fields), member);
+            char kv[2] = { JS_KV_SEP, 0 };
+            append_bounded(cl->fields, sizeof(cl->fields), kv);
+            append_bounded(cl->fields, sizeof(cl->fields), expr);
+        }
+    }
+}
 /* Execute a block { ... } or a single statement at p; returns the
  * pointer just past it. */
 static const char *js_exec_body(const char *p, const char *end,
@@ -12638,7 +15227,18 @@ static const char *js_exec_body(const char *p, const char *end,
      * scanning for the end of the nested construct is complex; the
      * common case is one simple statement. */
     if (js_word_at(p, end, "if") || js_word_at(p, end, "for") ||
-        js_word_at(p, end, "while")) {
+        js_word_at(p, end, "while") ||
+        js_word_at(p, end, "switch") ||
+        js_word_at(p, end, "do") || js_word_at(p, end, "try")) {
+        if (js_word_at(p, end, "do") ||
+            js_word_at(p, end, "try")) {
+            /* do/try own trailing while/catch/finally clauses
+             * past their first block, so a brace scan would cut
+             * them off; bound the construct explicitly */
+            const char *cend = js_do_try_end(p, end);
+            js_exec_range(p, cend, base_url);
+            return cend;
+        }
         /* find a conservative end: matching brace block if present */
         const char *q = p;
         int depth = 0;
@@ -12699,7 +15299,8 @@ static const char *js_exec_body(const char *p, const char *end,
 static void js_exec_range(const char *p, const char *end,
                           const char *base_url)
 {
-    while (p < end && !g_js_returning && g_js_budget > 0) {
+    while (p < end && !g_js_returning && !g_js_flow &&
+           !g_js_throwing && g_js_budget > 0) {
         p = js_skip_ws_range(p, end);
         while (p < end && (*p == ';' || *p == '\n'))
             p = js_skip_ws_range(p + 1, end);
@@ -12730,7 +15331,7 @@ static void js_exec_range(const char *p, const char *end,
                 for (int i = 0; i < g_js_func_count; i++)
                     if (seq(g_js_funcs[i].name, name))
                         fn = &g_js_funcs[i];
-                if (!fn && g_js_func_count < 32)
+                if (!fn && g_js_func_count < 48)
                     fn = &g_js_funcs[g_js_func_count++];
                 if (fn) {
                     copy_bounded(fn->name, 32, name);
@@ -12805,6 +15406,9 @@ static void js_exec_range(const char *p, const char *end,
                                 p = r2 < end ? r2 + 1 : end;
                             }
                         }
+                    } else if (js_word_at(q, end, "do") ||
+                               js_word_at(q, end, "try")) {
+                        p = js_do_try_end(q, end);
                     } else if (q < end && *q == '{') {
                         const char *close = js_match_brace(q, end);
                         p = close < end ? close + 1 : end;
@@ -12817,7 +15421,10 @@ static void js_exec_range(const char *p, const char *end,
             } else {
                 /* skip then-branch, run else when present */
                 const char *q = js_skip_ws_range(p, end);
-                if (q < end && *q == '{') {
+                if (js_word_at(q, end, "do") ||
+                    js_word_at(q, end, "try")) {
+                    p = js_do_try_end(q, end);
+                } else if (q < end && *q == '{') {
                     const char *close = js_match_brace(q, end);
                     p = close < end ? close + 1 : end;
                 } else if (js_word_at(q, end, "if") ||
@@ -13113,6 +15720,7 @@ static void js_exec_range(const char *p, const char *end,
                 const char *close = js_match_brace(body, end);
                 after = close < end ? close + 1 : end;
                 for (int iter = 0; iter < 10000 && !g_js_returning &&
+                                   !g_js_throwing &&
                                    g_js_budget > 0; iter++) {
                     if (cond[0]) {
                         char val[512];
@@ -13128,6 +15736,11 @@ static void js_exec_range(const char *p, const char *end,
                         js_exec_stmt(tmp, base_url);
                     }
                     js_exec_range(body + 1, close, base_url);
+                    if (g_js_flow == 1) {
+                        g_js_flow = 0;
+                        break;
+                    }
+                    g_js_flow = 0;      /* continue: run step */
                     if (step[0] && !g_js_returning) {
                         char tmp[256];
                         copy_bounded(tmp, sizeof(tmp), step);
@@ -13157,6 +15770,7 @@ static void js_exec_range(const char *p, const char *end,
                 }
                 after = q < end ? q + 1 : end;
                 for (int iter = 0; iter < 10000 && !g_js_returning &&
+                                   !g_js_throwing &&
                                    g_js_budget > 0; iter++) {
                     if (cond[0]) {
                         char val[512];
@@ -13172,6 +15786,11 @@ static void js_exec_range(const char *p, const char *end,
                         js_exec_stmt(tmp, base_url);
                     }
                     js_exec_range(body, q, base_url);
+                    if (g_js_flow == 1) {
+                        g_js_flow = 0;
+                        break;
+                    }
+                    g_js_flow = 0;      /* continue: run step */
                     if (step[0] && !g_js_returning) {
                         char tmp[256];
                         copy_bounded(tmp, sizeof(tmp), step);
@@ -13184,33 +15803,399 @@ static void js_exec_range(const char *p, const char *end,
             p = after;
             continue;
         }
-        if (js_word_at(p, end, "do") || js_word_at(p, end, "switch") ||
-            js_word_at(p, end, "try") || js_word_at(p, end, "class")) {
-            /* unsupported construct: skip its block if it has one */
-            const char *q = p;
-            int depth = 0;
-            char quote = 0;
-            int done = 0;
-            for (; q < end && !done; q++) {
-                char c = *q;
-                if (quote) {
-                    if (c == quote && q[-1] != '\\')
-                        quote = 0;
+        if (js_word_at(p, end, "switch")) {
+            p = js_skip_ws_range(p + 6, end);
+            char disc_expr[512];
+            disc_expr[0] = 0;
+            if (p < end && *p == '(')
+                p = js_read_parens(p, end, disc_expr,
+                                   sizeof(disc_expr));
+            char disc[512];
+            int disc_is_num = 0, disc_is_arr = 0;
+            js_eval_full(disc_expr, disc, sizeof(disc), base_url,
+                         &disc_is_num, &disc_is_arr);
+            p = js_skip_ws_range(p, end);
+            const char *block = p, *block_end = p;
+            if (p < end && *p == '{') {
+                block = p + 1;
+                block_end = js_match_brace(p, end);
+                p = block_end < end ? block_end + 1 : end;
+            }
+            /* Collect top-level case/default clauses. A clause body
+             * runs to the next label, so fallthrough is just
+             * executing consecutive clause bodies. */
+            struct {
+                const char *label;      /* start of case/default */
+                const char *expr;       /* case expr, NULL=default */
+                int expr_len;
+                const char *body;
+            } clauses[64];
+            int nclause = 0;
+            {
+                const char *q = block;
+                int depth = 0;
+                char quote = 0;
+                while (q < block_end) {
+                    char c = *q;
+                    if (quote) {
+                        if (c == quote && q[-1] != '\\')
+                            quote = 0;
+                        q++;
+                        continue;
+                    }
+                    if (c == '\'' || c == '"' || c == '`') {
+                        quote = c;
+                        q++;
+                        continue;
+                    }
+                    if (c == '(' || c == '[' || c == '{') {
+                        depth++;
+                        q++;
+                        continue;
+                    }
+                    if (c == ')' || c == ']' || c == '}') {
+                        depth--;
+                        q++;
+                        continue;
+                    }
+                    int is_case = depth == 0 &&
+                        (q == block || !js_is_ident(q[-1])) &&
+                        q[-1] != '.' &&
+                        js_word_at(q, block_end, "case");
+                    int is_default = depth == 0 &&
+                        (q == block || !js_is_ident(q[-1])) &&
+                        q[-1] != '.' &&
+                        js_word_at(q, block_end, "default");
+                    if ((is_case || is_default) && nclause < 64) {
+                        const char *expr_start =
+                            q + (is_case ? 4 : 7);
+                        /* label colon at depth 0, skipping ternary
+                         * colons (case a ? b : c:) */
+                        const char *r = expr_start;
+                        int d2 = 0, tern = 0;
+                        char quote2 = 0;
+                        for (; r < block_end; r++) {
+                            char c2 = *r;
+                            if (quote2) {
+                                if (c2 == quote2 && r[-1] != '\\')
+                                    quote2 = 0;
+                                continue;
+                            }
+                            if (c2 == '\'' || c2 == '"' ||
+                                c2 == '`')
+                                quote2 = c2;
+                            else if (c2 == '(' || c2 == '[' ||
+                                     c2 == '{')
+                                d2++;
+                            else if (c2 == ')' || c2 == ']' ||
+                                     c2 == '}')
+                                d2--;
+                            else if (d2 == 0 && c2 == '?' &&
+                                     r + 1 < block_end &&
+                                     (r[1] == '.' || r[1] == '?'))
+                                r++;    /* ?. and ?? are not ternary */
+                            else if (d2 == 0 && c2 == '?')
+                                tern++;
+                            else if (d2 == 0 && c2 == ':') {
+                                if (tern > 0)
+                                    tern--;
+                                else
+                                    break;
+                            }
+                        }
+                        clauses[nclause].label = q;
+                        clauses[nclause].expr =
+                            is_case ? expr_start : NULL;
+                        clauses[nclause].expr_len =
+                            is_case ? (int)(r - expr_start) : 0;
+                        clauses[nclause].body =
+                            r < block_end ? r + 1 : block_end;
+                        nclause++;
+                        q = clauses[nclause - 1].body;
+                        continue;
+                    }
+                    q++;
+                }
+            }
+            /* Strict equality (===): numbers only match numbers,
+             * strings only strings; arrays/objects compare by their
+             * encoded form (identity is not tracked). Case exprs
+             * evaluate in order until the first match. */
+            int start_clause = -1, default_clause = -1;
+            for (int i = 0; i < nclause; i++) {
+                if (!clauses[i].expr) {
+                    if (default_clause < 0)
+                        default_clause = i;
                     continue;
                 }
-                if (c == '\'' || c == '"' || c == '`')
-                    quote = c;
-                else if (c == '(')
-                    depth++;
-                else if (c == ')')
-                    depth--;
-                else if (c == '{' && depth == 0) {
-                    q = js_match_brace(q, end);
-                    done = 1;
-                } else if (c == ';' && depth == 0)
-                    done = 1;
+                char expr[512];
+                int n = clauses[i].expr_len < 511
+                            ? clauses[i].expr_len : 511;
+                for (int j = 0; j < n; j++)
+                    expr[j] = clauses[i].expr[j];
+                expr[n] = 0;
+                char val[512];
+                int val_is_num = 0, val_is_arr = 0;
+                js_eval_full(expr, val, sizeof(val), base_url,
+                             &val_is_num, &val_is_arr);
+                int match;
+                if (disc_is_arr || val_is_arr) {
+                    match = disc_is_arr == val_is_arr &&
+                            seq(disc, val);
+                } else if (disc_is_num && val_is_num) {
+                    double a, b;
+                    match = js_parse_num(disc, &a) &&
+                            js_parse_num(val, &b) && a == b;
+                } else if (disc_is_num != val_is_num) {
+                    match = 0;
+                } else {
+                    match = seq(disc, val);
+                }
+                if (match) {
+                    start_clause = i;
+                    break;
+                }
             }
-            p = q < end ? q + 1 : end;
+            if (start_clause < 0)
+                start_clause = default_clause;
+            if (start_clause >= 0) {
+                for (int i = start_clause; i < nclause; i++) {
+                    const char *body_end = i + 1 < nclause
+                        ? clauses[i + 1].label : block_end;
+                    js_exec_range(clauses[i].body, body_end,
+                                  base_url);
+                    if (g_js_returning || g_js_flow ||
+                        g_js_throwing)
+                        break;
+                }
+                if (g_js_flow == 1)
+                    g_js_flow = 0;      /* break ends the switch;
+                                         * continue propagates */
+            }
+            continue;
+        }
+        if (js_word_at(p, end, "do")) {
+            const char *body = js_skip_ws_range(p + 2, end);
+            char cond[512];
+            cond[0] = 0;
+            const char *after = end;
+            int have_cond = 0;
+            for (int iter = 0; iter < 10000 && !g_js_returning &&
+                               !g_js_throwing &&
+                               g_js_budget > 0; iter++) {
+                const char *body_after =
+                    js_exec_body(body, end, base_url);
+                if (!have_cond) {
+                    const char *q =
+                        js_skip_ws_range(body_after, end);
+                    if (js_word_at(q, end, "while")) {
+                        q = js_skip_ws_range(q + 5, end);
+                        if (q < end && *q == '(')
+                            q = js_read_parens(q, end, cond,
+                                               sizeof(cond));
+                    }
+                    q = js_skip_ws_range(q, end);
+                    if (q < end && *q == ';')
+                        q++;
+                    after = q;
+                    have_cond = 1;
+                }
+                if (g_js_flow == 1) {
+                    g_js_flow = 0;
+                    break;
+                }
+                g_js_flow = 0;  /* continue: test the condition */
+                if (g_js_returning || g_js_throwing)
+                    break;
+                char val[512];
+                int cond_is_arr = 0;
+                js_eval_full(cond, val, sizeof(val), base_url,
+                             NULL, &cond_is_arr);
+                if (!cond_is_arr && !js_truthy(val))
+                    break;
+            }
+            p = after;
+            continue;
+        }
+        if (js_word_at(p, end, "try")) {
+            const char *q = js_skip_ws_range(p + 3, end);
+            const char *try_start = q, *try_end = q;
+            if (q < end && *q == '{') {
+                try_start = q + 1;
+                try_end = js_match_brace(q, end);
+                q = try_end < end ? try_end + 1 : end;
+            }
+            q = js_skip_ws_range(q, end);
+            char catch_param[256];
+            catch_param[0] = 0;
+            int has_catch = 0;
+            const char *catch_start = q, *catch_end = q;
+            if (js_word_at(q, end, "catch")) {
+                has_catch = 1;
+                q = js_skip_ws_range(q + 5, end);
+                if (q < end && *q == '(')
+                    q = js_read_parens(q, end, catch_param,
+                                       sizeof(catch_param));
+                q = js_skip_ws_range(q, end);
+                if (q < end && *q == '{') {
+                    catch_start = q + 1;
+                    catch_end = js_match_brace(q, end);
+                    q = catch_end < end ? catch_end + 1 : end;
+                }
+                q = js_skip_ws_range(q, end);
+            }
+            int has_finally = 0;
+            const char *fin_start = q, *fin_end = q;
+            if (js_word_at(q, end, "finally")) {
+                has_finally = 1;
+                q = js_skip_ws_range(q + 7, end);
+                if (q < end && *q == '{') {
+                    fin_start = q + 1;
+                    fin_end = js_match_brace(q, end);
+                    q = fin_end < end ? fin_end + 1 : end;
+                }
+            }
+            js_exec_range(try_start, try_end, base_url);
+            if (g_js_throwing && has_catch) {
+                char thrown[512];
+                copy_bounded(thrown, sizeof(thrown),
+                             g_js_throw_val);
+                int thrown_num = g_js_throw_is_num;
+                int thrown_arr = g_js_throw_is_arr;
+                g_js_throwing = 0;
+                /* trim the catch binding */
+                char *cp = catch_param;
+                while (js_is_space(*cp))
+                    cp++;
+                int cplen = slen(cp);
+                while (cplen > 0 && js_is_space(cp[cplen - 1]))
+                    cp[--cplen] = 0;
+                char saved[256];
+                int saved_num = 0, saved_arr = 0, existed = 0;
+                saved[0] = 0;
+                if (cp[0] && cp[0] != '{' && cp[0] != '[') {
+                    for (int i = 0; i < g_js_var_count; i++)
+                        if (seq(g_js_vars[i].name, cp)) {
+                            existed = 1;
+                            saved_num = g_js_vars[i].is_num;
+                            saved_arr = g_js_vars[i].is_arr;
+                            copy_bounded(saved, sizeof(saved),
+                                         g_js_vars[i].val);
+                        }
+                    js_set_full(cp, thrown, thrown_num,
+                                thrown_arr);
+                } else if (cp[0]) {
+                    js_bind_pattern(cp, thrown, thrown_arr,
+                                    base_url, 0);
+                }
+                js_exec_range(catch_start, catch_end, base_url);
+                if (cp[0] && cp[0] != '{' && cp[0] != '[') {
+                    if (existed)
+                        js_set_full(cp, saved, saved_num,
+                                    saved_arr);
+                    else
+                        for (int i = 0; i < g_js_var_count; i++)
+                            if (seq(g_js_vars[i].name, cp)) {
+                                g_js_vars[i].val[0] = 0;
+                                g_js_vars[i].is_arr = 0;
+                            }
+                }
+            }
+            if (has_finally) {
+                /* finally always runs; a throw/return/break/
+                 * continue inside it overrides the pending one,
+                 * otherwise the pending state is restored */
+                int pend_throw = g_js_throwing;
+                int pend_return = g_js_returning;
+                int pend_flow = g_js_flow;
+                char pend_throw_val[512], pend_return_val[512];
+                copy_bounded(pend_throw_val,
+                             sizeof(pend_throw_val),
+                             g_js_throw_val);
+                copy_bounded(pend_return_val,
+                             sizeof(pend_return_val),
+                             g_js_return_val);
+                int pend_throw_num = g_js_throw_is_num;
+                int pend_throw_arr = g_js_throw_is_arr;
+                int pend_return_num = g_js_return_is_num;
+                int pend_return_arr = g_js_return_is_arr;
+                g_js_throwing = 0;
+                g_js_returning = 0;
+                g_js_flow = 0;
+                js_exec_range(fin_start, fin_end, base_url);
+                if (!g_js_throwing && !g_js_returning &&
+                    !g_js_flow) {
+                    g_js_throwing = pend_throw;
+                    g_js_returning = pend_return;
+                    g_js_flow = pend_flow;
+                    copy_bounded(g_js_throw_val,
+                                 sizeof(g_js_throw_val),
+                                 pend_throw_val);
+                    copy_bounded(g_js_return_val,
+                                 sizeof(g_js_return_val),
+                                 pend_return_val);
+                    g_js_throw_is_num = pend_throw_num;
+                    g_js_throw_is_arr = pend_throw_arr;
+                    g_js_return_is_num = pend_return_num;
+                    g_js_return_is_arr = pend_return_arr;
+                }
+            }
+            p = q;
+            continue;
+        }
+        if (js_word_at(p, end, "class")) {
+            /* class Name [extends Parent] { ... } */
+            const char *q = js_skip_ws_range(p + 5, end);
+            char cname[32];
+            int ci = 0;
+            while (q < end && js_is_ident(*q) && ci < 31)
+                cname[ci++] = *q++;
+            cname[ci] = 0;
+            char parent[32];
+            parent[0] = 0;
+            q = js_skip_ws_range(q, end);
+            if (js_word_at(q, end, "extends")) {
+                q = js_skip_ws_range(q + 7, end);
+                for (;;) {
+                    int pi = 0;
+                    while (q < end && js_is_ident(*q) && pi < 31)
+                        parent[pi++] = *q++;
+                    parent[pi] = 0;
+                    if (q + 1 < end && *q == '.' &&
+                        js_is_ident(q[1])) {
+                        q++;
+                        continue;
+                    }
+                    break;
+                }
+                int depth = 0;
+                char quote = 0;
+                while (q < end && !(*q == '{' && depth == 0)) {
+                    char ch = *q;
+                    if (quote) {
+                        if (ch == quote && q[-1] != '\\')
+                            quote = 0;
+                    } else if (ch == '\'' || ch == '"' ||
+                               ch == '`') {
+                        quote = ch;
+                    } else if (ch == '(' || ch == '[') {
+                        depth++;
+                    } else if (ch == ')' || ch == ']') {
+                        depth--;
+                    }
+                    q++;
+                }
+            }
+            q = js_skip_ws_range(q, end);
+            if (q < end && *q == '{') {
+                const char *close = js_match_brace(q, end);
+                char dummy[64];
+                js_define_class(cname, parent, q + 1, close,
+                                base_url, 1, dummy, sizeof(dummy));
+                p = close < end ? close + 1 : end;
+            } else {
+                p = q;
+            }
             continue;
         }
         /* simple statement */
@@ -13251,8 +16236,12 @@ static void js_run(const char *script, const char *base_url)
     if (g_js_budget <= 0)
         g_js_budget = 20000;
     g_js_returning = 0;
+    g_js_flow = 0;
+    g_js_throwing = 0;
     js_exec_range(script, script + slen(script), base_url);
     g_js_returning = 0;
+    g_js_flow = 0;
+    g_js_throwing = 0;
 }
 
 /* --- HTML parser: block/inline layout with CSS/JS subset -------------- */
@@ -13261,6 +16250,14 @@ typedef struct {
     css_style st;
     int kind;
     int ol_counter;
+    int row_child;              /* block children seen (grid rows) */
+    int tbl_cells;              /* table: columns seen in this row */
+    int tbl_extra;              /* table: colspan separators owed */
+    int tbl_state;              /* table: 1 first row done, 2 row
+                                 * has th, 4 row has td, 8 row open,
+                                 * 32 row seen */
+    int tbl_span[16];           /* table: rowspan rows left per
+                                 * column (current row included) */
 } elem_frame;
 static int g_css_fetch_count;
 static int g_iframe_count;
@@ -13412,6 +16409,7 @@ static int tag_is_block(const char *tag)
         "ol", "tr", "table", "section", "article", "main", "header",
         "footer", "nav", "aside", "blockquote", "pre", "form", "button",
         "summary", "details", "figure", "figcaption", "title", "head",
+        "caption", "thead", "tbody", "tfoot",
         "body", "html", "dl", "dt", "dd", "fieldset", "address", NULL
     };
     for (int i = 0; blocks[i]; i++)
@@ -13432,6 +16430,8 @@ static void parse_html_page(const char *html, const char *base_url_in,
         g_iframe_count = 0;
         g_js_var_count = 0;
         g_js_func_count = 0;
+        g_js_class_count = 0;
+        g_js_ctx_class[0] = 0;
         g_js_budget = 20000;
         g_js_redirect[0] = 0;
         g_meta_refresh[0] = 0;
@@ -13494,8 +16494,20 @@ static void parse_html_page(const char *html, const char *base_url_in,
     stack[0].st.indent = 0;
     stack[0].st.space_top = 0; stack[0].st.space_bottom = -1;
     stack[0].st.line_height = 0;
+    stack[0].st.max_width = 0; stack[0].st.margin_auto = 0;
+    stack[0].st.col_px = 900;
+    stack[0].st.flex_disp = 0; stack[0].st.flex_dir = 0;
+    stack[0].st.flex_gap = 0; stack[0].st.grid_cols = 0;
+    stack[0].st.list_none = 0;
     stack[0].kind = 0;
     stack[0].ol_counter = 0;
+    stack[0].row_child = 0;
+    stack[0].tbl_cells = 0;
+    stack[0].tbl_extra = 0;
+    stack[0].tbl_state = 0;
+    for (int k = 0; k < 16; k++)
+        stack[0].tbl_span[k] = 0;
+    int tbl_hr_pending = 0; /* header rule after </tr> / </thead> */
     /* pending paragraph: inline segments waiting for a block boundary */
     static page_seg pend_all[4][48];
     page_seg *pend = pend_all[di];
@@ -13733,6 +16745,35 @@ static void parse_html_page(const char *html, const char *base_url_in,
         } \
         tlen = 0; text[0] = 0; \
     } while (0)
+    /* Nearest enclosing <table> frame, or NULL outside a table. */
+    #define TBL_FRAME() ({ elem_frame *_tf = NULL; \
+        for (int _d = sp - 1; _d >= 1; _d--) \
+            if (seq(stack[_d].tag, "table")) { \
+                _tf = &stack[_d]; break; } \
+        _tf; })
+    /* One "  |  " cell separator segment. Works even when the
+     * previous cell was empty (pend_count == 0), so empty first /
+     * middle cells keep their column. */
+    #define ADD_CELL_SEP(al, ind, sz, lh) do { \
+        if (pend_count >= 47) \
+            FLUSH_PARA(0); \
+        if (pend_count == 0) { \
+            pend_kind = 0; \
+            pend_align = (al); \
+            pend_size = (sz); \
+            pend_indent = (ind); \
+            pend_line_height = (lh); \
+            pend_bg = 0; \
+        } \
+        page_seg *_sg = &pend[pend_count]; \
+        copy_bounded(_sg->text, sizeof(_sg->text), "  |  "); \
+        _sg->href[0] = 0; \
+        _sg->color = 0x9aa0a6; \
+        _sg->bg = 0; \
+        _sg->bold = 0; \
+        _sg->link = 0; \
+        pend_count++; \
+    } while (0)
     for (int i = 0; html[i]; i++) {
         char c = html[i];
         if (c == '<') {
@@ -13776,6 +16817,8 @@ static void parse_html_page(const char *html, const char *base_url_in,
             char equiv_attr[32], content_attr[192], aria_hidden[8];
             char align_attr[16];
             char label_attr[96];
+            char colspan_attr[8];
+            char rowspan_attr[8];
             href[0] = src[0] = cls[0] = id[0] = style_attr[0] = 0;
             alt[0] = rel[0] = placeholder[0] = 0;
             action[0] = name_attr[0] = type_attr[0] = value_attr[0] = 0;
@@ -13785,6 +16828,8 @@ static void parse_html_page(const char *html, const char *base_url_in,
             equiv_attr[0] = content_attr[0] = aria_hidden[0] = 0;
             align_attr[0] = 0;
             label_attr[0] = 0;
+            colspan_attr[0] = 0;
+            rowspan_attr[0] = 0;
             int self_closing = 0, hidden_attr = 0, checked_attr = 0;
             int selected_attr = 0, disabled_attr = 0;
             int multiple_attr = 0;
@@ -13792,24 +16837,24 @@ static void parse_html_page(const char *html, const char *base_url_in,
             while (html[j] && html[j] != '>') {
                 if (html[j] == '/' && html[j + 1] == '>')
                     self_closing = 1;
-                const char *names[24] = {
+                const char *names[26] = {
                     "href", "src", "class", "id", "style", "alt", "rel",
                     "placeholder", "action", "name", "type", "value",
                     "width", "height", "color", "http-equiv", "content",
                     "aria-hidden", "method", "enctype", "formaction",
-                    "formmethod", "align", "label"
+                    "formmethod", "align", "label", "colspan", "rowspan"
                 };
-                char *outs[24] = {
+                char *outs[26] = {
                     href, src, cls, id, style_attr, alt, rel,
                     placeholder, action, name_attr, type_attr, value_attr,
                     width_attr, height_attr, color_attr, equiv_attr,
                     content_attr, aria_hidden, method_attr, enctype_attr,
                     formaction_attr, formmethod_attr, align_attr,
-                    label_attr
+                    label_attr, colspan_attr, rowspan_attr
                 };
-                int caps[24] = {512, 512, 160, 96, 256, 160, 64, 96,
+                int caps[26] = {512, 512, 160, 96, 256, 160, 64, 96,
                                 512, 64, 32, 256, 16, 16, 32, 32, 192, 8,
-                                16, 48, 256, 16, 16, 96};
+                                16, 48, 256, 16, 16, 96, 8, 8};
                 if ((html[j] >= 'a' && html[j] <= 'z') ||
                     (html[j] >= 'A' && html[j] <= 'Z')) {
                     if (ci_starts(html + j, "hidden") &&
@@ -13832,7 +16877,7 @@ static void parse_html_page(const char *html, const char *base_url_in,
                         (html[j + 8] == ' ' || html[j + 8] == '>' ||
                          html[j + 8] == '=' || html[j + 8] == '/'))
                         multiple_attr = 1;
-                    for (int a = 0; a < 24; a++) {
+                    for (int a = 0; a < 26; a++) {
                         if (!ci_starts(html + j, names[a]))
                             continue;
                         int k = j + slen(names[a]);
@@ -13966,6 +17011,55 @@ static void parse_html_page(const char *html, const char *base_url_in,
                     in_link = 0;
                     link_href[0] = 0;
                 }
+                if (seq(tag, "tr") || seq(tag, "thead") ||
+                    seq(tag, "tbody") || seq(tag, "tfoot")) {
+                    elem_frame *tf = TBL_FRAME();
+                    if (tf && seq(tag, "tr")) {
+                        /* columns a rowspan from above still
+                         * occupies past the last real cell keep
+                         * their (empty) place at the row end */
+                        while (tf->tbl_cells < 16 &&
+                               tf->tbl_span[tf->tbl_cells] > 0) {
+                            if (tf->tbl_cells > 0) {
+                                for (int k = 0;
+                                     k <= tf->tbl_extra; k++)
+                                    ADD_CELL_SEP(tf->st.align,
+                                                 tf->st.indent,
+                                                 tf->st.size,
+                                                 tf->st.line_height);
+                                tf->tbl_extra = 0;
+                            }
+                            tf->tbl_cells++;
+                        }
+                        /* colspan on the last cell still owes its
+                         * extra column separators */
+                        for (int k = 0; k < tf->tbl_extra; k++)
+                            ADD_CELL_SEP(tf->st.align, tf->st.indent,
+                                         tf->st.size,
+                                         tf->st.line_height);
+                        for (int k = 0; k < 16; k++)
+                            if (tf->tbl_span[k] > 0)
+                                tf->tbl_span[k]--;
+                        /* first row all <th> (no <thead>): rule
+                         * under the header, like </thead> */
+                        if (!(tf->tbl_state & 1) &&
+                            (tf->tbl_state & 2) &&
+                            !(tf->tbl_state & 4) && !IN_TAG("thead"))
+                            tbl_hr_pending = 1;
+                        tf->tbl_state |= 1 | 32;
+                        tf->tbl_state &= ~(2 | 4 | 8);
+                        tf->tbl_cells = 0;
+                        tf->tbl_extra = 0;
+                    } else if (tf) {
+                        /* rowspan is clipped at the row-group
+                         * end (rowspan=0 means exactly that) */
+                        for (int k = 0; k < 16; k++)
+                            tf->tbl_span[k] = 0;
+                        if (seq(tag, "thead") &&
+                            (tf->tbl_state & 32))
+                            tbl_hr_pending = 1;
+                    }
+                }
                 if (tag_is_block(tag)) {
                     int spacer = seq(tag, "p") || seq(tag, "h1") ||
                                  seq(tag, "h2") || seq(tag, "h3") ||
@@ -13977,15 +17071,31 @@ static void parse_html_page(const char *html, const char *base_url_in,
                     /* author margin/padding-bottom (even 0)
                      * replaces the default paragraph spacer */
                     int bottom = -1, bottom_hidden = 0;
+                    int parent_flex = 0;
                     for (int d = sp - 1; d >= 1; d--)
                         if (seq(stack[d].tag, tag)) {
                             bottom = stack[d].st.space_bottom;
                             bottom_hidden = stack[d].st.hidden;
+                            /* flex/grid row child: keep the
+                             * shared line open for the sibling */
+                            parent_flex =
+                                css_is_row_parent(&stack[d - 1].st);
                             break;
                         }
-                    FLUSH_PARA(spacer && bottom < 0);
-                    if (bottom > 0 && !bottom_hidden)
-                        page_add_spacers(bottom);
+                    if (!parent_flex) {
+                        FLUSH_PARA(spacer && bottom < 0);
+                        if (bottom > 0 && !bottom_hidden)
+                            page_add_spacers(bottom);
+                    }
+                }
+                if (tbl_hr_pending) {
+                    tbl_hr_pending = 0;
+                    if (pend_count > 0)
+                        FLUSH_PARA(0);
+                    g_cur_color = 0; g_cur_bg = 0; g_cur_size = 0;
+                    g_cur_align = 0; g_cur_indent = 0;
+                    g_cur_line_height = 0;
+                    page_add_line("", 6, "");
                 }
                 for (int d = sp - 1; d >= 1; d--) {
                     if (seq(stack[d].tag, tag)) {
@@ -14017,6 +17127,12 @@ static void parse_html_page(const char *html, const char *base_url_in,
             int rule_indent = -1;
             st.space_top = 0;   /* vertical space is not inherited */
             st.space_bottom = -1;
+            st.max_width = 0;   /* own box only; col_px inherits */
+            st.margin_auto = 0;
+            st.flex_disp = 0;   /* flex props are own, not inherited */
+            st.flex_dir = 0;
+            st.flex_gap = 0;
+            st.grid_cols = 0;
             for (int r = 0; r < g_css_count; r++) {
                 if (!css_selector_matches(g_css[r].sel, tag, cls, id))
                     continue;
@@ -14032,6 +17148,30 @@ static void parse_html_page(const char *html, const char *base_url_in,
                     st.space_bottom = g_css[r].st.space_bottom;
                 if (g_css[r].has_line_height)
                     st.line_height = g_css[r].st.line_height;
+                if (g_css[r].has_max_width)
+                    st.max_width = g_css[r].st.max_width;
+                /* per-side merge: .ml-auto + .mr-auto combine,
+                 * a later margin:0 still clears both sides */
+                if (g_css[r].has_margin_auto & 1)
+                    st.margin_auto = (st.margin_auto & ~1) |
+                                     (g_css[r].st.margin_auto & 1);
+                if (g_css[r].has_margin_auto & 2)
+                    st.margin_auto = (st.margin_auto & ~2) |
+                                     (g_css[r].st.margin_auto & 2);
+                /* per-field merge: .flex + .flex-col combine, a
+                 * later display:block still clears the row */
+                if (g_css[r].has_flex & 1)
+                    st.flex_disp = g_css[r].st.flex_disp;
+                if (g_css[r].has_flex & 2)
+                    st.flex_dir = g_css[r].st.flex_dir;
+                if (g_css[r].has_flex & 4)
+                    st.flex_gap = g_css[r].st.flex_gap;
+                if (g_css[r].has_flex & 8)
+                    st.grid_cols = g_css[r].st.grid_cols;
+                if (g_css[r].has_justify)
+                    st.align = g_css[r].st.align;
+                if (g_css[r].has_list)
+                    st.list_none = g_css[r].st.list_none;
                 if (g_css[r].st.bold) st.bold = 1;
             }
             if (rule_indent >= 0)
@@ -14040,9 +17180,25 @@ static void parse_html_page(const char *html, const char *base_url_in,
                 int inline_indent = 0;
                 css_apply_decls(style_attr, &st, NULL, NULL, NULL, NULL,
                                 NULL, &inline_indent, NULL, NULL,
-                                NULL);
+                                NULL, NULL, NULL, NULL, NULL, NULL);
                 if (inline_indent)
                     st.indent += CUR.st.indent;
+            }
+            /* Centered container (max-width + margin auto, the
+             * usual page column): shift right by half the slack;
+             * indent also narrows the wrap, so text stays inside
+             * the box. Left-auto only pushes to the right edge.
+             * col_px narrows for children so nested containers
+             * center within their parent, not the full column. */
+            if (st.max_width > 0) {
+                int col = st.col_px > 0 ? st.col_px : 900;
+                int eff = st.max_width < col ? st.max_width : col;
+                int slack = col - eff;
+                if (st.margin_auto == 3)
+                    st.indent += (slack + 9) / 18;
+                else if (st.margin_auto == 1)
+                    st.indent += slack / 9;
+                st.col_px = eff;
             }
             if (st.indent > 28)
                 st.indent = 28;
@@ -14068,6 +17224,10 @@ static void parse_html_page(const char *html, const char *base_url_in,
             if (seq(tag, "figcaption")) {
                 st.size = 2;
                 st.align = 1;
+            }
+            if (seq(tag, "caption")) {
+                st.align = 1;
+                st.bold = 1;
             }
             if (seq(tag, "nav") || seq(tag, "header") ||
                 seq(tag, "footer") || seq(tag, "aside"))
@@ -14111,13 +17271,46 @@ static void parse_html_page(const char *html, const char *base_url_in,
             if (seq(tag, "base") && href[0])
                 resolve_href(base_buf, href, base_buf, sizeof(base_buf));
 
+            /* Flex/grid row: direct block children share one
+             * line (nav menus, toolbars, card rows) instead of
+             * stacking; a gap-sized separator joins them and
+             * the line wraps as usual. Grid breaks to a fresh
+             * line every grid_cols children. Nested blocks
+             * inside a child still break lines normally. */
+            int parent_flex = css_is_row_parent(&CUR.st);
             if (tag_is_block(tag)) {
                 COMMIT_TEXT();
-                FLUSH_PARA(0);
+                if (parent_flex && !st.hidden) {
+                    int grid_break =
+                        CUR.st.flex_disp == 3 &&
+                        CUR.st.grid_cols >= 2 && CUR.row_child > 0 &&
+                        CUR.row_child % CUR.st.grid_cols == 0;
+                    CUR.row_child++;
+                    if (grid_break || pend_count >= 47)
+                        FLUSH_PARA(0);
+                    else if (pend_count > 0) {
+                        int spaces = CUR.st.flex_gap > 0
+                                         ? CUR.st.flex_gap : 3;
+                        if (spaces > 8)
+                            spaces = 8;
+                        page_seg *sg = &pend[pend_count];
+                        int si = 0;
+                        while (si < spaces)
+                            sg->text[si++] = ' ';
+                        sg->text[si] = 0;
+                        sg->href[0] = 0;
+                        sg->color = 0;
+                        sg->bg = 0;
+                        sg->bold = 0;
+                        sg->link = 0;
+                        pend_count++;
+                    }
+                } else
+                    FLUSH_PARA(0);
             } else {
                 COMMIT_TEXT();
             }
-            if (!st.hidden && st.space_top > 0 &&
+            if (!st.hidden && !parent_flex && st.space_top > 0 &&
                 (tag_is_block(tag) || seq(tag, "img") ||
                  seq(tag, "input") || seq(tag, "button") ||
                  seq(tag, "select") || seq(tag, "textarea")))
@@ -14380,15 +17573,73 @@ static void parse_html_page(const char *html, const char *base_url_in,
                     btn_pending = bidx >= 0 ? bidx : -3;
                 }
             }
-            if ((seq(tag, "td") || seq(tag, "th")) && pend_count > 0) {
-                page_seg *sg = &pend[pend_count];
-                copy_bounded(sg->text, sizeof(sg->text), "  |  ");
-                sg->href[0] = 0;
-                sg->color = 0x9aa0a6;
-                sg->bg = 0;
-                sg->bold = 0;
-                sg->link = 0;
-                pend_count++;
+            if (seq(tag, "tr")) {
+                elem_frame *tf = TBL_FRAME();
+                if (tf) {
+                    /* implicit </tr>: the previous row still
+                     * counts against rowspan lifetimes (its
+                     * trailing separators are already flushed) */
+                    if (tf->tbl_state & 8)
+                        for (int k = 0; k < 16; k++)
+                            if (tf->tbl_span[k] > 0)
+                                tf->tbl_span[k]--;
+                    tf->tbl_cells = 0;
+                    tf->tbl_extra = 0;
+                    tf->tbl_state &= ~(2 | 4);
+                    tf->tbl_state |= 8;
+                }
+            }
+            if ((seq(tag, "td") || seq(tag, "th")) && !st.hidden) {
+                elem_frame *tf = TBL_FRAME();
+                int span = 0;
+                for (int k = 0; colspan_attr[k] >= '0' &&
+                                colspan_attr[k] <= '9'; k++)
+                    span = span * 10 + (colspan_attr[k] - '0');
+                if (span < 1)
+                    span = 1;
+                if (span > 8)
+                    span = 8;
+                if (tf) {
+                    /* columns a rowspan from above occupies are
+                     * empty cells in this row: keep their place
+                     * before placing this cell after them */
+                    while (tf->tbl_cells < 16 &&
+                           tf->tbl_span[tf->tbl_cells] > 0) {
+                        if (tf->tbl_cells > 0) {
+                            for (int k = 0; k <= tf->tbl_extra; k++)
+                                ADD_CELL_SEP(st.align, st.indent,
+                                             st.size,
+                                             st.line_height);
+                            tf->tbl_extra = 0;
+                        }
+                        tf->tbl_cells++;
+                    }
+                    if (tf->tbl_cells > 0) {
+                        /* separator, plus the extra columns a
+                         * colspan on the previous cell spanned */
+                        for (int k = 0; k <= tf->tbl_extra; k++)
+                            ADD_CELL_SEP(st.align, st.indent,
+                                         st.size, st.line_height);
+                    }
+                    int rspan = 0, rspan_given = rowspan_attr[0] != 0;
+                    for (int k = 0; rowspan_attr[k] >= '0' &&
+                                    rowspan_attr[k] <= '9'; k++)
+                        rspan = rspan * 10 + (rowspan_attr[k] - '0');
+                    if (rspan_given && rspan == 0)
+                        rspan = 64; /* to end of row group */
+                    if (rspan > 64)
+                        rspan = 64;
+                    if (rspan > 1)
+                        for (int k = 0; k < span &&
+                                        tf->tbl_cells + k < 16; k++)
+                            tf->tbl_span[tf->tbl_cells + k] = rspan;
+                    tf->tbl_extra = span - 1;
+                    tf->tbl_cells += span;
+                    tf->tbl_state |= seq(tag, "th") ? 2 : 4;
+                } else if (pend_count > 0) {
+                    ADD_CELL_SEP(st.align, st.indent, st.size,
+                                 st.line_height);
+                }
             }
             if (!is_void && !self_closing && sp < 64) {
                 if (seq(tag, "main") || seq(tag, "article"))
@@ -14397,9 +17648,18 @@ static void parse_html_page(const char *html, const char *base_url_in,
                 stack[sp].st = st;
                 stack[sp].kind = kind;
                 stack[sp].ol_counter = 0;
+                stack[sp].row_child = 0;
+                stack[sp].tbl_cells = 0;
+                stack[sp].tbl_extra = 0;
+                stack[sp].tbl_state = 0;
+                for (int k = 0; k < 16; k++)
+                    stack[sp].tbl_span[k] = 0;
                 sp++;
-                if (seq(tag, "li") && !st.hidden) {
-                    /* bullet / number as the first segment */
+                if (seq(tag, "li") && !st.hidden && !parent_flex &&
+                    !st.list_none) {
+                    /* bullet / number as the first segment;
+                     * flex-row items and list-style:none get
+                     * no marker */
                     pend_kind = 0;
                     pend_align = st.align;
                     pend_size = st.size;
@@ -14575,6 +17835,8 @@ static void parse_html_page(const char *html, const char *base_url_in,
     #undef CLOSE_TEXTAREA
     #undef COMMIT_TEXT
     #undef FLUSH_PARA
+    #undef TBL_FRAME
+    #undef ADD_CELL_SEP
     #undef IN_TAG
     #undef CUR
 }
@@ -18175,7 +21437,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.18"
+#define MASSANGO_VERSION "1.15.32"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -18735,11 +21997,31 @@ static void execute(const char *cmdline)
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms]");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
+        print_line("kbd: JIS layout; hankaku/zenkaku toggles romaji->hiragana (EN/あ in tray).");
+        print_line("     kbd [jis|us|ja|en] switches layout / input language.");
+    } else if (seq(cmd, "kbd")) {
+        if (seq(arg, "jis")) g_kbd_jis = 1;
+        else if (seq(arg, "us")) g_kbd_jis = 0;
+        else if (seq(arg, "ja")) g_ime_ja = 1;
+        else if (seq(arg, "en")) g_ime_ja = 0;
+        else if (arg[0]) print_line("usage: kbd [jis|us|ja|en]");
+        g_ime_pending_len = 0;
+        g_ime_pending[0] = 0;
+        {
+            char line[LINE_LEN];
+            scopy(line, "kbd: layout=");
+            sappend(line, g_kbd_jis ? "JIS" : "US");
+            sappend(line, " input=");
+            sappend(line, g_ime_ja ? "JA (romaji->hiragana)" : "EN");
+            sappend(line, "  hankaku/zenkaku toggles");
+            print_line(line);
+        }
+        if (g_graphics) redraw_dock();
     } else if (seq(cmd, "about")) {
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.18 x86_64 uefi");
+        print_line("MASSANGO 1.15.32 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -19211,7 +22493,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.18 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.32 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -20692,18 +23974,26 @@ static void render_editor(const char *path, const char *buf, const char *status)
     int y = 142;
     int x = 88;
     int col = 0;
-    for (int i = 0; buf[i] && y < 580; i++) {
-        if (buf[i] == '\n' || col >= 104) {
+    for (int i = 0; buf[i] && y < 580;) {
+        int cp;
+        int n = utf8_decode(buf + i, &cp);
+        if (cp == '\n' || col >= 104) {
             y += 22;
             x = 88;
             col = 0;
-            if (buf[i] == '\n')
+            if (cp == '\n') {
+                i += n;
                 continue;
+            }
         }
-        char one[2] = {buf[i], 0};
+        char one[5] = {0, 0, 0, 0, 0};
+        for (int k = 0; k < n && k < 4; k++)
+            one[k] = buf[i + k];
         draw_text(x, y, 1, 0, COL_TEXT, one);
-        x += 10;
-        col++;
+        int w = cp < 128 ? 1 : 2;
+        x += 10 * w;
+        col += w;
+        i += n;
     }
     rect(x, y, 8, 16, COL_ACCENT);
     draw_text_clipped(88, 594, 1100, COL_DIM, status);
@@ -20735,6 +24025,7 @@ static void notepad_editor(const char *path)
     for (;;) {
         mouse_poll();
         efi_input_key key;
+        g_ime_context = 1;   /* editor */
         int ps2 = ps2_keyboard_poll(&key);
         if (ps2 == 2) {
             stall_ms(1);
@@ -20772,7 +24063,7 @@ static void notepad_editor(const char *path)
             }
         } else if (ch == 8) {
             if (len > 0) {
-                buf[--len] = 0;
+                len = buf_backspace_utf8(buf);
                 dirty = 1;
                 status = g_editor_nano ? "^O Write Out    ^X Exit" : "Ctrl+S save    Esc close";
                 render_editor(path, buf, status);
@@ -20783,9 +24074,8 @@ static void notepad_editor(const char *path)
             buf[len] = 0;
             dirty = 1;
             render_editor(path, buf, status);
-        } else if (ch >= 32 && ch <= 126 && len < (int)sizeof(buf) - 1) {
-            buf[len++] = (char)ch;
-            buf[len] = 0;
+        } else if (ch >= 32 && ch != 127) {
+            len = buf_append_cp(buf, (int)sizeof(buf), ch);
             dirty = 1;
             status = g_editor_nano ? "^O Write Out    ^X Exit" : "Ctrl+S save    Esc close";
             render_editor(path, buf, status);
@@ -20905,8 +24195,350 @@ static int g_pending_click, g_pending_click_x, g_pending_click_y;
 int g_ps2_super;
 static int g_ps2_shift, g_ps2_ctrl, g_ps2_e0, g_ps2_alt;
 int g_ps2_super_used;
+/* --- Japanese input: JIS layout + romaji->hiragana IME ------------------
+ * The IME sits inside ps2_keyboard_poll: in JA mode printable keys
+ * feed a romaji pending buffer and converted hiragana codepoints are
+ * queued for the caller, so every text field (shell, editor,
+ * browser address/form, launcher search, explorer filter/rename)
+ * gets Japanese input without its own conversion logic. Pending
+ * romaji is shown in the taskbar indicator (あ + pending). */
+static u16 g_ime_queue[32];
+static int g_ime_q_head, g_ime_q_count;
+static void ime_queue_push(u16 cp)
+{
+    if (g_ime_q_count >= 32)
+        return;
+    g_ime_queue[(g_ime_q_head + g_ime_q_count) % 32] = cp;
+    g_ime_q_count++;
+}
+static int ime_queue_pop(u16 *cp)
+{
+    if (!g_ime_q_count)
+        return 0;
+    *cp = g_ime_queue[g_ime_q_head];
+    g_ime_q_head = (g_ime_q_head + 1) % 32;
+    g_ime_q_count--;
+    return 1;
+}
+static void ime_queue_text(const char *utf8)
+{
+    while (*utf8) {
+        int cp;
+        utf8 += utf8_decode(utf8, &cp);
+        ime_queue_push((u16)cp);
+    }
+}
+static void ime_redraw_indicator(void)
+{
+    if (g_graphics && !g_lock_open)
+        redraw_dock();
+}
+static void ime_clear_pending(void)
+{
+    g_ime_pending_len = 0;
+    g_ime_pending[0] = 0;
+}
+/* Commit pending romaji: n/nn -> ん, anything else literal. */
+static void ime_flush_pending(void)
+{
+    if (!g_ime_pending_len)
+        return;
+    if ((g_ime_pending_len == 1 && g_ime_pending[0] == 'n') ||
+        (g_ime_pending_len == 2 && g_ime_pending[0] == 'n' &&
+         g_ime_pending[1] == 'n'))
+        ime_queue_text("ん");
+    else
+        for (int i = 0; i < g_ime_pending_len; i++)
+            ime_queue_push((u16)(u8)g_ime_pending[i]);
+    ime_clear_pending();
+}
+static const struct { const char *r; const char *k; } g_romaji[] = {
+    {"a","あ"},{"i","い"},{"u","う"},{"e","え"},{"o","お"},
+    {"ka","か"},{"ki","き"},{"ku","く"},{"ke","け"},{"ko","こ"},
+    {"ga","が"},{"gi","ぎ"},{"gu","ぐ"},{"ge","げ"},{"go","ご"},
+    {"sa","さ"},{"shi","し"},{"su","す"},{"se","せ"},{"so","そ"},
+    {"si","し"},
+    {"za","ざ"},{"ji","じ"},{"zu","ず"},{"ze","ぜ"},{"zo","ぞ"},
+    {"zi","じ"},
+    {"ta","た"},{"chi","ち"},{"tsu","つ"},{"te","て"},{"to","と"},
+    {"ti","ち"},{"tu","つ"},
+    {"da","だ"},{"di","ぢ"},{"du","づ"},{"de","で"},{"do","ど"},
+    {"na","な"},{"ni","に"},{"nu","ぬ"},{"ne","ね"},{"no","の"},
+    {"ha","は"},{"hi","ひ"},{"fu","ふ"},{"he","へ"},{"ho","ほ"},
+    {"hu","ふ"},
+    {"ba","ば"},{"bi","び"},{"bu","ぶ"},{"be","べ"},{"bo","ぼ"},
+    {"pa","ぱ"},{"pi","ぴ"},{"pu","ぷ"},{"pe","ぺ"},{"po","ぽ"},
+    {"ma","ま"},{"mi","み"},{"mu","む"},{"me","め"},{"mo","も"},
+    {"ya","や"},{"yu","ゆ"},{"yo","よ"},
+    {"ra","ら"},{"ri","り"},{"ru","る"},{"re","れ"},{"ro","ろ"},
+    {"wa","わ"},{"wi","うぃ"},{"we","うぇ"},{"wo","を"},
+    {"kya","きゃ"},{"kyu","きゅ"},{"kyo","きょ"},
+    {"gya","ぎゃ"},{"gyu","ぎゅ"},{"gyo","ぎょ"},
+    {"sha","しゃ"},{"shu","しゅ"},{"sho","しょ"},{"she","しぇ"},
+    {"sya","しゃ"},{"syu","しゅ"},{"syo","しょ"},
+    {"cha","ちゃ"},{"chu","ちゅ"},{"cho","ちょ"},{"che","ちぇ"},
+    {"tya","ちゃ"},{"tyu","ちゅ"},{"tyo","ちょ"},
+    {"cya","ちゃ"},{"cyu","ちゅ"},{"cyo","ちょ"},
+    {"ja","じゃ"},{"ju","じゅ"},{"jo","じょ"},{"je","じぇ"},
+    {"jya","じゃ"},{"jyu","じゅ"},{"jyo","じょ"},
+    {"zya","じゃ"},{"zyu","じゅ"},{"zyo","じょ"},
+    {"nya","にゃ"},{"nyu","にゅ"},{"nyo","にょ"},
+    {"hya","ひゃ"},{"hyu","ひゅ"},{"hyo","ひょ"},
+    {"bya","びゃ"},{"byu","びゅ"},{"byo","びょ"},
+    {"pya","ぴゃ"},{"pyu","ぴゅ"},{"pyo","ぴょ"},
+    {"mya","みゃ"},{"myu","みゅ"},{"myo","みょ"},
+    {"rya","りゃ"},{"ryu","りゅ"},{"ryo","りょ"},
+    {"fa","ふぁ"},{"fi","ふぃ"},{"fe","ふぇ"},{"fo","ふぉ"},
+    {"fyu","ふゅ"},
+    {"tha","てぁ"},{"thi","てぃ"},{"thu","てゅ"},{"the","てぇ"},
+    {"tho","てょ"},
+    {"dha","でぁ"},{"dhi","でぃ"},{"dhu","でゅ"},{"dhe","でぇ"},
+    {"dho","でょ"},
+    {"tsa","つぁ"},{"tsi","つぃ"},{"tse","つぇ"},{"tso","つぉ"},
+    {"xa","ぁ"},{"xi","ぃ"},{"xu","ぅ"},{"xe","ぇ"},{"xo","ぉ"},
+    {"xya","ゃ"},{"xyu","ゅ"},{"xyo","ょ"},
+    {"xtsu","っ"},{"xtu","っ"},{"xwa","ゎ"},
+    {"la","ぁ"},{"li","ぃ"},{"lu","ぅ"},{"le","ぇ"},{"lo","ぉ"},
+    {"lya","ゃ"},{"lyu","ゅ"},{"lyo","ょ"},
+    {"ltsu","っ"},{"ltu","っ"},{"lwa","ゎ"},
+    {NULL, NULL}
+};
+static const char *romaji_exact(const char *pend)
+{
+    for (int i = 0; g_romaji[i].r; i++)
+        if (seq(g_romaji[i].r, pend))
+            return g_romaji[i].k;
+    return NULL;
+}
+static int romaji_is_prefix(const char *pend)
+{
+    int n = slen(pend);
+    for (int i = 0; g_romaji[i].r; i++) {
+        int j = 0;
+        while (j < n && g_romaji[i].r[j] == pend[j])
+            j++;
+        if (j == n && g_romaji[i].r[j])
+            return 1;
+    }
+    return 0;
+}
+static int ime_is_vowel(char c)
+{
+    return c == 'a' || c == 'i' || c == 'u' || c == 'e' || c == 'o';
+}
+/* Feed one printable/control char in JA mode. Converted output is
+ * queued; the caller drains the queue on later polls. */
+static void ime_feed(char ch)
+{
+    if (ch == 8) {                      /* Backspace edits pending */
+        if (g_ime_pending_len > 0) {
+            g_ime_pending[--g_ime_pending_len] = 0;
+            ime_redraw_indicator();
+        } else
+            ime_queue_push(8);
+        return;
+    }
+    if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+        ime_flush_pending();
+        ime_queue_push((u16)(u8)ch);
+        ime_redraw_indicator();
+        return;
+    }
+    if ((u8)ch < 32) {                  /* Ctrl combos bypass */
+        ime_clear_pending();
+        ime_queue_push((u16)(u8)ch);
+        return;
+    }
+    if (ch == '\'' && g_ime_pending_len == 1 &&
+        g_ime_pending[0] == 'n') {
+        ime_queue_text("ん");
+        ime_clear_pending();
+        ime_redraw_indicator();
+        return;
+    }
+    /* Japanese punctuation */
+    {
+        const char *punct = NULL;
+        if (ch == ',') punct = "、";
+        else if (ch == '.') punct = "。";
+        else if (ch == '-') punct = "ー";
+        else if (ch == '[') punct = "「";
+        else if (ch == ']') punct = "」";
+        else if (ch == '/') punct = "・";
+        else if (ch == '?') punct = "？";
+        else if (ch == '!') punct = "！";
+        if (punct) {
+            ime_flush_pending();
+            ime_queue_text(punct);
+            ime_redraw_indicator();
+            return;
+        }
+    }
+    if (ch < 'a' || ch > 'z') {         /* digits, symbols, uppercase */
+        ime_flush_pending();
+        ime_queue_push((u16)(u8)ch);
+        ime_redraw_indicator();
+        return;
+    }
+    /* --- lowercase romaji --- */
+    if (g_ime_pending_len == 1 && g_ime_pending[0] == 'n') {
+        if (ch == 'n') {                /* ambiguous: ん or な-row */
+            g_ime_pending[1] = 'n';
+            g_ime_pending[2] = 0;
+            g_ime_pending_len = 2;
+            ime_redraw_indicator();
+            return;
+        }
+        if (!ime_is_vowel(ch) && ch != 'y') {
+            ime_queue_text("ん");
+            ime_clear_pending();
+        }
+    } else if (g_ime_pending_len == 2 &&
+               g_ime_pending[0] == 'n' && g_ime_pending[1] == 'n') {
+        ime_queue_text("ん");
+        ime_clear_pending();
+        if (ime_is_vowel(ch) || ch == 'y') {
+            g_ime_pending[0] = 'n';
+            g_ime_pending[1] = 0;
+            g_ime_pending_len = 1;
+        }
+    } else if (g_ime_pending_len == 1 &&
+               g_ime_pending[0] == ch && !ime_is_vowel(ch) &&
+               ch != 'n') {
+        ime_queue_text("っ");           /* sokuon: kk, ssh, tt... */
+        ime_redraw_indicator();
+        return;                         /* pending stays the consonant */
+    } else if (g_ime_pending_len == 2 &&
+               g_ime_pending[0] == 't' && g_ime_pending[1] == 'c' &&
+               ch == 'h') {
+        ime_queue_text("っ");           /* matcha */
+        g_ime_pending[0] = 'c';
+        g_ime_pending[1] = 'h';
+        g_ime_pending[2] = 0;
+        ime_redraw_indicator();
+        return;
+    }
+    if (g_ime_pending_len < 6) {
+        g_ime_pending[g_ime_pending_len++] = ch;
+        g_ime_pending[g_ime_pending_len] = 0;
+    }
+    for (;;) {
+        const char *kana = romaji_exact(g_ime_pending);
+        if (kana) {
+            ime_queue_text(kana);
+            ime_clear_pending();
+            break;
+        }
+        if (romaji_is_prefix(g_ime_pending) ||
+            seq(g_ime_pending, "n") || seq(g_ime_pending, "tc"))
+            break;                      /* wait for more letters */
+        if (g_ime_pending_len <= 1) {
+            ime_queue_push((u16)(u8)g_ime_pending[0]);  /* q, v... */
+            ime_clear_pending();
+            break;
+        }
+        /* Invalid sequence (kb, kq...): commit the first letter
+         * literally and re-evaluate the rest. */
+        ime_queue_push((u16)(u8)g_ime_pending[0]);
+        for (int i = 1; i < g_ime_pending_len; i++)
+            g_ime_pending[i - 1] = g_ime_pending[i];
+        g_ime_pending_len--;
+        g_ime_pending[g_ime_pending_len] = 0;
+    }
+    ime_redraw_indicator();
+}
+/* Set JA/EN input. Turning off commits pending romaji first. */
+static void ime_set_ja(int ja)
+{
+    if (ja == g_ime_ja)
+        return;
+    if (!ja)
+        ime_flush_pending();
+    else
+        ime_clear_pending();
+    g_ime_ja = ja;
+    ime_redraw_indicator();
+}
+/* Append one codepoint to a byte buffer as UTF-8. Returns new len. */
+static int buf_append_cp(char *buf, int cap, u16 cp)
+{
+    int len = slen(buf);
+    char enc[4];
+    int n = utf8_encode(cp, enc);
+    if (len + n >= cap)
+        return len;
+    for (int i = 0; i < n; i++)
+        buf[len + i] = enc[i];
+    buf[len + n] = 0;
+    return len + n;
+}
+/* Delete the last UTF-8 character. Returns new len. */
+static int buf_backspace_utf8(char *buf)
+{
+    int len = slen(buf);
+    if (len <= 0)
+        return 0;
+    len--;
+    while (len > 0 && ((u8)buf[len] & 0xc0) == 0x80)
+        len--;
+    buf[len] = 0;
+    return len;
+}
+/* PS/2 set-1 scancode -> character for the active layout.
+ * JIS: 2=" 6=& 7=' 8=( 9=) 0x0d ^~ 0x1a @` 0x1b [{ 0x27 ;+
+ *      0x28 :* 0x2b ]} 0x73 \_ (ro) 0x7d \| (yen key). */
+static char kbd_map(int make, int shift)
+{
+    if (make == 0x39)
+        return ' ';
+    if (g_kbd_jis) {
+        if (make == 0x73)
+            return shift ? '_' : '\\';
+        if (make == 0x7d)
+            return shift ? '|' : '\\';
+        static const char jis[] =
+            "\x1b" "1234567890-^\b\t" "qwertyuiop@["
+            "\r" " " "asdfghjkl;:" "  " "]zxcvbnm,./";
+        static const char jis_shift[] =
+            "\x1b" "!\"#$%&'()0_~\b\t" "QWERTYUIOP`{"
+            "\r" " " "ASDFGHJKL+*" "  " "}ZXCVBNM<>?";
+        if (make >= 0x01 && make <= 0x35) {
+            const char *table = shift ? jis_shift : jis;
+            int idx = make - 1;
+            if (idx < (int)sizeof(jis) - 1)
+                return table[idx];
+        }
+        return 0;
+    }
+    static const char rows[] =
+        "\x1b" "1234567890-=\b\t" "qwertyuiop[]\r" " " "asdfghjkl;'`" " " "\\zxcvbnm,./";
+    static const char rows_shift[] =
+        "\x1b" "!@#$%^&*()_+\b\t" "QWERTYUIOP{}\r" " " "ASDFGHJKL:\"~" " " "|ZXCVBNM<>?";
+    if (make >= 0x01 && make <= 0x35) {
+        const char *table = shift ? rows_shift : rows;
+        int idx = make - 1;
+        if (idx < (int)sizeof(rows) - 1)
+            return table[idx];
+    }
+    return 0;
+}
+
 static int ps2_keyboard_poll(efi_input_key *key)
 {
+    if (g_lock_open) {                  /* no IME text into lock */
+        g_ime_q_count = 0;
+        ime_clear_pending();
+    }
+    if (!g_ime_context && g_ime_pending_len)
+        ime_clear_pending();
+    {
+        u16 queued;
+        if (ime_queue_pop(&queued)) {
+            key->scan_code = 0;
+            key->unicode_char = queued;
+            return 1;
+        }
+    }
     u8 status = inb(0x64);
     if (!(status & 0x01) || (status & 0x20))
         return 0;
@@ -20950,13 +24582,34 @@ static int ps2_keyboard_poll(efi_input_key *key)
     }
     if (released)
         return 0;
+    /* JIS language keys: hankaku/zenkaku toggles, kana/henkan = JA,
+     * muhenkan = EN. */
+    if (g_kbd_jis && !e0 && !g_ps2_super && !g_ps2_ctrl &&
+        (make == 0x29 || make == 0x70 || make == 0x79 ||
+         make == 0x7b)) {
+        if (make == 0x29)
+            ime_set_ja(!g_ime_ja);
+        else if (make == 0x7b)
+            ime_set_ja(0);
+        else
+            ime_set_ja(1);
+        u16 queued;
+        if (ime_queue_pop(&queued)) {
+            key->scan_code = 0;
+            key->unicode_char = queued;
+            return 1;
+        }
+        return 0;
+    }
     key->scan_code = 0;
     key->unicode_char = 0;
     if (!e0 && make >= 0x3b && make <= 0x44) {  /* F1-F10 */
+        ime_clear_pending();
         key->scan_code = (u16)(11 + (make - 0x3b));
         return 1;
     }
     if (!e0 && (make == 0x57 || make == 0x58)) { /* F11/F12 */
+        ime_clear_pending();
         key->scan_code = (u16)(make == 0x57 ? 21 : 22);
         return 1;
     }
@@ -20975,35 +24628,64 @@ static int ps2_keyboard_poll(efi_input_key *key)
             g_ps2_super_used = 1;
             return 2;
         }
+        if (g_ime_pending_len && key->unicode_char != '\r') {
+            /* Navigation commits pending romaji first; press the
+             * arrow again to actually move. */
+            ime_flush_pending();
+            ime_redraw_indicator();
+            u16 queued;
+            if (ime_queue_pop(&queued)) {
+                key->scan_code = 0;
+                key->unicode_char = queued;
+                return 1;
+            }
+        }
+        if (key->unicode_char == '\r' && g_ime_ja && g_ime_context &&
+            !g_lock_open && !g_ps2_super && !g_ps2_ctrl && !g_ps2_alt) {
+            ime_feed('\r');
+            u16 queued;
+            if (ime_queue_pop(&queued)) {
+                key->scan_code = 0;
+                key->unicode_char = queued;
+                return 1;
+            }
+            return 0;
+        }
         return 1;
     }
-    static const char rows[] =
-        "" "1234567890-=\b\t" "qwertyuiop[]\r" " " "asdfghjkl;'`" " " "\\zxcvbnm,./";
-    static const char rows_shift[] =
-        "" "!@#$%^&*()_+\b\t" "QWERTYUIOP{}\r" " " "ASDFGHJKL:\"~" " " "|ZXCVBNM<>?";
-    char ch = 0;
-    if (make == 0x39) ch = ' ';
-    else if (make >= 0x01 && make <= 0x35) {
-        const char *table = g_ps2_shift ? rows_shift : rows;
-        int idx = make - 1;
-        if (idx < (int)sizeof(rows) - 1) ch = table[idx];
-    }
+    char ch = kbd_map(make, g_ps2_shift);
     if (!ch)
         return 0;
     if (ch == 0x1b) {
+        if (g_ime_pending_len) {        /* Esc cancels pending */
+            ime_clear_pending();
+            ime_redraw_indicator();
+            return 0;
+        }
         key->scan_code = 0x17;
         return 1;
     }
     if (g_ps2_ctrl && ch >= 'a' && ch <= 'z')
         ch = (char)(ch - 'a' + 1);
-    key->unicode_char = (u16)(u8)ch;
     if (g_ps2_super && g_tsc_per_ms &&
         read_tsc() - g_super_since < g_tsc_per_ms * 2000) {
         g_ps2_super_used = 1;
+        key->unicode_char = (u16)(u8)ch;
         return 2;
     }
     if (g_ps2_super)
         g_ps2_super = 0;    /* stale Win state: treat as plain key */
+    if (g_ime_ja && g_ime_context && !g_lock_open &&
+        !g_ps2_ctrl && !g_ps2_alt) {
+        ime_feed(ch);
+        u16 queued;
+        if (ime_queue_pop(&queued)) {
+            key->unicode_char = queued;
+            return 1;
+        }
+        return 0;                       /* pending romaji only */
+    }
+    key->unicode_char = (u16)(u8)ch;
     return 1;
 }
 
@@ -21574,6 +25256,7 @@ static void run_launcher(void)
             continue;
         }
         efi_input_key key;
+        g_ime_context = 1;   /* launcher search */
         int ps2 = ps2_keyboard_poll(&key);
         if (!ps2 && read_key(g_st->con_in, &key) != 0) {
             stall_ms(1);
@@ -21618,9 +25301,8 @@ static void run_launcher(void)
             break;
         }
         if (key.unicode_char == 8) {    /* Backspace */
-            int len = slen(g_launcher_query);
-            if (len > 0) {
-                g_launcher_query[len - 1] = 0;
+            if (g_launcher_query[0]) {
+                buf_backspace_utf8(g_launcher_query);
                 launcher_filter();
                 selected = 0;
                 draw_launcher(selected);
@@ -21643,11 +25325,11 @@ static void run_launcher(void)
         } else if (key.scan_code == 1 || key.unicode_char == 'k') {
             int step = grid ? 4 : 1;
             if (selected - step >= 0) selected -= step;
-        } else if (key.unicode_char >= 32 && key.unicode_char <= 126) {
-            int len = slen(g_launcher_query);
-            if (len < 30) {
-                g_launcher_query[len] = (char)key.unicode_char;
-                g_launcher_query[len + 1] = 0;
+        } else if (key.unicode_char >= 32 && key.unicode_char != 127) {
+            {
+                buf_append_cp(g_launcher_query,
+                              (int)sizeof(g_launcher_query),
+                              key.unicode_char);
                 launcher_filter();
                 selected = 0;
             }
@@ -22248,6 +25930,7 @@ static void run_explorer(void)
             continue;
         }
         efi_input_key key;
+        g_ime_context = g_explorer_filtering || g_explorer_renaming;
         int ps2 = ps2_keyboard_poll(&key);
         if (!ps2 && read_key(g_st->con_in, &key) != 0) {
             stall_ms(1);
@@ -22291,17 +25974,12 @@ static void run_explorer(void)
                 g_explorer_filtering = 0;
                 g_explorer_renaming = 0;
             } else if (key.unicode_char == 8) {
-                int len = slen(buf);
-                if (len > 0)
-                    buf[len - 1] = 0;
+                buf_backspace_utf8(buf);
                 if (g_explorer_filtering)
                     g_explorer_selected = 0;
-            } else if (key.unicode_char >= 32 && key.unicode_char <= 126) {
-                int len = slen(buf);
-                if (len < cap - 1) {
-                    buf[len] = (char)key.unicode_char;
-                    buf[len + 1] = 0;
-                }
+            } else if (key.unicode_char >= 32 &&
+                       key.unicode_char != 127) {
+                buf_append_cp(buf, cap, key.unicode_char);
                 if (g_explorer_filtering)
                     g_explorer_selected = 0;
             }
@@ -22839,7 +26517,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.18 - Powered by MASSANGO - built from scratch");
+                            "v1.15.32 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -23222,6 +26900,7 @@ static void run_settings(void)
             continue;
         }
         efi_input_key key;
+        g_ime_context = 0;   /* settings: nav keys only */
         int ps2 = ps2_keyboard_poll(&key);
         if (!ps2 && read_key(g_st->con_in, &key) != 0) {
             stall_ms(1);
@@ -24315,6 +27994,7 @@ static void run_browser_gui(const char *url)
             continue;
         }
         efi_input_key key;
+        g_ime_context = g_browser_editing;
         int ps2 = ps2_keyboard_poll(&key);
         if (ps2 == 2) {
             if (app_super_key(key.unicode_char, 'b', 0))
@@ -24384,15 +28064,10 @@ static void run_browser_gui(const char *url)
                             g_form_fields[g_form_focus].value);
                     }
                 } else if (ch == 8) {
-                    int len = slen(g_browser_edit);
-                    if (len > 0)
-                        g_browser_edit[len - 1] = 0;
-                } else if (ch >= 32 && ch <= 126) {
-                    int len = slen(g_browser_edit);
-                    if (len < 254) {
-                        g_browser_edit[len] = (char)ch;
-                        g_browser_edit[len + 1] = 0;
-                    }
+                    buf_backspace_utf8(g_browser_edit);
+                } else if (ch >= 32 && ch != 127) {
+                    buf_append_cp(g_browser_edit,
+                                  (int)sizeof(g_browser_edit), ch);
                 }
                 if (!ps2_keyboard_poll(&key))
                     break;
@@ -24474,7 +28149,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.18  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.32  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
@@ -24532,6 +28207,7 @@ static void shell_loop(void)
         mouse_poll();
 
         efi_input_key key;
+        g_ime_context = g_shell_open;
         int ps2 = ps2_keyboard_poll(&key);
         if (ps2 == 2) {
             handle_super_shortcut(key.unicode_char);
@@ -24606,12 +28282,12 @@ static void shell_loop(void)
             if (g_graphics) render_shell_content(g_input);
         } else if (ch == 8) {   /* backspace */
             if (g_input_len > 0) {
-                g_input[--g_input_len] = 0;
+                g_input_len = buf_backspace_utf8(g_input);
                 if (g_graphics) render_input_line(g_input);
             }
-        } else if (ch >= 32 && ch <= 126 && g_input_len < 79) {
-            g_input[g_input_len++] = (char)ch;
-            g_input[g_input_len] = 0;
+        } else if (ch >= 32 && ch != 127) {
+            g_input_len = buf_append_cp(g_input, (int)sizeof(g_input),
+                                        ch);
             if (g_graphics) render_input_line(g_input);
         }
     }
