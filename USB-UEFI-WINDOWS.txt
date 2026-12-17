@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.35 - UEFI USB boot image
+MASSANGO OS v1.15.36 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -513,6 +513,21 @@ v1.15.35 notes:
   first 90 seconds; Esc/q stops). `play demo` plays a built-in
   arpeggio - a quick audibility check with no network. If demo is
   silent, send the `audio` command output.
+- v1.15.18 storage/usbmouse diagnostics are still in: if
+  `storage` still says RAM only, or `usbmouse` still freezes,
+  send a photo of the output / last "usb: ..." line.
+- Update: put the new public/manifest.txt and public/BOOTX64.EFI
+  in the update.massango.jp server public/ folder, then run
+  `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.36 notes:
+- New Clock app (`clock` command, also in the launcher): analog
+  clock face with smooth second hand, digital time and date,
+  stopwatch with up to 8 laps (Space start/stop, L lap, R reset),
+  and a countdown timer (+/- 1 minute, [ ] 10 seconds, Space
+  start/pause) that beeps three times at zero. Tab or 1/2/3
+  switches modes, Esc quits. Stopwatch/timer state is kept while
+  the OS runs, so you can leave and come back.
 - v1.15.18 storage/usbmouse diagnostics are still in: if
   `storage` still says RAM only, or `usbmouse` still freezes,
   send a photo of the output / last "usb: ..." line.
