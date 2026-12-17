@@ -5473,7 +5473,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.36)\r\n"
+                   "MASSANGO-Browser/1.15.37)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -21693,7 +21693,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.36"
+#define MASSANGO_VERSION "1.15.37"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -23117,7 +23117,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.36 x86_64 uefi");
+        print_line("MASSANGO 1.15.37 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -23595,7 +23595,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.36 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.37 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -23634,13 +23634,32 @@ static void submit_current_input(void)
         render_shell_content(g_input);
 }
 
+/* Commands that open their own window: launching one from the dock
+ * or a desktop icon must not also open the shell behind it (the
+ * Browser icon used to, because "browser example.com" was missing
+ * from the old exact-match list). An optional argument is allowed. */
+static int command_opens_own_window(const char *cmd)
+{
+    static const char *const names[] = {
+        "explorer", "settings", "launcher", "lock", "browser",
+        "chrome", "google-chrome", "snake", "clock",
+    };
+    for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
+        const char *name = names[i];
+        int j = 0;
+        while (name[j] && cmd[j] == name[j])
+            j++;
+        if (!name[j] && (cmd[j] == 0 || cmd[j] == ' '))
+            return 1;
+    }
+    return 0;
+}
 static void run_command_from_mouse(const char *cmd)
 {
-    /* Explorer/settings/launcher are desktop apps; everything else
-     * prints into the shell, so open it first or the click looks dead
+    /* Desktop apps open their own window; everything else prints
+     * into the shell, so open it first or the click looks dead
      * (the old terminal icon ran "clear" into a closed shell). */
-    int desktop_app = seq(cmd, "explorer") || seq(cmd, "settings") ||
-                      seq(cmd, "launcher") || seq(cmd, "lock");
+    int desktop_app = command_opens_own_window(cmd);
     char saved_input[80];
     copy_bounded(saved_input, sizeof(saved_input), g_input);
     if (!desktop_app && !g_shell_open) {
@@ -27621,7 +27640,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.36 - Powered by MASSANGO - built from scratch");
+                            "v1.15.37 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -28157,6 +28176,97 @@ static int g_input_rect_count;
 static char g_browser_edit[256];
 static char g_browser_hist[16][384];
 static int g_browser_hist_count, g_browser_hist_pos;
+/* Real tabs (mass, 2026-12-18: the "+" button reset the current tab
+ * instead of opening one). Each tab keeps its URL, title, history
+ * and scroll; switching re-navigates to the tab's URL (the page
+ * model itself is a single global, so the page is re-fetched - for
+ * home/search/test pages that is instant, for web pages it is a
+ * reload). History stores URLs only, same as Back/Forward. */
+#define BR_MAX_TABS 6
+typedef struct {
+    char url[384];
+    char title[160];
+    char hist[16][384];
+    int hist_count, hist_pos, scroll;
+} br_tab;
+static br_tab g_br_tabs[BR_MAX_TABS];
+static int g_br_tab_count = 1;
+static int g_br_tab_cur;
+/* Append a blank tab; returns its index, or -1 when full. */
+static int br_tab_add(br_tab *tabs, int *count)
+{
+    if (*count >= BR_MAX_TABS)
+        return -1;
+    int idx = (*count)++;
+    br_tab *t = &tabs[idx];
+    copy_bounded(t->url, sizeof(t->url), "massango://home");
+    t->title[0] = 0;
+    t->hist_count = 0;
+    t->hist_pos = -1;
+    t->scroll = 0;
+    return idx;
+}
+/* Remove tab idx; *new_cur is the tab to show afterwards. Returns 0
+ * (removing nothing) when it is the only tab. */
+static int br_tab_remove(br_tab *tabs, int *count, int cur, int idx,
+                         int *new_cur)
+{
+    if (*count <= 1 || idx < 0 || idx >= *count)
+        return 0;
+    for (int i = idx + 1; i < *count; i++)
+        tabs[i - 1] = tabs[i];
+    (*count)--;
+    if (idx < cur)
+        *new_cur = cur - 1;
+    else if (idx == cur)
+        *new_cur = idx < *count ? idx : *count - 1;
+    else
+        *new_cur = cur;
+    return 1;
+}
+/* Width of one tab in the strip for a window of width ww. */
+static int br_tab_width(int ww, int count)
+{
+    if (count < 1)
+        count = 1;
+    int tw = (ww - 28 - 52) / count - 6;
+    if (tw > 230)
+        tw = 230;
+    if (tw < 96)
+        tw = 96;
+    return tw;
+}
+static void browser_tab_geom(int wx, int ww, int i, int *x, int *w)
+{
+    int tw = br_tab_width(ww, g_br_tab_count);
+    *x = wx + 14 + i * (tw + 6);
+    *w = tw;
+}
+/* Snapshot the live page globals into the current tab slot. */
+static void browser_tab_sync(void)
+{
+    if (g_br_tab_cur < 0 || g_br_tab_cur >= g_br_tab_count)
+        return;
+    br_tab *t = &g_br_tabs[g_br_tab_cur];
+    copy_bounded(t->url, sizeof(t->url), g_browser_url);
+    copy_bounded(t->title, sizeof(t->title), g_page_title);
+    t->hist_count = g_browser_hist_count;
+    t->hist_pos = g_browser_hist_pos;
+    for (int i = 0; i < g_browser_hist_count && i < 16; i++)
+        copy_bounded(t->hist[i], sizeof(t->hist[i]),
+                     g_browser_hist[i]);
+    t->scroll = g_browser_scroll;
+}
+/* Restore the current tab slot's history into the live globals. */
+static void browser_tab_load_hist(void)
+{
+    br_tab *t = &g_br_tabs[g_br_tab_cur];
+    g_browser_hist_count = t->hist_count;
+    g_browser_hist_pos = t->hist_pos;
+    for (int i = 0; i < t->hist_count && i < 16; i++)
+        copy_bounded(g_browser_hist[i], sizeof(g_browser_hist[i]),
+                     t->hist[i]);
+}
 static int g_link_rects[96][4];        /* x y w h */
 static char g_link_hrefs[96][320];
 static int g_button_rects[FORM_MAX_BUTTONS + 4][4];
@@ -28254,14 +28364,34 @@ static void draw_browser(void)
         append_bounded(title, sizeof(title), g_page_title);
     }
     draw_window(wx, wy, ww, wh, title, 1, 1);
-    /* tab strip */
-    rounded_rect(wx + 14, wy + BR_TAB_Y, 356, 34, 10, 0x232f42);
-    draw_app_icon(wx + 34, wy + BR_TAB_Y + 17, 9, 4);
-    draw_text_clipped(wx + 52, wy + BR_TAB_Y + 9, 268, COL_TEXT,
-                      g_page_title[0] ? g_page_title : "新しいタブ");
-    draw_text(wx + 340, wy + BR_TAB_Y + 9, 1, 0, COL_DIM, "x");
-    circle_aa(wx + 392, wy + BR_TAB_Y + 17, 13, 0x232f42, 255);
-    draw_text(wx + 388, wy + BR_TAB_Y + 9, 1, 0, COL_TEXT, "+");
+    /* tab strip: one chip per tab, "+" opens a new one */
+    browser_tab_sync();
+    for (int i = 0; i < g_br_tab_count; i++) {
+        int tx, tw;
+        browser_tab_geom(wx, ww, i, &tx, &tw);
+        int active = i == g_br_tab_cur;
+        rounded_rect(tx, wy + BR_TAB_Y, tw, 34, 10,
+                     active ? 0x2b3a52 : 0x1a2434);
+        const char *ttl = active && g_page_title[0] ? g_page_title
+                          : g_br_tabs[i].title[0] ? g_br_tabs[i].title
+                                                  : "新しいタブ";
+        if (tw > 140) {
+            draw_app_icon(tx + 20, wy + BR_TAB_Y + 17, 9, 4);
+            draw_text_clipped(tx + 38, wy + BR_TAB_Y + 9, tw - 72,
+                              active ? COL_TEXT : COL_DIM, ttl);
+        } else {
+            draw_text_clipped(tx + 12, wy + BR_TAB_Y + 9, tw - 44,
+                              active ? COL_TEXT : COL_DIM, ttl);
+        }
+        draw_text(tx + tw - 24, wy + BR_TAB_Y + 9, 1, 0, COL_DIM,
+                  "x");
+    }
+    {
+        int tx, tw;
+        browser_tab_geom(wx, ww, g_br_tab_count, &tx, &tw);
+        circle_aa(tx + 16, wy + BR_TAB_Y + 17, 13, 0x232f42, 255);
+        draw_text(tx + 12, wy + BR_TAB_Y + 9, 1, 0, COL_TEXT, "+");
+    }
     /* toolbar */
     for (int i = 0; i < 4; i++) {
         int bx = wx + 16 + i * 48;
@@ -28619,10 +28749,10 @@ static void draw_browser(void)
         rounded_rect(track_x, thumb_y, 5, thumb_h, 3, 0x80868b);
     }
     /* status bar */
-    draw_text_clipped(wx + 20, wy + wh - 26, ww - 260, COL_DIM,
+    draw_text_clipped(wx + 20, wy + wh - 26, ww - 340, COL_DIM,
                       g_browser_status);
-    draw_text(wx + ww - 230, wy + wh - 26, 1, 0, COL_FAINT,
-              "Ctrl+L  j/k スクロール");
+    draw_text(wx + ww - 312, wy + wh - 26, 1, 0, COL_FAINT,
+              "Ctrl+L  Ctrl+T 新規タブ  j/k スクロール");
     draw_dock();
     mouse_show();
 }
@@ -28881,6 +29011,60 @@ static void browser_navigate_ex(const char *url, int push_history,
     input_reset_buttons();
     draw_browser();
 }
+static void browser_tab_switch(int idx)
+{
+    if (idx < 0 || idx >= g_br_tab_count || idx == g_br_tab_cur)
+        return;
+    browser_tab_sync();
+    g_br_tab_cur = idx;
+    browser_tab_load_hist();
+    char url[384];
+    copy_bounded(url, sizeof(url), g_br_tabs[idx].url);
+    int scroll = g_br_tabs[idx].scroll;
+    browser_navigate(url[0] ? url : "massango://home", 0);
+    g_browser_scroll = scroll;
+    browser_tab_sync();
+    draw_browser();
+}
+static void browser_tab_new(void)
+{
+    browser_tab_sync();
+    int idx = br_tab_add(g_br_tabs, &g_br_tab_count);
+    if (idx < 0) {
+        copy_bounded(g_browser_status, sizeof(g_browser_status),
+                     "タブは最大6つまでです");
+        draw_browser();
+        return;
+    }
+    g_br_tab_cur = idx;
+    g_browser_hist_count = 0;
+    g_browser_hist_pos = -1;
+    browser_navigate("massango://home", 1);
+    browser_tab_sync();
+}
+/* Close tab idx. Returns 0 when it was the only tab (the caller
+ * closes the browser window instead). */
+static int browser_tab_close(int idx)
+{
+    browser_tab_sync();
+    int was_cur = idx == g_br_tab_cur;
+    int new_cur = g_br_tab_cur;
+    if (!br_tab_remove(g_br_tabs, &g_br_tab_count, g_br_tab_cur, idx,
+                       &new_cur))
+        return 0;
+    g_br_tab_cur = new_cur;
+    if (was_cur) {
+        browser_tab_load_hist();
+        char url[384];
+        copy_bounded(url, sizeof(url), g_br_tabs[new_cur].url);
+        int scroll = g_br_tabs[new_cur].scroll;
+        browser_navigate(url[0] ? url : "massango://home", 0);
+        g_browser_scroll = scroll;
+        browser_tab_sync();
+    }
+    draw_browser();
+    return 1;
+}
 static void run_browser_gui(const char *url)
 {
     if (!g_graphics) {
@@ -28936,16 +29120,42 @@ static void run_browser_gui(const char *url)
                 g_app_close_request = 1;
                 break;
             }
-            /* tab close / new tab */
-            if (cy >= wy + BR_TAB_Y && cy < wy + BR_TAB_Y + 34 &&
-                cx >= wx + 332 && cx < wx + 370) {
-                g_app_close_request = 1;
-                break;
-            }
-            if (cy >= wy + BR_TAB_Y && cy < wy + BR_TAB_Y + 34 &&
-                cx >= wx + 376 && cx < wx + 408) {
-                browser_navigate("massango://home", 1);
-                continue;
+            /* tab strip: click switches, x closes that tab (the
+             * last tab's x closes the window), + opens a new tab
+             * without touching the current one */
+            if (cy >= wy + BR_TAB_Y && cy < wy + BR_TAB_Y + 34) {
+                int handled = 0;
+                for (int i = 0; i < g_br_tab_count; i++) {
+                    int tx, tw;
+                    browser_tab_geom(wx, ww, i, &tx, &tw);
+                    if (cx >= tx && cx < tx + tw) {
+                        if (cx >= tx + tw - 30) {
+                            if (!browser_tab_close(i)) {
+                                g_app_close_request = 1;
+                                handled = 2;
+                            } else {
+                                handled = 1;
+                            }
+                        } else {
+                            browser_tab_switch(i);
+                            handled = 1;
+                        }
+                        break;
+                    }
+                }
+                if (!handled) {
+                    int tx, tw;
+                    browser_tab_geom(wx, ww, g_br_tab_count, &tx,
+                                     &tw);
+                    if (cx >= tx && cx < tx + 34) {
+                        browser_tab_new();
+                        handled = 1;
+                    }
+                }
+                if (handled == 2)
+                    break;
+                if (handled)
+                    continue;
             }
             if (ctl == 1) {
                 g_browser_max = !g_browser_max;
@@ -29112,6 +29322,17 @@ static void run_browser_gui(const char *url)
         u16 ch = key.unicode_char;
         if ((key.scan_code == 14 && g_ps2_alt))
             break;
+        if (ch == 20) {                 /* Ctrl+T: new tab */
+            browser_tab_new();
+            continue;
+        }
+        if (ch == 23) {                 /* Ctrl+W: close tab */
+            if (!browser_tab_close(g_br_tab_cur)) {
+                g_app_close_request = 1;
+                break;
+            }
+            continue;
+        }
         if (ch == 12) {                 /* Ctrl+L */
             g_browser_editing = 1;
             g_browser_edit_form = 0;
@@ -29253,7 +29474,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.36  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.37  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
