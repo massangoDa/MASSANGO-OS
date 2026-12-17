@@ -1687,6 +1687,15 @@ static void draw_app_icon(int cx, int cy, int s, int kind)
         rounded_rect(cx + s - 2, cy - s / 4, 4, s / 2, 2, COL_DIM);
         rounded_rect(cx - s + 3, cy - s / 2 + 3, s, s - 6, 2,
                      0x46c26a);
+    } else if (kind == 16) {            /* snake game */
+        static const int sxp[5] = {-3, -1, 1, 1, 3};
+        static const int syp[5] = {2, 2, 2, 0, 0};
+        for (int i = 0; i < 5; i++)
+            rounded_rect(cx + sxp[i] * s / 3 - s / 4,
+                         cy + syp[i] * s / 3 - s / 4,
+                         s / 2, s / 2, 3,
+                         i == 4 ? COL_ACCENT : 0x35967a);
+        circle_aa(cx + s * 2 / 3, cy - s * 2 / 3, 3, COL_GOLD, 255);
     } else {                            /* settings gear */
         for (int i = 0; i < 8; i++) {
             static const int dx8[8] = {0, 7, 10, 7, 0, -7, -10, -7};
@@ -3625,7 +3634,7 @@ static const char *const g_commands[] = {
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
     "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
-    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd",
+    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play",
     NULL
 };
 
@@ -5455,7 +5464,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.32)\r\n"
+                   "MASSANGO-Browser/1.15.35)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -8244,8 +8253,9 @@ static int fetch_url_raw(const char *url, char *out, int cap)
 /* --- PNG images -------------------------------------------------------
  * From-scratch DEFLATE inflate + PNG decoder: color types 0 (gray),
  * 2 (RGB), 3 (palette), 4 (gray+alpha), 6 (RGBA); bit depths 1/2/4/8
- * for gray/palette, 8/16 for color; non-interlaced only (Adam7 falls
- * back to the placeholder). Decoded images are box-averaged down to
+ * for gray/palette, 8/16 for color; Adam7 interlacing supported
+ * (passes stay in place, sampling maps each pixel to its pass).
+ * Decoded images are box-averaged down to
  * fit IMG_MAX_W x IMG_MAX_H and stored as 0xAARRGGBB. */
 #define IMG_FILE_CAP 9437184
 #define IMG_RAW_CAP 6291456
@@ -8561,7 +8571,7 @@ static int png_decode(const u8 *data, int len, int slot)
         }
         pos += 12 + (int)clen;
     }
-    if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || interlace != 0 ||
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || interlace > 1 ||
         idat_len < 2)
         return 0;
     int channels;
@@ -8581,24 +8591,59 @@ static int png_decode(const u8 *data, int len, int slot)
         return 0;
     }
     int bits_per_px = channels * depth;
-    int row_bytes = (w * bits_per_px + 7) / 8;
     int filter_bpp = (bits_per_px + 7) / 8;
     if (filter_bpp < 1)
         filter_bpp = 1;
-    if ((long)h * (row_bytes + 1) > IMG_RAW_CAP)
+    /* Pass geometry: one full pass, or the seven Adam7 passes.
+     * Each pass is its own subimage with per-row filter bytes; an
+     * empty pass (no pixels) carries no data at all. */
+    static const u8 adam_x0[7] = { 0, 4, 0, 2, 0, 1, 0 };
+    static const u8 adam_y0[7] = { 0, 0, 4, 0, 2, 0, 1 };
+    static const u8 adam_dx[7] = { 8, 8, 4, 4, 2, 2, 1 };
+    static const u8 adam_dy[7] = { 8, 8, 8, 4, 4, 2, 2 };
+    int npass = interlace ? 7 : 1;
+    int pass_off[7], pass_rb[7], pass_pw[7], pass_ph[7];
+    long raw_need = 0;
+    for (int p = 0; p < npass; p++) {
+        int x0 = interlace ? adam_x0[p] : 0;
+        int y0 = interlace ? adam_y0[p] : 0;
+        int dx = interlace ? adam_dx[p] : 1;
+        int dy = interlace ? adam_dy[p] : 1;
+        pass_pw[p] = w > x0 ? (w - x0 + dx - 1) / dx : 0;
+        pass_ph[p] = h > y0 ? (h - y0 + dy - 1) / dy : 0;
+        pass_rb[p] = (pass_pw[p] * bits_per_px + 7) / 8;
+        pass_off[p] = (int)raw_need;
+        if (pass_pw[p] > 0 && pass_ph[p] > 0)
+            raw_need += (long)pass_ph[p] * (pass_rb[p] + 1);
+    }
+    if (raw_need > IMG_RAW_CAP)
         return 0;
     /* zlib stream: 2-byte header, raw deflate, adler32 (unchecked). */
     int raw_len = inflate_raw(work + 2, idat_len - 2, g_img_raw,
                               IMG_RAW_CAP);
-    if (raw_len < h * (row_bytes + 1))
+    if (raw_len < raw_need)
         return 0;
-    /* Unfilter in place, row by row. */
-    for (int y = 0; y < h; y++) {
+    /* Which pass owns each cell of the repeating 8x8 pattern. */
+    int pass_of[64];
+    for (int i = 0; i < 64; i++)
+        pass_of[i] = 0;
+    if (interlace)
+        for (int p = 0; p < 7; p++)
+            for (int yy = adam_y0[p]; yy < 8; yy += adam_dy[p])
+                for (int xx = adam_x0[p]; xx < 8; xx += adam_dx[p])
+                    pass_of[yy * 8 + xx] = p;
+    /* Unfilter in place, pass by pass, row by row. */
+    for (int p = 0; p < npass; p++) {
+      int row_bytes = pass_rb[p];
+      if (pass_pw[p] == 0)
+        continue;
+      for (int y = 0; y < pass_ph[p]; y++) {
         if ((y & 0x3f) == 0) ui_pump();
-        u8 *row = g_img_raw + y * (row_bytes + 1) + 1;
-        const u8 *prev = y ? g_img_raw + (y - 1) * (row_bytes + 1) + 1
+        u8 *row = g_img_raw + pass_off[p] + y * (row_bytes + 1) + 1;
+        const u8 *prev = y ? g_img_raw + pass_off[p] +
+                                 (y - 1) * (row_bytes + 1) + 1
                            : NULL;
-        int filter = g_img_raw[y * (row_bytes + 1)];
+        int filter = g_img_raw[pass_off[p] + y * (row_bytes + 1)];
         for (int i = 0; i < row_bytes; i++) {
             int a = i >= filter_bpp ? row[i - filter_bpp] : 0;
             int b = prev ? prev[i] : 0;
@@ -8621,6 +8666,7 @@ static int png_decode(const u8 *data, int len, int slot)
             }
             row[i] = (u8)v;
         }
+      }
     }
     /* Destination size: fit the box, never upscale. */
     int dw = w, dh = h;
@@ -8651,11 +8697,18 @@ static int png_decode(const u8 *data, int len, int slot)
             long sr = 0, sg = 0, sb = 0, sa = 0;
             int cnt = 0;
             for (int yy = sy0; yy < sy1; yy += stepy) {
-                const u8 *row = g_img_raw + yy * (row_bytes + 1) + 1;
                 for (int xx = sx0; xx < sx1; xx += stepx) {
+                    /* Locate the pixel inside its (Adam7) pass. */
+                    int p = pass_of[(yy & 7) * 8 + (xx & 7)];
+                    int lx = interlace
+                        ? (xx - adam_x0[p]) / adam_dx[p] : xx;
+                    int ly = interlace
+                        ? (yy - adam_y0[p]) / adam_dy[p] : yy;
+                    const u8 *row = g_img_raw + pass_off[p] +
+                                    ly * (pass_rb[p] + 1) + 1;
                     int r = 0, g = 0, b = 0, a = 255;
                     if (depth < 8) {
-                        int bitpos = xx * depth;
+                        int bitpos = lx * depth;
                         int byte = row[bitpos / 8];
                         int shift = 8 - depth - (bitpos % 8);
                         int v = (byte >> shift) & maxval;
@@ -8673,7 +8726,7 @@ static int png_decode(const u8 *data, int len, int slot)
                                 a = 0;
                         }
                     } else {
-                        const u8 *px = row + xx * channels *
+                        const u8 *px = row + lx * channels *
                                        (depth / 8);
                         int v[4] = { 0, 0, 0, 255 };
                         for (int ch = 0; ch < channels; ch++)
@@ -21312,6 +21365,282 @@ static void set_muted(int muted, int save)
     if (save)
         fs_save_if_changed();
 }
+/* Stream 48kHz/16-bit/stereo PCM from a DMA buffer: generic HDA
+ * stream descriptor + BDL. Returns 1 = played to the end,
+ * 2 = stopped with Esc/q (polled on plays over a second),
+ * 0 = DMA never moved. Shared by beep and WAV playback. */
+static int hda_stream_pcm(u8 *pcm, int bytes, int ms)
+{
+    static u8 *bdl;
+    if (!bdl) {
+        bdl = alloc_dma(4096);
+        if (!bdl)
+            return 0;
+    }
+    /* BDL entries of ~64KB (page holds 256); last takes remainder
+     * so the BDL total equals CBL exactly. */
+    int chunk = 65536;
+    int entries = (bytes + chunk - 1) / chunk;
+    if (entries > 256) {
+        chunk = ((bytes / 256) + 4095) & ~4095;
+        entries = (bytes + chunk - 1) / chunk;
+    }
+    for (int e = 0; e < entries; e++) {
+        int off = e * chunk;
+        int len = e == entries - 1 ? bytes - off : chunk;
+        u64 addr = (u64)(pcm + off);
+        u32 *ent = (u32 *)(bdl + e * 16);
+        ent[0] = (u32)addr;
+        ent[1] = (u32)(addr >> 32);
+        ent[2] = (u32)len;
+        ent[3] = e == entries - 1 ? 1 : 0;      /* IOC on last */
+    }
+    u32 gcap = g_hda_mmio[0];
+    int iss = (int)((gcap >> 8) & 0xf);
+    volatile u8 *sd = (volatile u8 *)g_hda_mmio + 0x80 + iss * 0x20;
+    /* reset stream */
+    *(volatile u32 *)(sd + 0x00) = 0x01;
+    for (int t = 0; t < 100; t++) {
+        if (*(volatile u32 *)(sd + 0x00) & 0x01)
+            break;
+        stall_ms(1);
+    }
+    *(volatile u32 *)(sd + 0x00) = 0;
+    for (int t = 0; t < 100; t++) {
+        if (!(*(volatile u32 *)(sd + 0x00) & 0x01))
+            break;
+        stall_ms(1);
+    }
+    *(volatile u8 *)(sd + 0x03) = 0x1c;         /* clear status */
+    *(volatile u32 *)(sd + 0x08) = (u32)bytes;  /* CBL */
+    *(volatile u16 *)(sd + 0x0c) = (u16)(entries - 1);  /* LVI */
+    *(volatile u16 *)(sd + 0x12) = 0x0011;      /* FMT 48k/16/stereo */
+    u64 bdl_addr = (u64)bdl;
+    *(volatile u32 *)(sd + 0x18) = (u32)bdl_addr;
+    *(volatile u32 *)(sd + 0x1c) = (u32)(bdl_addr >> 32);
+    /* stream number 1, run */
+    *(volatile u32 *)(sd + 0x00) = (1u << 20) | 0x02;
+    /* Wait for the IOC interrupt-status bit (BCIS) from the last BDL
+     * entry; fall back to LPIB wrapping or timeout. Polling only for
+     * LPIB near CBL misses that window and the stream would loop. */
+    int waited = 0;
+    int stopped = 0;
+    u32 prev_lpib = 0;
+    int dma_moved = 0;
+    while (waited < ms + 1000) {
+        if (*(volatile u8 *)(sd + 0x03) & 0x04) {  /* BCIS */
+            dma_moved = 1;
+            break;
+        }
+        u32 lpib = *(volatile u32 *)(sd + 0x04);
+        if (lpib > 0)
+            dma_moved = 1;
+        if (prev_lpib > 0 && lpib < prev_lpib)
+            break;              /* wrapped: buffer finished */
+        prev_lpib = lpib;
+        if (ms > 1000 && g_st) {
+            efi_input_key key;
+            int ps2 = ps2_keyboard_poll(&key);
+            int have = ps2 == 1;
+            if (!have && !ps2) {
+                efi_read_key read_key =
+                    *(efi_read_key *)((char *)g_st->con_in + 8);
+                have = read_key(g_st->con_in, &key) == 0;
+            }
+            if (have && (key.scan_code == 0x17 ||
+                         key.unicode_char == 'q' ||
+                         key.unicode_char == 'Q')) {
+                stopped = 1;
+                break;
+            }
+        }
+        stall_ms(2);
+        waited += 2;
+    }
+    u32 final_lpib = *(volatile u32 *)(sd + 0x04);
+    u32 final_sts = *(volatile u8 *)(sd + 0x03);
+    *(volatile u32 *)(sd + 0x00) = 0;           /* stop */
+    *(volatile u8 *)(sd + 0x03) = 0x1c;         /* clear status */
+    if (stopped)
+        return 2;
+    if (!dma_moved) {
+        /* Honest failure: DMA never moved, so silence is a stream/
+         * controller problem, not a codec-path problem. */
+        scopy(g_hda_log, "audio: DMA did not move (LPIB ");
+        fmt_num(g_hda_log, LINE_LEN, (int)final_lpib);
+        sappend(g_hda_log, " SDSTS ");
+        fmt_hex(g_hda_log, LINE_LEN, final_sts, 2);
+        sappend(g_hda_log, ")");
+        return 0;
+    }
+    return 1;
+}
+
+/* --- WAV playback ----------------------------------------------------
+ * Pure parser/converter (host-tested in tools/wav_test.c): RIFF/WAVE
+ * with PCM integer 8/16/24/32-bit or float32, WAVE_FORMAT_EXTENSIBLE
+ * wrapping either, any channel count (first two used, mono doubled),
+ * linear-interpolation resample to the HDA stream format
+ * 48kHz/16-bit/stereo with volume scaling. */
+typedef struct {
+    int format;         /* 1 = PCM integer, 3 = IEEE float */
+    int channels;
+    int rate;
+    int bits;
+    int data_off;
+    int data_len;       /* clamped to the buffer actually present */
+} wav_info;
+
+static u16 wav_rd16(const u8 *p)
+{
+    return (u16)(p[0] | (p[1] << 8));
+}
+static u32 wav_rd32(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) |
+           ((u32)p[3] << 24);
+}
+static int wav_tag(const u8 *p, const char *tag)
+{
+    return p[0] == (u8)tag[0] && p[1] == (u8)tag[1] &&
+           p[2] == (u8)tag[2] && p[3] == (u8)tag[3];
+}
+/* 0 ok; 1 not RIFF/WAVE, 2 no fmt, 3 no data, 4 unsupported, 5 bad fmt */
+static int wav_parse(const u8 *buf, int len, wav_info *out)
+{
+    if (len < 44 || !wav_tag(buf, "RIFF") || !wav_tag(buf + 8, "WAVE"))
+        return 1;
+    int have_fmt = 0, have_data = 0;
+    out->format = 0; out->channels = 0; out->rate = 0; out->bits = 0;
+    out->data_off = 0; out->data_len = 0;
+    int pos = 12;
+    while (pos + 8 <= len) {
+        const u8 *hdr = buf + pos;
+        u32 size = wav_rd32(hdr + 4);
+        int body = pos + 8;
+        int avail = len - body;
+        if (avail < 0)
+            break;
+        int take = (u64)size > (u64)avail ? avail : (int)size;
+        if (wav_tag(hdr, "fmt ") && take >= 16) {
+            out->format = wav_rd16(buf + body);
+            out->channels = wav_rd16(buf + body + 2);
+            out->rate = (int)wav_rd32(buf + body + 4);
+            out->bits = wav_rd16(buf + body + 14);
+            if (out->format == 0xfffe && take >= 40)
+                out->format = wav_rd16(buf + body + 24); /* SubFormat */
+            have_fmt = 1;
+        } else if (wav_tag(hdr, "data") && !have_data) {
+            out->data_off = body;
+            out->data_len = take;
+            have_data = 1;
+        }
+        if ((u64)size > (u64)avail)
+            break;              /* truncated final chunk */
+        pos = body + (int)size + (int)(size & 1);
+    }
+    if (!have_fmt)
+        return 2;
+    if (!have_data)
+        return 3;
+    if (out->format != 1 && out->format != 3)
+        return 4;
+    if (out->channels < 1 || out->channels > 8 ||
+        out->rate < 4000 || out->rate > 192000)
+        return 5;
+    if (out->format == 1 && out->bits != 8 && out->bits != 16 &&
+        out->bits != 24 && out->bits != 32)
+        return 4;
+    if (out->format == 3 && out->bits != 32)
+        return 4;
+    return 0;
+}
+static int wav_frame_bytes(const wav_info *w)
+{
+    return w->channels * (w->bits / 8);
+}
+static int wav_frames(const wav_info *w)
+{
+    int fb = wav_frame_bytes(w);
+    return fb > 0 ? w->data_len / fb : 0;
+}
+/* One sample as a 16-bit-range integer (not yet volume-scaled). */
+static int wav_sample(const u8 *buf, const wav_info *w, int frame, int ch)
+{
+    const u8 *p = buf + w->data_off + frame * wav_frame_bytes(w) +
+                  ch * (w->bits / 8);
+    if (w->format == 3) {       /* float32, decoded by hand */
+        u32 bits = wav_rd32(p);
+        int sign = (bits >> 31) ? -1 : 1;
+        int exp = (int)((bits >> 23) & 0xff);
+        u32 mant = bits & 0x7fffff;
+        if (exp == 0xff)
+            return mant ? 0 : sign * 32767;     /* NaN / Inf */
+        if (exp == 0)
+            return 0;                           /* denormal ~ 0 */
+        /* value = sign * (1.mant) * 2^(exp-127); scale to i16 */
+        long long v = (long long)(0x800000u | mant);  /* 24-bit */
+        int shift = exp - 127 - 23 + 15;        /* to 15 frac bits */
+        if (shift >= 0)
+            v <<= shift > 20 ? 20 : shift;
+        else
+            v >>= -shift > 40 ? 40 : -shift;
+        v *= sign;
+        if (v > 32767) v = 32767;
+        if (v < -32768) v = -32768;
+        return (int)v;
+    }
+    switch (w->bits) {
+    case 8:                     /* unsigned */
+        return ((int)p[0] - 128) << 8;
+    case 16:
+        return (i16)wav_rd16(p);
+    case 24: {
+        int v = (int)(p[0] | (p[1] << 8) | (p[2] << 16));
+        if (v & 0x800000)
+            v -= 0x1000000;
+        return v >> 8;
+    }
+    default:                    /* 32 */
+        return (int)((int)wav_rd32(p) >> 16);
+    }
+}
+/* Render to 48kHz stereo i16 with linear interpolation and volume
+ * 0..100. Returns frames written (<= max_frames). */
+static int wav_render_48k(const u8 *buf, const wav_info *w,
+                          i16 *out, int max_frames, int volume_pct)
+{
+    int src_frames = wav_frames(w);
+    if (src_frames <= 0 || max_frames <= 0)
+        return 0;
+    long long want = (long long)src_frames * 48000 / w->rate;
+    int frames = want > max_frames ? max_frames : (int)want;
+    if (frames < 1)
+        frames = 1;
+    for (int i = 0; i < frames; i++) {
+        /* source position in 1/48000-frame units for exact steps */
+        long long pos_num = (long long)i * w->rate;   /* /48000 */
+        int src = (int)(pos_num / 48000);
+        int frac = (int)(pos_num % 48000);            /* 0..47999 */
+        if (src >= src_frames - 1) {
+            src = src_frames - 1;
+            frac = 0;
+        }
+        int next = src + 1 < src_frames ? src + 1 : src;
+        for (int ch = 0; ch < 2; ch++) {
+            int sch = w->channels == 1 ? 0 : ch;
+            int a = wav_sample(buf, w, src, sch);
+            int b = wav_sample(buf, w, next, sch);
+            int v = a + (int)((long long)(b - a) * frac / 48000);
+            v = v * volume_pct / 100;
+            if (v > 32767) v = 32767;
+            if (v < -32768) v = -32768;
+            out[i * 2 + ch] = (i16)v;
+        }
+    }
+    return frames;
+}
+
 /* Play a sine tone. Generic HDA stream descriptor + BDL DMA. */
 int hda_beep(int freq, int ms)
 {
@@ -21346,89 +21675,7 @@ int hda_beep(int freq, int ms)
         out[0] = (i16)sample;
         out[1] = (i16)sample;
     }
-    static u8 *bdl;
-    if (!bdl) {
-        bdl = alloc_dma(4096);
-        if (!bdl)
-            return 0;
-    }
-    /* 4 BDL entries over the buffer */
-    int chunk = bytes / 4;
-    if (chunk == 0)
-        chunk = bytes;
-    int entries = 0;
-    for (int off = 0; off < bytes && entries < 4; off += chunk) {
-        /* Last entry takes the remainder so BDL total == CBL */
-        int len = entries == 3 ? bytes - off
-                  : bytes - off < chunk ? bytes - off : chunk;
-        u64 addr = (u64)(pcm + off);
-        u32 *e = (u32 *)(bdl + entries * 16);
-        e[0] = (u32)addr;
-        e[1] = (u32)(addr >> 32);
-        e[2] = (u32)len;
-        e[3] = entries == 3 || off + len >= bytes ? 1 : 0;  /* IOC */
-        entries++;
-    }
-    u32 gcap = g_hda_mmio[0];
-    int iss = (int)((gcap >> 8) & 0xf);
-    volatile u8 *sd = (volatile u8 *)g_hda_mmio + 0x80 + iss * 0x20;
-    /* reset stream */
-    *(volatile u32 *)(sd + 0x00) = 0x01;
-    for (int t = 0; t < 100; t++) {
-        if (*(volatile u32 *)(sd + 0x00) & 0x01)
-            break;
-        stall_ms(1);
-    }
-    *(volatile u32 *)(sd + 0x00) = 0;
-    for (int t = 0; t < 100; t++) {
-        if (!(*(volatile u32 *)(sd + 0x00) & 0x01))
-            break;
-        stall_ms(1);
-    }
-    *(volatile u8 *)(sd + 0x03) = 0x1c;         /* clear status */
-    *(volatile u32 *)(sd + 0x08) = (u32)bytes;  /* CBL */
-    *(volatile u16 *)(sd + 0x0c) = (u16)(entries - 1);  /* LVI */
-    *(volatile u16 *)(sd + 0x12) = 0x0011;      /* FMT 48k/16/stereo */
-    u64 bdl_addr = (u64)bdl;
-    *(volatile u32 *)(sd + 0x18) = (u32)bdl_addr;
-    *(volatile u32 *)(sd + 0x1c) = (u32)(bdl_addr >> 32);
-    /* stream number 1, run */
-    *(volatile u32 *)(sd + 0x00) = (1u << 20) | 0x02;
-    /* Wait for the IOC interrupt-status bit (BCIS) from the last BDL
-     * entry; fall back to LPIB wrapping or timeout. Polling only for
-     * LPIB near CBL misses that window and the stream would loop. */
-    int waited = 0;
-    u32 prev_lpib = 0;
-    int dma_moved = 0;
-    while (waited < ms + 500) {
-        if (*(volatile u8 *)(sd + 0x03) & 0x04) {  /* BCIS */
-            dma_moved = 1;
-            break;
-        }
-        u32 lpib = *(volatile u32 *)(sd + 0x04);
-        if (lpib > 0)
-            dma_moved = 1;
-        if (prev_lpib > 0 && lpib < prev_lpib)
-            break;              /* wrapped: buffer finished */
-        prev_lpib = lpib;
-        stall_ms(2);
-        waited += 2;
-    }
-    u32 final_lpib = *(volatile u32 *)(sd + 0x04);
-    u32 final_sts = *(volatile u8 *)(sd + 0x03);
-    *(volatile u32 *)(sd + 0x00) = 0;           /* stop */
-    *(volatile u8 *)(sd + 0x03) = 0x1c;         /* clear status */
-    if (!dma_moved) {
-        /* Honest failure: DMA never moved, so silence is a stream/
-         * controller problem, not a codec-path problem. */
-        scopy(g_hda_log, "audio: beep DMA did not move (LPIB ");
-        fmt_num(g_hda_log, LINE_LEN, (int)final_lpib);
-        sappend(g_hda_log, " SDSTS ");
-        fmt_hex(g_hda_log, LINE_LEN, final_sts, 2);
-        sappend(g_hda_log, ")");
-        return 0;
-    }
-    return 1;
+    return hda_stream_pcm(pcm, bytes, ms) == 1;
 }
 /* --- software update + hot reload --------------------------------------
  * `update` fetches a manifest (version/url/size/sha256) from the
@@ -21437,7 +21684,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.32"
+#define MASSANGO_VERSION "1.15.35"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -21851,6 +22098,403 @@ static void do_beep(const char *arg)
     }
 }
 
+
+/* `play <url>` fetches a WAV over HTTP(S) and plays it through the
+ * HDA output; `play demo` plays a built-in arpeggio (audibility
+ * check without a network). Playback blocks; Esc/q stops it. */
+#define WAV_FILE_CAP (8 * 1024 * 1024)
+#define WAV_MAX_SECONDS 90
+static u8 g_wav_file[WAV_FILE_CAP];
+static void do_play(const char *arg)
+{
+    while (*arg == ' ')
+        arg++;
+    if (!arg[0]) {
+        print_line("usage: play <http(s)://.../file.wav> | play demo");
+        print_line("       PCM/float WAV, any rate/channels; Esc/q stops");
+        return;
+    }
+    if (seq(arg, "demo")) {
+        static const int notes[] = {
+            523, 659, 784, 1047, 784, 659, 880, 1047, 1319, 1047
+        };
+        int ok = 1;
+        for (int i = 0; i < 10 && ok; i++)
+            ok = hda_beep(notes[i], i == 9 ? 600 : 240);
+        print_line(ok ? "play: demo done"
+                      : (g_hda_log[0] ? g_hda_log
+                                      : "play: no audio output"));
+        return;
+    }
+    if (!starts(arg, "http://") && !starts(arg, "https://")) {
+        print_line("play: give an http(s) URL (files here are text-only)");
+        return;
+    }
+    print_line("play: fetching...");
+    int len = fetch_url_binary(arg, g_wav_file, WAV_FILE_CAP);
+    if (len <= 0) {
+        print_line("play: fetch failed (network/URL/over 8MB?)");
+        return;
+    }
+    wav_info w;
+    int err = wav_parse(g_wav_file, len, &w);
+    if (err) {
+        print_line(err == 1 ? "play: not a RIFF/WAVE file" :
+                   err == 2 ? "play: no fmt chunk" :
+                   err == 3 ? "play: no data chunk" :
+                   err == 4 ? "play: unsupported WAV encoding "
+                              "(PCM 8/16/24/32 or float32 only)" :
+                              "play: bad WAV fmt (channels/rate)");
+        return;
+    }
+    int src_frames = wav_frames(&w);
+    int seconds = w.rate ? src_frames / w.rate : 0;
+    char line[LINE_LEN];
+    scopy(line, "play: ");
+    fmt_num(line, LINE_LEN, w.rate);
+    sappend(line, "Hz ");
+    fmt_num(line, LINE_LEN, w.channels);
+    sappend(line, "ch ");
+    fmt_num(line, LINE_LEN, w.bits);
+    sappend(line, w.format == 3 ? "-bit float, " : "-bit PCM, ");
+    fmt_num(line, LINE_LEN, seconds);
+    sappend(line, "s");
+    if (seconds > WAV_MAX_SECONDS)
+        sappend(line, " (first 90s)");
+    sappend(line, " - Esc/q stops");
+    print_line(line);
+    if (!hda_setup_output()) {
+        print_line(g_hda_log[0] ? g_hda_log : "play: no audio output");
+        return;
+    }
+    static u8 *pcm;
+    int max_frames = 48000 * WAV_MAX_SECONDS;
+    if (!pcm) {
+        pcm = alloc_dma(max_frames * 4);
+        if (!pcm) {
+            print_line("play: out of memory for PCM buffer");
+            return;
+        }
+    }
+    int frames = wav_render_48k(g_wav_file, &w, (i16 *)pcm, max_frames,
+                                g_muted ? 0 : g_hda_volume);
+    if (frames <= 0) {
+        print_line("play: empty WAV data");
+        return;
+    }
+    g_ime_context = 0;          /* q must stay q */
+    int rc = hda_stream_pcm(pcm, frames * 4, frames / 48);
+    g_ime_context = 1;
+    if (rc == 1)
+        print_line("play: done");
+    else if (rc == 2)
+        print_line("play: stopped");
+    else
+        print_line(g_hda_log[0] ? g_hda_log : "play: DMA did not move");
+}
+
+
+/* --- Snake: first MASSANGO-native game -------------------------------
+ * Small game core (pure logic, host-tested in tools/snake_test.c)
+ * plus a keyboard-first GUI loop. This is the seed of the native
+ * game framework: grid sprites on the backbuffer, polled input,
+ * short HDA beeps, session best score. Steam itself is a Linux/
+ * Windows binary and needs a full ABI + GPU driver stack, so
+ * native games like this are the route for now. */
+#define SNAKE_W 32
+#define SNAKE_H 20
+#define SNAKE_MAX (SNAKE_W * SNAKE_H)
+enum { SNAKE_UP = 0, SNAKE_RIGHT, SNAKE_DOWN, SNAKE_LEFT };
+typedef struct {
+    short x[SNAKE_MAX];
+    short y[SNAKE_MAX];
+    int len;
+    int dir;
+    int queue[2];       /* pending turns, applied one per step */
+    int queue_len;
+    int food_x, food_y;
+    int score;
+    int alive;
+    int won;
+    u32 rng;
+} snake_game;
+static int g_snake_best;
+
+static u32 snake_rand(snake_game *g)
+{
+    u32 v = g->rng ? g->rng : 0x9e3779b9u;
+    v ^= v << 13;
+    v ^= v >> 17;
+    v ^= v << 5;
+    g->rng = v;
+    return v;
+}
+static int snake_on_body(const snake_game *g, int x, int y, int skip_tail)
+{
+    int n = g->len - (skip_tail ? 1 : 0);
+    for (int i = 0; i < n; i++)
+        if (g->x[i] == x && g->y[i] == y)
+            return 1;
+    return 0;
+}
+/* Place food on a uniformly chosen free cell; 0 when board full. */
+static int snake_place_food(snake_game *g)
+{
+    int free_cells = SNAKE_MAX - g->len;
+    if (free_cells <= 0)
+        return 0;
+    int pick = (int)(snake_rand(g) % (u32)free_cells);
+    for (int y = 0; y < SNAKE_H; y++)
+        for (int x = 0; x < SNAKE_W; x++) {
+            if (snake_on_body(g, x, y, 0))
+                continue;
+            if (pick-- == 0) {
+                g->food_x = x;
+                g->food_y = y;
+                return 1;
+            }
+        }
+    return 0;
+}
+static void snake_init(snake_game *g, u32 seed)
+{
+    g->len = 4;
+    g->dir = SNAKE_RIGHT;
+    g->queue_len = 0;
+    g->score = 0;
+    g->alive = 1;
+    g->won = 0;
+    g->rng = seed ? seed : 0x2545f491u;
+    for (int i = 0; i < g->len; i++) {
+        g->x[i] = (short)(SNAKE_W / 2 - i);
+        g->y[i] = (short)(SNAKE_H / 2);
+    }
+    snake_place_food(g);
+}
+/* Queue a turn. Reversals (against the current direction or the
+ * last queued turn) are dropped, so fast double-turns within one
+ * step cannot fold the snake back onto itself unfairly. */
+static void snake_turn(snake_game *g, int dir)
+{
+    if (dir < 0 || dir > 3 || g->queue_len >= 2)
+        return;
+    int last = g->queue_len ? g->queue[g->queue_len - 1] : g->dir;
+    if (dir == last || dir == (last + 2) % 4)
+        return;
+    g->queue[g->queue_len++] = dir;
+}
+static int snake_interval_ms(const snake_game *g)
+{
+    int ms = 170 - g->score / 10 * 6;
+    return ms < 70 ? 70 : ms;
+}
+/* Advance one step. Returns 0 moved, 1 ate, 2 died, 3 won. */
+static int snake_step(snake_game *g)
+{
+    if (!g->alive)
+        return g->won ? 3 : 2;
+    if (g->queue_len) {
+        g->dir = g->queue[0];
+        g->queue[0] = g->queue[1];
+        g->queue_len--;
+    }
+    static const int dx[4] = {0, 1, 0, -1};
+    static const int dy[4] = {-1, 0, 1, 0};
+    int nx = g->x[0] + dx[g->dir];
+    int ny = g->y[0] + dy[g->dir];
+    if (nx < 0 || ny < 0 || nx >= SNAKE_W || ny >= SNAKE_H) {
+        g->alive = 0;
+        return 2;
+    }
+    int eating = nx == g->food_x && ny == g->food_y;
+    /* The tail cell vacates this step unless we grow into it. */
+    if (snake_on_body(g, nx, ny, !eating)) {
+        g->alive = 0;
+        return 2;
+    }
+    if (eating && g->len < SNAKE_MAX)
+        g->len++;
+    for (int i = g->len - 1; i > 0; i--) {
+        g->x[i] = g->x[i - 1];
+        g->y[i] = g->y[i - 1];
+    }
+    g->x[0] = (short)nx;
+    g->y[0] = (short)ny;
+    if (!eating)
+        return 0;
+    g->score += 10;
+    if (g->len >= SNAKE_MAX || !snake_place_food(g)) {
+        g->alive = 0;
+        g->won = 1;
+        return 3;
+    }
+    return 1;
+}
+
+#define SNAKE_CELL 20
+#define SNAKE_BX 320
+#define SNAKE_BY 150
+static void snake_draw(const snake_game *g, int paused)
+{
+    mouse_hide();
+    int wx = 240, wy = 70, ww = 800, wh = 560;
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Snake");
+    char line[96];
+    scopy(line, "score ");
+    fmt_num(line, (int)sizeof(line), g->score);
+    sappend(line, "    best ");
+    fmt_num(line, (int)sizeof(line),
+            g->score > g_snake_best ? g->score : g_snake_best);
+    sappend(line, "    length ");
+    fmt_num(line, (int)sizeof(line), g->len);
+    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
+              COL_DIM, line);
+    /* board */
+    rounded_rect(SNAKE_BX - 6, SNAKE_BY - 6, SNAKE_W * SNAKE_CELL + 12,
+                 SNAKE_H * SNAKE_CELL + 12, 12, 0x0d141f);
+    for (int y = 0; y < SNAKE_H; y++)
+        for (int x = 0; x < SNAKE_W; x++)
+            if ((x + y) & 1)
+                rect(SNAKE_BX + x * SNAKE_CELL, SNAKE_BY + y * SNAKE_CELL,
+                     SNAKE_CELL, SNAKE_CELL, 0x111a26);
+    /* food */
+    circle_aa(SNAKE_BX + g->food_x * SNAKE_CELL + SNAKE_CELL / 2,
+              SNAKE_BY + g->food_y * SNAKE_CELL + SNAKE_CELL / 2,
+              7, COL_GOLD, 255);
+    circle_aa(SNAKE_BX + g->food_x * SNAKE_CELL + SNAKE_CELL / 2 - 2,
+              SNAKE_BY + g->food_y * SNAKE_CELL + SNAKE_CELL / 2 - 2,
+              2, 0xfff2cf, 255);
+    /* body, tail first so the head draws on top */
+    for (int i = g->len - 1; i >= 0; i--) {
+        int cx = SNAKE_BX + g->x[i] * SNAKE_CELL;
+        int cy = SNAKE_BY + g->y[i] * SNAKE_CELL;
+        u32 col = i == 0 ? COL_ACCENT
+                  : (i & 1) ? 0x3fae8c : 0x35967a;
+        if (!g->alive && !g->won)
+            col = i == 0 ? 0xe5484d : 0x7a4a52;
+        rounded_rect(cx + 1, cy + 1, SNAKE_CELL - 2, SNAKE_CELL - 2,
+                     6, col);
+    }
+    /* eyes, offset toward travel direction */
+    {
+        static const int ex[4] = {0, 3, 0, -3};
+        static const int ey[4] = {-3, 0, 3, 0};
+        int hx = SNAKE_BX + g->x[0] * SNAKE_CELL + SNAKE_CELL / 2;
+        int hy = SNAKE_BY + g->y[0] * SNAKE_CELL + SNAKE_CELL / 2;
+        int px = ey[g->dir] ? 4 : 0, py = ex[g->dir] ? 4 : 0;
+        circle_aa(hx + ex[g->dir] - px, hy + ey[g->dir] - py, 2,
+                  0x0d141f, 255);
+        circle_aa(hx + ex[g->dir] + px, hy + ey[g->dir] + py, 2,
+                  0x0d141f, 255);
+    }
+    const char *foot = "Arrows / WASD / hjkl move    P pause    "
+                       "R restart    Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2, wy + wh - 36,
+              1, 0, COL_FAINT, foot);
+    if (paused || !g->alive) {
+        const char *big = paused ? "Paused"
+                          : g->won ? "You win!" : "Game over";
+        const char *sub = paused ? "P or Space to resume"
+                          : "Enter / R to play again, Esc to quit";
+        int bw = 420, bh = 130;
+        int bx = wx + (ww - bw) / 2, by = wy + (wh - bh) / 2;
+        rounded_rect(bx, by, bw, bh, 18, 0x141e2c);
+        rounded_frame_alpha(bx, by, bw, bh, 18, COL_ACCENT, 160);
+        draw_text(bx + bw / 2 - text_width(2, 0, big) / 2, by + 28,
+                  2, 0, COL_TEXT, big);
+        draw_text(bx + bw / 2 - text_width(1, 0, sub) / 2, by + 82,
+                  1, 0, COL_DIM, sub);
+    }
+    mouse_show();
+    present();
+}
+
+static void run_snake(void)
+{
+    if (!g_graphics) {
+        print_line("snake: needs the graphical desktop");
+        return;
+    }
+    static snake_game g;
+    snake_init(&g, (u32)read_tsc() ^ (u32)(read_tsc() >> 32));
+    int paused = 0;
+    snake_draw(&g, paused);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    u64 next_step = read_tsc();
+    for (;;) {
+        g_ime_context = 0;      /* WASD must stay WASD */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (ch >= 'A' && ch <= 'Z')
+                ch = (u16)(ch - 'A' + 'a');
+            if (key.scan_code == 0x17 || ch == 'q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            else if (key.scan_code == 1 || ch == 'w' || ch == 'k')
+                snake_turn(&g, SNAKE_UP);
+            else if (key.scan_code == 2 || ch == 's' || ch == 'j')
+                snake_turn(&g, SNAKE_DOWN);
+            else if (key.scan_code == 3 || ch == 'd' || ch == 'l')
+                snake_turn(&g, SNAKE_RIGHT);
+            else if (key.scan_code == 4 || ch == 'a' || ch == 'h')
+                snake_turn(&g, SNAKE_LEFT);
+            else if (ch == 'p' || ch == ' ') {
+                if (g.alive) {
+                    paused = !paused;
+                    snake_draw(&g, paused);
+                }
+            } else if (ch == 'r' || ch == '\r' || ch == '\n') {
+                if (ch == 'r' || !g.alive) {
+                    snake_init(&g, (u32)read_tsc() ^
+                                   (u32)(read_tsc() >> 32));
+                    paused = 0;
+                    next_step = read_tsc();
+                    snake_draw(&g, paused);
+                }
+            }
+        }
+        if (!paused && g.alive) {
+            u64 now = read_tsc();
+            u64 step_ticks = g_tsc_per_ms
+                                 ? g_tsc_per_ms *
+                                       (u64)snake_interval_ms(&g)
+                                 : 0;
+            if (!step_ticks || now >= next_step) {
+                int ev = snake_step(&g);
+                if (g.score > g_snake_best)
+                    g_snake_best = g.score;
+                snake_draw(&g, paused);
+                if (ev == 1)
+                    hda_beep(880, 50);
+                else if (ev == 2)
+                    hda_beep(196, 220);
+                else if (ev == 3)
+                    hda_beep(1318, 220);
+                next_step = read_tsc() + step_ticks;
+                if (!step_ticks)
+                    stall_ms((u64)snake_interval_ms(&g));
+            }
+        }
+        stall_ms(4);
+    }
+    char line[96];
+    scopy(line, "snake: score ");
+    fmt_num(line, (int)sizeof(line), g.score);
+    sappend(line, "  best ");
+    fmt_num(line, (int)sizeof(line), g_snake_best);
+    print_line(line);
+    redraw_shell_full();
+}
+
 static void run_explorer(void);
 static void switch_workspace(int target);
 static void open_terminal(void);
@@ -21994,7 +22638,8 @@ static void execute(const char *cmdline)
         print_line("       browser chrome mouse");
         print_line("misc:  neofetch pacman df free ps dmesg man which sudo date history reboot poweroff");
         print_line("apps:  terminal explorer launcher settings lock battery theme calc uptime sync version");
-        print_line("audio: audio / audio vol 0..100 / beep [freq] [ms]");
+        print_line("games: snake  (arrows/WASD/hjkl, P pause, R restart, Esc quit)");
+        print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
         print_line("kbd: JIS layout; hankaku/zenkaku toggles romaji->hiragana (EN/あ in tray).");
@@ -22021,7 +22666,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.32 x86_64 uefi");
+        print_line("MASSANGO 1.15.35 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -22419,6 +23064,8 @@ static void execute(const char *cmdline)
         scopy(line, "theme: ");
         sappend(line, theme_name(g_theme));
         print_line(line);
+    } else if (seq(cmd, "snake")) {
+        run_snake();
     } else if (seq(cmd, "calc")) {
         do_calc(arg);
     } else if (seq(cmd, "uptime")) {
@@ -22451,6 +23098,8 @@ static void execute(const char *cmdline)
         do_audio(arg);
     } else if (seq(cmd, "beep")) {
         do_beep(arg);
+    } else if (seq(cmd, "play")) {
+        do_play(arg);
     } else if (seq(cmd, "gpu")) {
         int found = 0;
         for (int bus = 0; bus < 256 && !found; bus++)
@@ -22493,7 +23142,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.32 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.35 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -24948,6 +25597,7 @@ static const launcher_app g_launcher_all[] = {
     {"Settings", "System settings", "settings", 5, 0x2a3648, 0},
     {"nano", "Edit notes.txt", "nano notes.txt", 6, 0x2c3a2a, 1},
     {"Calc", "Calculator", "calc", 7, 0x2a3648, 1},
+    {"Snake", "Native game", "snake", 16, 0x173a2a, 0},
     {"Neofetch", "System info", "neofetch", 8, 0x173a36, 1},
     {"Help", "Command list", "help", 8, 0x2a3648, 1},
     {"IP address", "Network status", "ip", 9, 0x173a36, 1},
@@ -26517,7 +27167,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.32 - Powered by MASSANGO - built from scratch");
+                            "v1.15.35 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -28149,7 +28799,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.32  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.35  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
