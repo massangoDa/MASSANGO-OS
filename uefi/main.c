@@ -466,7 +466,13 @@ static void present(void)
     }
     g_dirty_x0 = g_dirty_y0 = g_dirty_x1 = g_dirty_y1 = 0;
 }
-static int g_scale256 = 256;    /* design 1280x720 -> framebuffer scale */
+static int g_scale256 = 256;    /* design -> framebuffer scale */
+/* Logical design size. Display scale changes this (150% -> 853x480,
+ * 50% -> 2560x1440) instead of zooming a fixed 1280x720 canvas, so
+ * the top bar and taskbar always anchor to the screen edges and
+ * scale together with the app area instead of being cropped off. */
+static int g_design_w = 1280;
+static int g_design_h = 720;
 static int g_xoff, g_yoff;
 static int g_workspace = 0;
 /* Per-workspace app assignment: an app opened on workspace 1 stays
@@ -643,8 +649,8 @@ static void apply_layout(void)
         if (g_split_permille > 780) g_split_permille = 780;
         g_win_x = 16;
         g_win_y = 54;
-        g_win_w = 1248 * g_split_permille / 1000;
-        g_win_h = 600;
+        g_win_w = (g_design_w - 32) * g_split_permille / 1000;
+        g_win_h = g_design_h - 120;
     }
 }
 static int g_dock_active = -1;
@@ -1724,8 +1730,8 @@ static void draw_topbar(const char *right)
     /* Solid bar. The old floating translucent pill + offset shadow
      * read as a misaligned blur band; flat and opaque is cleaner and
      * cheaper to repaint. */
-    rect(0, 0, 1280, 42, 0x111927);
-    rect(0, 42, 1280, 1, 0x27344a);
+    rect(0, 0, g_design_w, 42, 0x111927);
+    rect(0, 42, g_design_w, 1, 0x27344a);
     for (int i = 0; i < 5; i++) {
         int x = 16 + i * 44;
         if (i == g_workspace)
@@ -1741,15 +1747,15 @@ static void draw_topbar(const char *right)
         if (occupied && i != g_workspace)
             circle_aa(x + 17, 29, 2, COL_ACCENT, 255);
     }
-    draw_text(640 - text_width(1, 4, "MASSANGO") / 2, 13, 1, 4, COL_TEXT, "MASSANGO");
+    draw_text(g_design_w / 2 - text_width(1, 4, "MASSANGO") / 2, 13, 1, 4, COL_TEXT, "MASSANGO");
     int right_w = text_width(1, 0, right);
-    draw_text(1280 - 24 - right_w, 13, 1, 0, COL_DIM, right);
+    draw_text(g_design_w - 24 - right_w, 13, 1, 0, COL_DIM, right);
     if (g_fps_counter) {
         char fps[24];
         fps[0] = 0;
         fmt_num(fps, sizeof(fps), g_fps_measured);
         append_bounded(fps, sizeof(fps), " FPS");
-        draw_text(1280 - 40 - right_w - text_width(1, 0, fps), 13, 1, 0,
+        draw_text(g_design_w - 40 - right_w - text_width(1, 0, fps), 13, 1, 0,
                   COL_ACCENT, fps);
     }
 }
@@ -1800,9 +1806,17 @@ static int window_control_at(int wx, int wy, int ww, int dx, int dy)
 static void copy_bounded(char *dst, int cap, const char *src);
 /* Windows 11-style taskbar: widgets left, centered Start/search/apps,
  * system tray + clock right. */
-#define TASKBAR_Y 672
 #define TASKBAR_H 48
-#define TASKBAR_CENTER_X 432
+#define TASKBAR_Y (g_design_h - TASKBAR_H)
+/* Centered group: Start(48) + Search(128, hidden when narrow) + 5 apps.
+ * Draw and hit tests share these so they cannot drift apart. */
+static int taskbar_search_shown(void) { return g_design_w >= 1100; }
+static int taskbar_center_x(void)
+{
+    int group = 48 + (taskbar_search_shown() ? 128 : 0) + 5 * 48;
+    int x = (g_design_w - group) / 2;
+    return x < 8 ? 8 : x;
+}
 static void draw_taskbar_icon(int x, int kind, int active)
 {
     int y = TASKBAR_Y + 4;
@@ -1834,8 +1848,8 @@ static void draw_dock(void)
     /* Solid Windows-11-style taskbar: full width, opaque, no blur,
      * no shadow. Repainting it is a flat fill, so the clock tick and
      * hover states stay snappy. */
-    rect(0, TASKBAR_Y, 1280, TASKBAR_H, 0x111927);
-    rect(0, TASKBAR_Y, 1280, 1, 0x27344a);
+    rect(0, TASKBAR_Y, g_design_w, TASKBAR_H, 0x111927);
+    rect(0, TASKBAR_Y, g_design_w, 1, 0x27344a);
     /* left widgets */
     draw_text(16, TASKBAR_Y + 7, 1, 0, COL_GOLD, "MASSANGO");
     efi_time now;
@@ -1853,15 +1867,17 @@ static void draw_dock(void)
     }
     draw_text(16, TASKBAR_Y + 26, 1, 0, COL_DIM, date[0] ? date : "personal");
     /* centered group */
-    int x = TASKBAR_CENTER_X;
+    int x = taskbar_center_x();
     draw_taskbar_icon(x, 0, g_dock_active == 0);
     x += 48;
-    /* search pill */
+    /* search pill (hidden at large display scales / narrow design) */
+    if (taskbar_search_shown()) {
     rounded_rect(x, TASKBAR_Y + 8, 120, 33, 16, 0x1e2a3c);
     ring_aa(x + 20, TASKBAR_Y + 23, 6, 2, COL_DIM, 255);
     rounded_rect(x + 24, TASKBAR_Y + 28, 7, 3, 2, COL_DIM);
     draw_text(x + 38, TASKBAR_Y + 16, 1, 0, COL_DIM, "Search");
     x += 128;
+    }
     for (int i = 0; i < 5; i++) {
         draw_taskbar_icon(x, i + 1, g_dock_active == i + 1);
         int running = 0;
@@ -1876,7 +1892,7 @@ static void draw_dock(void)
     }
     /* input language indicator: EN / あ + pending romaji */
     {
-        int ix = 940;
+        int ix = g_design_w - 340;
         rounded_rect(ix, TASKBAR_Y + 10, 78, 28, 14,
                      g_ime_ja ? 0x27344a : 0x1e2a3c);
         if (g_ime_ja) {
@@ -1893,7 +1909,7 @@ static void draw_dock(void)
         }
     }
     /* system tray */
-    int tx = 1280 - 248;
+    int tx = g_design_w - 248;
     draw_text(tx, TASKBAR_Y + 16, 1, 0, COL_DIM, "^");
     /* network: signal bars, accent only when we actually have an IP */
     for (int i = 0; i < 4; i++) {
@@ -1978,9 +1994,9 @@ static void draw_dock(void)
         clock[4] = (char)('0' + now.minute % 10);
         clock[5] = 0;
     }
-    draw_text(1280 - 72, TASKBAR_Y + 6, 1, 0, COL_TEXT,
+    draw_text(g_design_w - 72, TASKBAR_Y + 6, 1, 0, COL_TEXT,
               clock[0] ? clock : "--:--");
-    draw_text(1280 - 72, TASKBAR_Y + 26, 1, 0, COL_DIM, date);
+    draw_text(g_design_w - 72, TASKBAR_Y + 26, 1, 0, COL_DIM, date);
 }
 
 static void draw_splash(void)
@@ -3416,9 +3432,9 @@ static void draw_desktop_icons(void)
         draw_text(x + 38 - text_width(1, 0, labels[i]) / 2, y + 84, 1, 0,
                   COL_TEXT, labels[i]);
     }
-    draw_text(640 - text_width(2, 2, "MASSANGO") / 2, 300, 2, 2,
+    draw_text(g_design_w / 2 - text_width(2, 2, "MASSANGO") / 2, 300, 2, 2,
               COL_TEXT, "MASSANGO");
-    draw_text(640 - text_width(1, 0, "Win+Q shell   Win+E explorer   Win launcher   Win+L lock") / 2,
+    draw_text(g_design_w / 2 - text_width(1, 0, "Win+Q shell   Win+E explorer   Win launcher   Win+L lock") / 2,
               348, 1, 0, COL_DIM, "Win+Q shell   Win+E explorer   Win launcher   Win+L lock");
 }
 static void draw_shell_static(void)
@@ -3446,8 +3462,8 @@ static void draw_shell_static(void)
                 "kitty - fish  (MASSANGO shell)", 1, 1);
     if (g_tiling) {
         int sx2 = g_win_x + g_win_w + 8;
-        int sw2 = 1280 - 16 - sx2;
-        draw_window(sx2, 54, sw2, 600, "status", 0, 0);
+        int sw2 = g_design_w - 16 - sx2;
+        draw_window(sx2, 54, sw2, g_design_h - 120, "status", 0, 0);
         char line[64];
         int ly = 110;
         const char *items[5] = {"AT-X Splitter", "SotoMi", "MASSANGO OS",
@@ -5474,7 +5490,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.38)\r\n"
+                   "MASSANGO-Browser/1.15.39)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -21785,7 +21801,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.38"
+#define MASSANGO_VERSION "1.15.39"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -23209,7 +23225,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.38 x86_64 uefi");
+        print_line("MASSANGO 1.15.39 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -23687,7 +23703,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.38 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.39 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -24362,7 +24378,7 @@ static void mouse_click(int dx, int dy)
 
     /* Windows 11-style taskbar. */
     if (dy >= TASKBAR_Y && dy < TASKBAR_Y + TASKBAR_H) {
-        int x = TASKBAR_CENTER_X;
+        int x = taskbar_center_x();
         if (dx >= x && dx < x + 40) {           /* Start */
             g_dock_active = 0;
             redraw_dock();
@@ -24370,11 +24386,13 @@ static void mouse_click(int dx, int dy)
             return;
         }
         x += 48;
-        if (dx >= x && dx < x + 120) {          /* Search */
-            run_command_from_mouse("launcher");
-            return;
+        if (taskbar_search_shown()) {
+            if (dx >= x && dx < x + 120) {      /* Search */
+                run_command_from_mouse("launcher");
+                return;
+            }
+            x += 128;
         }
-        x += 128;
         const char *commands[5] = {"launcher", "terminal", "explorer",
                                    "browser example.com", "settings"};
         for (int i = 0; i < 5; i++) {
@@ -24386,11 +24404,11 @@ static void mouse_click(int dx, int dy)
             }
             x += 48;
         }
-        if (dx >= 1280 - 90) {                  /* clock -> calendar */
+        if (dx >= g_design_w - 90) {            /* clock -> calendar */
             open_popup(1, 0, 0);
             return;
         }
-        if (dx >= 1280 - 258) {                 /* tray -> quick settings */
+        if (dx >= g_design_w - 258) {           /* tray -> quick settings */
             open_popup(2, 0, 0);
             return;
         }
@@ -24446,7 +24464,7 @@ static void mouse_click(int dx, int dy)
                 g_tiling = 0;
                 g_win_max = 1;
                 g_win_x = 16; g_win_y = 54;
-                g_win_w = 1248; g_win_h = 600;
+                g_win_w = g_design_w - 32; g_win_h = g_design_h - 120;
             }
             redraw_shell_full();
             return;
@@ -24589,21 +24607,23 @@ static int taskbar_region_at(int dx, int dy)
     if (dy < TASKBAR_Y || dy >= TASKBAR_Y + TASKBAR_H)
         return -1;
     if (dx < 200) return 11;
-    int x = TASKBAR_CENTER_X;
+    int x = taskbar_center_x();
     if (dx >= x && dx < x + 40) return 0;
     x += 48;
-    if (dx >= x && dx < x + 120) return 1;
-    x += 128;
+    if (taskbar_search_shown()) {
+        if (dx >= x && dx < x + 120) return 1;
+        x += 128;
+    }
     for (int i = 0; i < 5; i++) {
         if (dx >= x && dx < x + 40)
             return 2 + i;
         x += 48;
     }
-    int tx = 1280 - 248;
+    int tx = g_design_w - 248;
     if (dx >= tx + 16 && dx < tx + 52) return 7;
     if (dx >= tx + 52 && dx < tx + 86) return 8;
     if (dx >= tx + 86 && dx < tx + 160) return 9;
-    if (dx >= 1280 - 90) return 10;
+    if (dx >= g_design_w - 90) return 10;
     return -1;
 }
 static u32 g_tooltip_save[1024 * 192];
@@ -24798,8 +24818,8 @@ static int shell_drag_press(int super, int dx, int dy, int app_open)
             g_win_y = dy - off_y;
             if (g_win_x < 0) g_win_x = 0;
             if (g_win_y < 40) g_win_y = 40;
-            if (g_win_x + g_win_w > 1280) g_win_x = 1280 - g_win_w;
-            if (g_win_y + g_win_h > 672) g_win_y = 672 - g_win_h;
+            if (g_win_x + g_win_w > g_design_w) g_win_x = g_design_w - g_win_w;
+            if (g_win_y + g_win_h > TASKBAR_Y) g_win_y = TASKBAR_Y - g_win_h;
             g_win_max = 0;
             g_tiling = 0;
             layout_changed = 1;
@@ -25029,7 +25049,7 @@ static void mouse_poll(void)
             int changed = 0;
             if (g_tiling) {
                 int split = g_drag_start_split +
-                            (dx - g_drag_start_x) * 1000 / 1248;
+                            (dx - g_drag_start_x) * 1000 / (g_design_w - 32);
                 if (split < 340) split = 340;
                 if (split > 780) split = 780;
                 if (split != g_split_permille) {
@@ -25167,8 +25187,8 @@ static void mouse_poll(void)
             int ny = dy - g_drag_off_y;
             if (nx < 0) nx = 0;
             if (ny < 40) ny = 40;
-            if (nx + g_win_w > 1280) nx = 1280 - g_win_w;
-            if (ny + g_win_h > 672) ny = 672 - g_win_h;
+            if (nx + g_win_w > g_design_w) nx = g_design_w - g_win_w;
+            if (ny + g_win_h > TASKBAR_Y) ny = TASKBAR_Y - g_win_h;
             if (nx != g_win_x || ny != g_win_y) {
                 g_win_x = nx;
                 g_win_y = ny;
@@ -26229,10 +26249,12 @@ static int g_launcher_power;
 static char g_launcher_query[32];
 static int g_launcher_results[LAUNCHER_ALL];
 static int g_launcher_result_count;
-#define LAUNCHER_X 320
-#define LAUNCHER_Y 104
-#define LAUNCHER_W 640
-#define LAUNCHER_H 512
+/* Centered in the logical desktop so it stays on-screen at any
+ * display scale (at 100% this is the old 320,104,640x512). */
+#define LAUNCHER_W (g_design_w - 16 < 640 ? g_design_w - 16 : 640)
+#define LAUNCHER_H (g_design_h - 110 < 512 ? g_design_h - 110 : 512)
+#define LAUNCHER_X ((g_design_w - LAUNCHER_W) / 2)
+#define LAUNCHER_Y ((g_design_h - LAUNCHER_H) / 2)
 static int launcher_contains(const char *hay, const char *needle)
 {
     if (!needle[0])
@@ -26472,8 +26494,9 @@ static void run_launcher(void)
             int cx = g_ui_click_x, cy = g_ui_click_y;
             g_ui_click_pending = 0;
             if (cy >= TASKBAR_Y) {
-                if (!(cx >= TASKBAR_CENTER_X &&
-                      cx < TASKBAR_CENTER_X + 168)) {
+                if (!(cx >= taskbar_center_x() &&
+                      cx < taskbar_center_x() + 48 +
+                               (taskbar_search_shown() ? 128 : 0))) {
                     g_pending_click = 1;
                     g_pending_click_x = cx;
                     g_pending_click_y = cy;
@@ -26684,9 +26707,16 @@ static int explorer_entries(int *out, int cap)
 static void explorer_geom(void)
 {
     if (g_explorer_max) {
-        g_exp_x = 16; g_exp_y = 54; g_exp_w = 1248; g_exp_h = 600;
+        g_exp_x = 16; g_exp_y = 54;
+        g_exp_w = g_design_w - 32; g_exp_h = g_design_h - 120;
     } else {
         g_exp_x = 140; g_exp_y = 70; g_exp_w = 1000; g_exp_h = 560;
+        if (g_exp_x + g_exp_w > g_design_w - 8) {
+            g_exp_x = 16; g_exp_w = g_design_w - 32;
+        }
+        if (g_exp_y + g_exp_h > TASKBAR_Y - 8) {
+            g_exp_y = 54; g_exp_h = g_design_h - 120;
+        }
     }
 }
 static int explorer_cols(void)
@@ -27349,9 +27379,11 @@ static void compute_display_scale(void);
 static void settings_geom(int *x, int *y, int *w, int *h)
 {
     if (g_settings_max) {
-        *x = 16; *y = 54; *w = 1248; *h = 600;
+        *x = 16; *y = 54; *w = g_design_w - 32; *h = g_design_h - 120;
     } else {
         *x = 120; *y = 62; *w = 1040; *h = 580;
+        if (*x + *w > g_design_w - 8) { *x = 16; *w = g_design_w - 32; }
+        if (*y + *h > TASKBAR_Y - 8) { *y = 54; *h = g_design_h - 120; }
     }
 }
 static int settings_row_y(int wy, int cat, int row)
@@ -27775,7 +27807,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.38 - Powered by MASSANGO - built from scratch");
+                            "v1.15.39 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -28412,9 +28444,11 @@ static int g_link_rect_count;
 static void browser_geom(int *x, int *y, int *w, int *h)
 {
     if (g_browser_max) {
-        *x = 16; *y = 54; *w = 1248; *h = 600;
+        *x = 16; *y = 54; *w = g_design_w - 32; *h = g_design_h - 120;
     } else {
         *x = 140; *y = 70; *w = 1000; *h = 560;
+        if (*x + *w > g_design_w - 8) { *x = 16; *w = g_design_w - 32; }
+        if (*y + *h > TASKBAR_Y - 8) { *y = 54; *h = g_design_h - 120; }
     }
 }
 /* Browser geometry: tab strip, toolbar, address bar, page card. */
@@ -29609,7 +29643,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.38  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.39  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
@@ -29795,13 +29829,22 @@ static void enumerate_res_modes(void *gop)
 }
 static void compute_display_scale(void)
 {
-    int sx256 = (int)(g_fb_w * 256 / 1280);
-    int sy256 = (int)(g_fb_h * 256 / 720);
-    int base = sx256 < sy256 ? sx256 : sy256;
-    g_scale256 = base * g_ui_scale_pct / 100;
+    /* Display scale resizes the logical desktop, Windows-style:
+     * 150% -> 853x480 design units (everything, chrome included,
+     * renders 1.5x larger and still fits), 50% -> 2560x1440.
+     * The old fixed-canvas zoom cropped the top bar and taskbar
+     * off-screen above 100% and shrank them into margins below. */
+    int pct = g_ui_scale_pct;
+    if (pct < 50) pct = 50;
+    if (pct > 150) pct = 150;
+    g_design_w = 1280 * 100 / pct;
+    g_design_h = 720 * 100 / pct;
+    int sx256 = (int)(g_fb_w * 256 / (u32)g_design_w);
+    int sy256 = (int)(g_fb_h * 256 / (u32)g_design_h);
+    g_scale256 = sx256 < sy256 ? sx256 : sy256;
     if (g_scale256 < 48) g_scale256 = 48;
-    g_xoff = ((int)g_fb_w - (1280 * g_scale256) / 256) / 2;
-    g_yoff = ((int)g_fb_h - (720 * g_scale256) / 256) / 2;
+    g_xoff = ((int)g_fb_w - (g_design_w * g_scale256) / 256) / 2;
+    g_yoff = ((int)g_fb_h - (g_design_h * g_scale256) / 256) / 2;
 }
 static void apply_cursor_pref(void)
 {
