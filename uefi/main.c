@@ -1858,6 +1858,18 @@ static void draw_app_icon(int cx, int cy, int s, int kind)
                          cy + byp[i] * (s * 2 / 3) - s / 3 + 1,
                          s * 2 / 3 - 2, s * 2 / 3 - 2, 2, bcol[i]);
         rect(cx - s, cy + s - 2, s * 2, 3, 0x9fb0c0);
+    } else if (kind == 24) {            /* calendar page */
+        rounded_rect(cx - s, cy - s, s * 2, s * 2, 3, 0xe8edf2);
+        rounded_rect(cx - s, cy - s, s * 2, s * 2 / 3, 3, 0xe5484d);
+        rect(cx - s, cy - s / 3, s * 2, 2, 0xe5484d);
+        rounded_rect(cx - s / 2 - 1, cy - s - s / 4, 3, s / 2, 1,
+                     0x9fb0c0);
+        rounded_rect(cx + s / 2 - 1, cy - s - s / 4, 3, s / 2, 1,
+                     0x9fb0c0);
+        for (int i = 0; i < 6; i++)
+            circle_aa(cx - s / 2 + (i % 3) * s / 2,
+                      cy + (i / 3) * s / 2, 2,
+                      i == 4 ? 0xe5484d : 0x55636f, 255);
     } else {                            /* settings gear */
         for (int i = 0; i < 8; i++) {
             static const int dx8[8] = {0, 7, 10, 7, 0, -7, -10, -7};
@@ -3837,7 +3849,7 @@ static const char *const g_commands[] = {
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
     "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
-    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048", "paint", "monitor", "music", "blocks",
+    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048", "paint", "monitor", "music", "blocks", "calendar", "calendar",
     NULL
 };
 
@@ -3942,6 +3954,59 @@ static void do_cat(const char *arg)
         line[n] = 0;
         print_line(line);
     }
+}
+
+/* head/tail/grep line selection. Streams the content in LINE_LEN
+ * chunks (long lines split, as cat prints them) so no fixed line
+ * table can overflow: head keeps the first 10, tail the last 10
+ * (ring buffer, correct for any file length), grep the first cap
+ * matches. Returns how many lines were written to out[][LINE_LEN].
+ * The old code collected into lines_buf[32] under a count < 128
+ * guard, writing past the buffer on any file over 32 lines. */
+#define SHELL_PICK_HEAD 0
+#define SHELL_PICK_TAIL 1
+#define SHELL_PICK_GREP 2
+static int shell_pick_lines(const char *content, int mode,
+                            const char *pattern,
+                            char out[][LINE_LEN], int cap)
+{
+    char ring[10][LINE_LEN];
+    int ring_n = 0;
+    int kept = 0;
+    const char *q = content;
+    while (*q) {
+        char line[LINE_LEN];
+        int n = 0;
+        while (*q && *q != '\n' && n < LINE_LEN - 1)
+            line[n++] = *q++;
+        line[n] = 0;
+        if (*q == '\n')
+            q++;
+        if (mode == SHELL_PICK_TAIL) {
+            scopy(ring[ring_n % 10], line);
+            ring_n++;
+        } else if (mode == SHELL_PICK_HEAD) {
+            if (kept < 10 && kept < cap)
+                scopy(out[kept++], line);
+        } else {
+            int found = 0;
+            for (int j = 0; line[j] && !found; j++)
+                if (starts(line + j, pattern))
+                    found = 1;
+            if (!found && !pattern[0])
+                found = 1;
+            if (found && kept < cap)
+                scopy(out[kept++], line);
+        }
+    }
+    if (mode == SHELL_PICK_TAIL) {
+        int show = ring_n < 10 ? ring_n : 10;
+        if (show > cap)
+            show = cap;
+        for (int i = 0; i < show; i++)
+            scopy(out[kept++], ring[(ring_n - show + i) % 10]);
+    }
+    return kept;
 }
 
 static void do_date(void)
@@ -4246,6 +4311,338 @@ static int do_gpu_amd(void)
     if (found)
         print_line("note: AMD detection only; driver bring-up is staged in docs/amd-rdna4-driver.md");
     return found;
+}
+
+
+/* Intel Gen9 (UHD Graphics 630, 8086:9b41) Vulkan path, stage 1:
+ * read-only probe. Config-space decode (BARs, stolen memory, GGC)
+ * plus MMIO register reads through BAR0 (GTTMMADR: MMIO in the low
+ * 8MB, GGTT PTE window at +8MB) when firmware left memory decode
+ * on. No writes anywhere: no forcewake, no ring programming, GOP
+ * present path untouched. The dump is what stage 2 (GTT + ring
+ * submission) gets designed against, so raw values are printed
+ * alongside the decoded ones. Reference: Kaby Lake PRM Vol 5
+ * (memory views), i915 register naming. */
+static const char *intel_gpu_name(int device)
+{
+    switch (device) {
+    case 0x9b41: return "UHD Graphics 630 (Gen9)";
+    case 0x3e92: return "UHD Graphics 630 (Gen9)";
+    case 0x3e9b: return "UHD Graphics 630 (Gen9)";
+    default: return 0;
+    }
+}
+
+/* Combine a 64-bit memory BAR pair, flag bits masked off. */
+static u64 pci_bar64_base(u32 lo, u32 hi)
+{
+    return ((u64)hi << 32) | (u64)(lo & ~0xfu);
+}
+
+/* BDSM (config 0x5c): base of data stolen memory, 1MB aligned. */
+static u32 intel_bdsm_base(u32 v)
+{
+    return v & ~0xfffffu;
+}
+
+/* GGC (host bridge config 0x50): GMS bits 15:8 count 32MB units of
+ * data stolen memory; GGMS bits 7:6 select GTT stolen size
+ * 0/2/4/8MB. */
+static int intel_gms_mb(u32 ggc)
+{
+    return (int)((ggc >> 8) & 0xff) * 32;
+}
+
+static int intel_ggms_mb(u32 ggc)
+{
+    int ggms = (int)((ggc >> 6) & 3);
+    return ggms ? (1 << ggms) : 0;
+}
+
+/* Gen8+ GGTT PTE: bit 0 = present/valid, bit 1 = read/write,
+ * page physical address in bits 51:12. */
+static int intel_gtt_pte_present(u32 pte_lo)
+{
+    return (pte_lo & 1) != 0;
+}
+
+static int intel_gtt_pte_rw(u32 pte_lo)
+{
+    return (pte_lo & 2) != 0;
+}
+
+static u64 intel_gtt_pte_phys(u32 lo, u32 hi)
+{
+    return ((u64)(hi & 0xfffffu) << 32) | (u64)(lo & ~0xfffu);
+}
+
+/* RING_CTL: bit 0 = ring enable, bits 20:12 = (ring size in
+ * 4KB pages) - 1. A disabled ring reports size 0 here so the
+ * dump never invents a size firmware did not program. */
+static int intel_ring_ctl_enabled(u32 ctl)
+{
+    return (ctl & 1) != 0;
+}
+
+static int intel_ring_ctl_size_kb(u32 ctl)
+{
+    if (!intel_ring_ctl_enabled(ctl))
+        return 0;
+    return (int)(((ctl >> 12) & 0x1ff) + 1) * 4;
+}
+
+/* RING_HEAD/RING_TAIL hold a byte offset into the ring; the low
+ * 3 bits are flags/wrap state, not part of the offset. */
+static u32 intel_ring_offset(u32 v)
+{
+    return v & ~7u;
+}
+
+/* GGTT scan summary: stage 2 must not hand out GTT slots the
+ * firmware already mapped (GOP framebuffer lives there), so the
+ * probe counts present entries and where they sit. Pure logic,
+ * fed one PTE at a time; reads only, never writes a PTE. */
+typedef struct {
+    int present;
+    int first;      /* first present index, -1 = none */
+    int last;       /* last present index, -1 = none */
+    int runs;       /* contiguous present runs */
+    int prev;       /* previous entry was present */
+    u64 first_phys;
+    u64 last_phys;
+} intel_ggtt_scan;
+
+static void intel_ggtt_scan_init(intel_ggtt_scan *sc)
+{
+    sc->present = 0;
+    sc->first = -1;
+    sc->last = -1;
+    sc->runs = 0;
+    sc->prev = 0;
+    sc->first_phys = 0;
+    sc->last_phys = 0;
+}
+
+static void intel_ggtt_scan_feed(intel_ggtt_scan *sc, int idx,
+                                 u32 lo, u32 hi)
+{
+    if (!intel_gtt_pte_present(lo)) {
+        sc->prev = 0;
+        return;
+    }
+    if (!sc->prev)
+        sc->runs++;
+    sc->prev = 1;
+    sc->present++;
+    if (sc->first < 0) {
+        sc->first = idx;
+        sc->first_phys = intel_gtt_pte_phys(lo, hi);
+    }
+    sc->last = idx;
+    sc->last_phys = intel_gtt_pte_phys(lo, hi);
+}
+
+static void gpu_line_hex64(char *line, const char *label, u64 v)
+{
+    scopy(line, label);
+    fmt_hex(line, LINE_LEN, (int)(v >> 32), 8);
+    sappend(line, "_");
+    fmt_hex(line, LINE_LEN, (int)v, 8);
+}
+
+/* Print the first Intel display device in detail; returns 1 if
+ * found. Read-only (see stage-1 note above). */
+static int do_gpu_intel(void)
+{
+    for (int bus = 0; bus < 256; bus++)
+        for (int dev = 0; dev < 32; dev++)
+            for (int fn = 0; fn < 8; fn++) {
+                u32 id = pci_read32(bus, dev, fn, 0);
+                if ((id & 0xffff) != 0x8086)
+                    continue;
+                u32 cls = pci_read32(bus, dev, fn, 8);
+                if ((cls >> 16) != 0x0300)
+                    continue;
+                int device = (id >> 16) & 0xffff;
+                char line[LINE_LEN];
+                scopy(line, "gpu: Intel ");
+                fmt_hex(line, LINE_LEN, device, 4);
+                sappend(line, " rev ");
+                fmt_hex(line, LINE_LEN, (int)(cls & 0xff), 2);
+                sappend(line, " at ");
+                fmt_hex(line, LINE_LEN, bus, 2);
+                sappend(line, ":");
+                fmt_hex(line, LINE_LEN, dev, 2);
+                sappend(line, ".");
+                fmt_num(line, LINE_LEN, fn);
+                const char *name = intel_gpu_name(device);
+                if (name) {
+                    sappend(line, " ");
+                    sappend(line, name);
+                }
+                print_line(line);
+                u32 cmd = pci_read32(bus, dev, fn, 4);
+                u32 sub = pci_read32(bus, dev, fn, 0x2c);
+                scopy(line, "gpu: subsystem ");
+                fmt_hex(line, LINE_LEN, (int)(sub & 0xffff), 4);
+                sappend(line, ":");
+                fmt_hex(line, LINE_LEN, (int)(sub >> 16), 4);
+                sappend(line, " cmd/status ");
+                fmt_hex(line, LINE_LEN, (int)cmd, 8);
+                sappend(line, (cmd & 1) ? " io" : "");
+                sappend(line, (cmd & 2) ? " mem" : "");
+                sappend(line, (cmd & 4) ? " busmaster" : "");
+                print_line(line);
+                u64 bar0 = 0, bar2 = 0;
+                int bar_high = 0;
+                for (int bar = 0; bar < 6; bar++) {
+                    u32 v = pci_read32(bus, dev, fn, 0x10 + bar * 4);
+                    scopy(line, "gpu: BAR");
+                    fmt_num(line, LINE_LEN, bar);
+                    sappend(line, " ");
+                    fmt_hex(line, LINE_LEN, (int)v, 8);
+                    sappend(line, " ");
+                    sappend(line, bar_high ? "(high dword)"
+                                           : pci_bar_kind(v));
+                    if (bar == 0 && pci_bar_is_mem64(v))
+                        sappend(line, " GTTMMADR");
+                    if (bar == 2 && pci_bar_is_mem64(v))
+                        sappend(line, " GMADR aperture");
+                    print_line(line);
+                    bar_high = !bar_high && pci_bar_is_mem64(v);
+                }
+                bar0 = pci_bar64_base(pci_read32(bus, dev, fn, 0x10),
+                                      pci_read32(bus, dev, fn, 0x14));
+                bar2 = pci_bar64_base(pci_read32(bus, dev, fn, 0x18),
+                                      pci_read32(bus, dev, fn, 0x1c));
+                gpu_line_hex64(line, "gpu: GTTMMADR base ", bar0);
+                sappend(line, " aperture base ");
+                fmt_hex(line, LINE_LEN, (int)(bar2 >> 32), 8);
+                sappend(line, "_");
+                fmt_hex(line, LINE_LEN, (int)bar2, 8);
+                print_line(line);
+                u32 bdsm = pci_read32(bus, dev, fn, 0x5c);
+                scopy(line, "gpu: BDSM ");
+                fmt_hex(line, LINE_LEN, (int)bdsm, 8);
+                sappend(line, " stolen base ");
+                fmt_hex(line, LINE_LEN, (int)intel_bdsm_base(bdsm), 8);
+                print_line(line);
+                if (bus == 0) {
+                    u32 ggc = pci_read32(0, 0, 0, 0x50);
+                    scopy(line, "gpu: GGC ");
+                    fmt_hex(line, LINE_LEN, (int)ggc, 8);
+                    sappend(line, " data stolen ");
+                    fmt_num(line, LINE_LEN, intel_gms_mb(ggc));
+                    sappend(line, "MB gtt stolen ");
+                    fmt_num(line, LINE_LEN, intel_ggms_mb(ggc));
+                    sappend(line, "MB");
+                    print_line(line);
+                }
+                if (!(cmd & 2) || !bar0) {
+                    print_line("gpu: MMIO decode off; register dump skipped (stage1 read-only)");
+                    return 1;
+                }
+                volatile u32 *mmio = (volatile u32 *)(u64)bar0;
+                /* Engine ring registers: TAIL/HEAD/BASE/CTL at
+                 * engine_base+0x30..0x3c. RCS 0x2000, VCS 0x12000,
+                 * VECS 0x1a000, BCS 0x22000. */
+                static const struct { const char *n; u32 base; } eng[4] = {
+                    { "RCS ", 0x2000 }, { "VCS ", 0x12000 },
+                    { "VECS", 0x1a000 }, { "BCS ", 0x22000 },
+                };
+                for (int e = 0; e < 4; e++) {
+                    u32 tail = mmio[(eng[e].base + 0x30) / 4];
+                    u32 head = mmio[(eng[e].base + 0x34) / 4];
+                    u32 ctl = mmio[(eng[e].base + 0x3c) / 4];
+                    scopy(line, "gpu: ");
+                    sappend(line, eng[e].n);
+                    sappend(line, " tail ");
+                    fmt_hex(line, LINE_LEN, (int)tail, 8);
+                    sappend(line, " head ");
+                    fmt_hex(line, LINE_LEN, (int)head, 8);
+                    sappend(line, " base ");
+                    fmt_hex(line, LINE_LEN,
+                            (int)mmio[(eng[e].base + 0x38) / 4], 8);
+                    sappend(line, " ctl ");
+                    fmt_hex(line, LINE_LEN, (int)ctl, 8);
+                    print_line(line);
+                    scopy(line, "gpu: ");
+                    sappend(line, eng[e].n);
+                    sappend(line, intel_ring_ctl_enabled(ctl)
+                                      ? " ring on " : " ring off");
+                    fmt_num(line, LINE_LEN, intel_ring_ctl_size_kb(ctl));
+                    sappend(line, "KB head_off ");
+                    fmt_hex(line, LINE_LEN,
+                            (int)intel_ring_offset(head), 6);
+                    sappend(line, " tail_off ");
+                    fmt_hex(line, LINE_LEN,
+                            (int)intel_ring_offset(tail), 6);
+                    print_line(line);
+                }
+                scopy(line, "gpu: GDRST ");
+                fmt_hex(line, LINE_LEN, (int)mmio[0x941c / 4], 8);
+                sappend(line, " (reset status, read-only)");
+                print_line(line);
+                /* First GGTT PTEs via the +8MB window: shows what
+                 * firmware mapped (usually the GOP framebuffer). */
+                for (int i = 0; i < 4; i++) {
+                    u32 lo = mmio[(0x800000 + i * 8) / 4];
+                    u32 hi = mmio[(0x800000 + i * 8 + 4) / 4];
+                    scopy(line, "gpu: GGTT PTE[");
+                    fmt_num(line, LINE_LEN, i);
+                    sappend(line, "] ");
+                    fmt_hex(line, LINE_LEN, (int)hi, 8);
+                    sappend(line, "_");
+                    fmt_hex(line, LINE_LEN, (int)lo, 8);
+                    sappend(line, intel_gtt_pte_present(lo)
+                                      ? " present" : " empty");
+                    if (intel_gtt_pte_present(lo)) {
+                        sappend(line, intel_gtt_pte_rw(lo)
+                                          ? " rw phys " : " ro phys ");
+                        fmt_hex(line, LINE_LEN,
+                                (int)(intel_gtt_pte_phys(lo, hi) >> 32), 8);
+                        sappend(line, "_");
+                        fmt_hex(line, LINE_LEN,
+                                (int)intel_gtt_pte_phys(lo, hi), 8);
+                    }
+                    print_line(line);
+                }
+                /* Scan the first 1024 GGTT entries (4MB of GTT
+                 * address space) read-only: stage 2's allocator
+                 * needs to know which slots firmware already owns
+                 * before it ever writes a PTE of its own. */
+                {
+                    intel_ggtt_scan sc;
+                    intel_ggtt_scan_init(&sc);
+                    for (int i = 0; i < 1024; i++) {
+                        u32 lo = mmio[(0x800000 + i * 8) / 4];
+                        u32 hi = mmio[(0x800000 + i * 8 + 4) / 4];
+                        intel_ggtt_scan_feed(&sc, i, lo, hi);
+                    }
+                    scopy(line, "gpu: GGTT[0..1023] present ");
+                    fmt_num(line, LINE_LEN, sc.present);
+                    sappend(line, " runs ");
+                    fmt_num(line, LINE_LEN, sc.runs);
+                    sappend(line, " first ");
+                    fmt_num(line, LINE_LEN, sc.first);
+                    sappend(line, " last ");
+                    fmt_num(line, LINE_LEN, sc.last);
+                    print_line(line);
+                    if (sc.present > 0) {
+                        gpu_line_hex64(line, "gpu: GGTT first phys ",
+                                       sc.first_phys);
+                        sappend(line, " last phys ");
+                        fmt_hex(line, LINE_LEN,
+                                (int)(sc.last_phys >> 32), 8);
+                        sappend(line, "_");
+                        fmt_hex(line, LINE_LEN, (int)sc.last_phys, 8);
+                        print_line(line);
+                    }
+                }
+                print_line("note: Vulkan stage1 probe (read-only); stage2 = GTT + ring submission");
+                return 1;
+            }
+    return 0;
 }
 
 static void do_lspci(void)
@@ -5798,7 +6195,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.54)\r\n"
+                   "MASSANGO-Browser/1.15.57)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -19142,7 +19539,8 @@ typedef struct {
     py_val items[128];
     int count;
 } py_list;
-static py_list g_py_lists[32];
+#define PY_MAX_LISTS 32
+static py_list g_py_lists[PY_MAX_LISTS];
 static int g_py_list_count;
 typedef struct { char name[32]; py_val val; } py_var;
 static py_var g_py_vars[160];
@@ -19278,7 +19676,9 @@ static void py_set(const char *name, py_val val)
 }
 static int py_new_list(void)
 {
-    if (g_py_list_count >= 128)
+    /* Cap at the array size: the old >= 128 guard let the 33rd
+     * list write past g_py_lists[32]. */
+    if (g_py_list_count >= PY_MAX_LISTS)
         return 0;
     int id = g_py_list_count++;
     g_py_lists[id].count = 0;
@@ -22507,7 +22907,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.54"
+#define MASSANGO_VERSION "1.15.57"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -27184,6 +27584,481 @@ static void run_music(void)
 }
 
 
+
+/* --- Calendar: month view with per-day memos --------------------------
+ * Arrows/hjkl move the selected day (view follows across months),
+ * N/P switch month, T jumps to today, Enter/E edits the day's memo
+ * (Enter saves, Esc cancels; empty memo deletes). Memos persist in
+ * ~/calendar.txt as "YYYY-MM-DD text" lines via the mutable FS.
+ * Pure core (leap years, weekday, day/month moves, memo parse /
+ * serialize / set / delete) is host-tested in tools/calendar_test.c. */
+#define CAL_MEMO_MAX 128
+#define CAL_MEMO_LEN 48
+typedef struct {
+    int y, m, d;
+    char text[CAL_MEMO_LEN];
+} cal_memo;
+typedef struct {
+    int count;
+    cal_memo items[CAL_MEMO_MAX];
+} cal_store;
+
+static int cal_is_leap(int y)
+{
+    return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+static int cal_days_in_month(int y, int m)
+{
+    static const int mdays[12] = {31,28,31,30,31,30,
+                                  31,31,30,31,30,31};
+    if (m < 1 || m > 12)
+        return 30;
+    return mdays[m - 1] + (m == 2 && cal_is_leap(y) ? 1 : 0);
+}
+static int cal_valid_date(int y, int m, int d)
+{
+    return y >= 1970 && y <= 2100 && m >= 1 && m <= 12 &&
+           d >= 1 && d <= cal_days_in_month(y, m);
+}
+/* Weekday 0=Sunday..6=Saturday; 2000-01-01 was a Saturday. */
+static int cal_weekday(int y, int m, int d)
+{
+    long total = 0;
+    if (y >= 2000) {
+        for (int yy = 2000; yy < y; yy++)
+            total += cal_is_leap(yy) ? 366 : 365;
+    } else {
+        for (int yy = y; yy < 2000; yy++)
+            total -= cal_is_leap(yy) ? 366 : 365;
+    }
+    for (int mm = 1; mm < m; mm++)
+        total += cal_days_in_month(y, mm);
+    total += d - 1;
+    int wd = (int)((6 + total) % 7);
+    return wd < 0 ? wd + 7 : wd;
+}
+/* Move a date by delta days (any sign), normalizing month/year. */
+static void cal_move_day(int *y, int *m, int *d, int delta)
+{
+    *d += delta;
+    while (*d > cal_days_in_month(*y, *m)) {
+        *d -= cal_days_in_month(*y, *m);
+        if (++*m > 12) { *m = 1; (*y)++; }
+    }
+    while (*d < 1) {
+        if (--*m < 1) { *m = 12; (*y)--; }
+        *d += cal_days_in_month(*y, *m);
+    }
+    if (*y < 1970) { *y = 1970; *m = 1; *d = 1; }
+    if (*y > 2100) { *y = 2100; *m = 12; *d = 31; }
+}
+/* Shift year/month by delta months; day clamps to the month length. */
+static void cal_add_months(int *y, int *m, int *d, int delta)
+{
+    int idx = (*y * 12 + (*m - 1)) + delta;
+    *y = idx / 12;
+    *m = idx % 12 + 1;
+    if (*y < 1970) { *y = 1970; *m = 1; }
+    if (*y > 2100) { *y = 2100; *m = 12; }
+    int dim = cal_days_in_month(*y, *m);
+    if (*d > dim)
+        *d = dim;
+    if (*d < 1)
+        *d = 1;
+}
+static const char *cal_month_name(int m)
+{
+    static const char *names[12] = {
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November",
+        "December"
+    };
+    return (m >= 1 && m <= 12) ? names[m - 1] : "?";
+}
+static int cal_date_cmp(int y1, int m1, int d1, int y2, int m2, int d2)
+{
+    if (y1 != y2) return y1 < y2 ? -1 : 1;
+    if (m1 != m2) return m1 < m2 ? -1 : 1;
+    if (d1 != d2) return d1 < d2 ? -1 : 1;
+    return 0;
+}
+static const char *cal_get(const cal_store *st, int y, int m, int d)
+{
+    for (int i = 0; i < st->count; i++)
+        if (st->items[i].y == y && st->items[i].m == m &&
+            st->items[i].d == d)
+            return st->items[i].text;
+    return 0;
+}
+/* Set/replace a memo (kept sorted by date); empty text deletes.
+ * Returns 1 when the store changed. */
+static int cal_set(cal_store *st, int y, int m, int d, const char *text)
+{
+    if (!cal_valid_date(y, m, d))
+        return 0;
+    int pos = 0;
+    while (pos < st->count &&
+           cal_date_cmp(st->items[pos].y, st->items[pos].m,
+                        st->items[pos].d, y, m, d) < 0)
+        pos++;
+    int exists = pos < st->count && st->items[pos].y == y &&
+                 st->items[pos].m == m && st->items[pos].d == d;
+    if (!text || !text[0]) {
+        if (!exists)
+            return 0;
+        for (int i = pos; i + 1 < st->count; i++)
+            st->items[i] = st->items[i + 1];
+        st->count--;
+        return 1;
+    }
+    if (!exists) {
+        if (st->count >= CAL_MEMO_MAX)
+            return 0;
+        for (int i = st->count; i > pos; i--)
+            st->items[i] = st->items[i - 1];
+        st->count++;
+        st->items[pos].y = y;
+        st->items[pos].m = m;
+        st->items[pos].d = d;
+    }
+    copy_bounded(st->items[pos].text, CAL_MEMO_LEN, text);
+    return 1;
+}
+/* Parse "YYYY-MM-DD text" lines; malformed lines are skipped. */
+static void cal_parse(cal_store *st, const char *content)
+{
+    st->count = 0;
+    if (!content)
+        return;
+    const char *p = content;
+    while (*p) {
+        const char *line = p;
+        while (*p && *p != '\n')
+            p++;
+        int len = (int)(p - line);
+        if (*p == '\n')
+            p++;
+        if (len < 12 || line[4] != '-' || line[7] != '-' ||
+            line[10] != ' ')
+            continue;
+        int ok = 1, y = 0, m = 0, d = 0;
+        for (int i = 0; i < 4; i++) {
+            if (line[i] < '0' || line[i] > '9') ok = 0;
+            else y = y * 10 + (line[i] - '0');
+        }
+        for (int i = 5; i < 7; i++) {
+            if (line[i] < '0' || line[i] > '9') ok = 0;
+            else m = m * 10 + (line[i] - '0');
+        }
+        for (int i = 8; i < 10; i++) {
+            if (line[i] < '0' || line[i] > '9') ok = 0;
+            else d = d * 10 + (line[i] - '0');
+        }
+        if (!ok || !cal_valid_date(y, m, d))
+            continue;
+        char text[CAL_MEMO_LEN];
+        int tl = len - 11;
+        if (tl > CAL_MEMO_LEN - 1)
+            tl = CAL_MEMO_LEN - 1;
+        for (int i = 0; i < tl; i++)
+            text[i] = line[11 + i] == '\r' ? 0 : line[11 + i];
+        text[tl] = 0;
+        if (text[0])
+            cal_set(st, y, m, d, text);
+    }
+}
+static void cal_fmt_date(char *buf, int cap, int y, int m, int d)
+{
+    /* YYYY-MM-DD with zero padding, appended to an empty buffer. */
+    char tmp[16];
+    int n = 0;
+    tmp[n++] = (char)('0' + (y / 1000) % 10);
+    tmp[n++] = (char)('0' + (y / 100) % 10);
+    tmp[n++] = (char)('0' + (y / 10) % 10);
+    tmp[n++] = (char)('0' + y % 10);
+    tmp[n++] = '-';
+    tmp[n++] = (char)('0' + (m / 10) % 10);
+    tmp[n++] = (char)('0' + m % 10);
+    tmp[n++] = '-';
+    tmp[n++] = (char)('0' + (d / 10) % 10);
+    tmp[n++] = (char)('0' + d % 10);
+    tmp[n] = 0;
+    copy_bounded(buf, cap, tmp);
+}
+/* Serialize the store back to "YYYY-MM-DD text" lines. */
+static void cal_serialize(const cal_store *st, char *buf, int cap)
+{
+    if (cap <= 0)
+        return;
+    buf[0] = 0;
+    for (int i = 0; i < st->count; i++) {
+        char date[16];
+        cal_fmt_date(date, sizeof(date), st->items[i].y,
+                     st->items[i].m, st->items[i].d);
+        append_bounded(buf, cap, date);
+        append_bounded(buf, cap, " ");
+        append_bounded(buf, cap, st->items[i].text);
+        append_bounded(buf, cap, "\n");
+    }
+}
+
+typedef struct {
+    int view_y, view_m;
+    int sel_y, sel_m, sel_d;
+    int today_y, today_m, today_d, have_today;
+    int editing;
+    char edit[CAL_MEMO_LEN];
+    cal_store store;
+} cal_state;
+
+static void calendar_draw(const cal_state *st)
+{
+    int ww = g_design_w - 32 < 880 ? g_design_w - 32 : 880;
+    int wh = g_design_h - 110 < 560 ? g_design_h - 110 : 560;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Calendar");
+    char title[48];
+    scopy(title, cal_month_name(st->view_m));
+    sappend(title, " ");
+    fmt_num(title, (int)sizeof(title), st->view_y);
+    draw_text(wx + ww - 28 - text_width(2, 0, title), wy + 22, 2, 0,
+              COL_ACCENT, title);
+
+    int gx = wx + 28, gw = ww - 56;
+    int cell_w = gw / 7;
+    static const char *wd[7] = {"Sun", "Mon", "Tue", "Wed",
+                                "Thu", "Fri", "Sat"};
+    for (int i = 0; i < 7; i++) {
+        u32 col = i == 0 ? 0xff9a9a : (i == 6 ? 0x7fb2e8 : COL_DIM);
+        draw_text(gx + i * cell_w + 10, wy + 66, 1, 0, col, wd[i]);
+    }
+    int top = wy + 92;
+    int grid_bottom = wy + wh - 118;
+    int cell_h = (grid_bottom - top) / 6;
+    if (cell_h < 30)
+        cell_h = 30;
+    int first_wd = cal_weekday(st->view_y, st->view_m, 1);
+    int days = cal_days_in_month(st->view_y, st->view_m);
+    for (int d = 1; d <= days; d++) {
+        int cell = first_wd + d - 1;
+        int cx = gx + (cell % 7) * cell_w;
+        int cy = top + (cell / 7) * cell_h;
+        int is_today = st->have_today && st->today_y == st->view_y &&
+                       st->today_m == st->view_m && st->today_d == d;
+        int is_sel = st->sel_y == st->view_y &&
+                     st->sel_m == st->view_m && st->sel_d == d;
+        if (is_today)
+            rounded_rect(cx + 2, cy + 2, cell_w - 4, cell_h - 4, 10,
+                         COL_ACCENT);
+        else
+            rounded_rect_alpha(cx + 2, cy + 2, cell_w - 4,
+                               cell_h - 4, 10, 0xffffff, 14);
+        if (is_sel)
+            rounded_frame_alpha(cx + 2, cy + 2, cell_w - 4,
+                                cell_h - 4, 10,
+                                is_today ? COL_TEXT : COL_ACCENT, 220);
+        char num[4];
+        num[0] = 0;
+        fmt_num(num, sizeof(num), d);
+        int wday = (first_wd + d - 1) % 7;
+        u32 ncol = is_today ? COL_BG_TOP
+                   : wday == 0 ? 0xff9a9a
+                   : wday == 6 ? 0x7fb2e8 : COL_TEXT;
+        draw_text(cx + 10, cy + 8, 1, 0, ncol, num);
+        const char *memo = cal_get(&st->store, st->view_y,
+                                   st->view_m, d);
+        if (memo) {
+            circle_aa(cx + cell_w - 14, cy + 14, 3,
+                      is_today ? COL_BG_TOP : COL_GOLD, 255);
+            if (cell_h >= 48)
+                draw_text_clipped(cx + 10, cy + cell_h - 24,
+                                  cell_w - 18,
+                                  is_today ? COL_BG_TOP : COL_DIM,
+                                  memo);
+        }
+    }
+
+    /* Selected-day memo panel. */
+    int py = grid_bottom + 12;
+    rounded_rect(wx + 28, py, ww - 56, 52, 12, 0x0d141f);
+    char date[16];
+    cal_fmt_date(date, sizeof(date), st->sel_y, st->sel_m, st->sel_d);
+    draw_text(wx + 48, py + 8, 1, 0, COL_ACCENT, date);
+    if (st->editing) {
+        char line[CAL_MEMO_LEN + 4];
+        scopy(line, st->edit);
+        sappend(line, "_");
+        draw_text_clipped(wx + 48, py + 30, ww - 96, COL_TEXT, line);
+        const char *hint = "Enter save   Esc cancel   "
+                           "(empty memo deletes)";
+        draw_text(wx + ww - 48 - text_width(1, 0, hint), py + 8, 1,
+                  0, COL_FAINT, hint);
+    } else {
+        const char *memo = cal_get(&st->store, st->sel_y, st->sel_m,
+                                   st->sel_d);
+        draw_text_clipped(wx + 48, py + 30, ww - 96,
+                          memo ? COL_TEXT : COL_FAINT,
+                          memo ? memo : "no memo - Enter to add one");
+    }
+    const char *foot = st->editing
+        ? "type memo   Backspace delete   Enter save   Esc cancel"
+        : "arrows/hjkl day   N/P month   T today   Enter memo   "
+          "Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+
+static void run_calendar(void)
+{
+    efi_time now;
+    int have_time = get_time(&now) == 0;
+    if (!g_graphics) {
+        /* Text month for the plain shell. */
+        int y = have_time ? now.year : 2026;
+        int m = have_time ? now.month : 1;
+        char line[96];
+        scopy(line, cal_month_name(m));
+        sappend(line, " ");
+        fmt_num(line, (int)sizeof(line), y);
+        print_line(line);
+        print_line("Su Mo Tu We Th Fr Sa");
+        int first_wd = cal_weekday(y, m, 1);
+        int days = cal_days_in_month(y, m);
+        line[0] = 0;
+        for (int i = 0; i < first_wd; i++)
+            sappend(line, "   ");
+        for (int d = 1; d <= days; d++) {
+            if (d < 10)
+                sappend(line, " ");
+            fmt_num(line, (int)sizeof(line), d);
+            int today = have_time && now.day == d;
+            sappend(line, today ? "*" : " ");
+            if ((first_wd + d) % 7 == 0 || d == days) {
+                print_line(line);
+                line[0] = 0;
+            }
+        }
+        return;
+    }
+    static cal_state st;
+    st.have_today = have_time;
+    st.today_y = have_time ? now.year : 2026;
+    st.today_m = have_time ? now.month : 1;
+    st.today_d = have_time ? now.day : 1;
+    st.view_y = st.sel_y = st.today_y;
+    st.view_m = st.sel_m = st.today_m;
+    st.sel_d = st.today_d;
+    st.editing = 0;
+    st.edit[0] = 0;
+    st.store.count = 0;
+    int node = fs_resolve("~/calendar.txt");
+    if (node >= 0 && !g_nodes[node].is_dir)
+        cal_parse(&st.store, g_nodes[node].content);
+    calendar_draw(&st);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* keys must stay ASCII */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (st.editing) {
+                if (key.scan_code == 0x17) {        /* Esc cancel */
+                    st.editing = 0;
+                    calendar_draw(&st);
+                } else if (ch == '\r' || ch == '\n') {
+                    if (cal_set(&st.store, st.sel_y, st.sel_m,
+                                st.sel_d, st.edit)) {
+                        static char buf[CAL_MEMO_MAX *
+                                        (CAL_MEMO_LEN + 12)];
+                        cal_serialize(&st.store, buf, sizeof(buf));
+                        if (fs_write_file("~/calendar.txt", buf))
+                            fs_save_if_changed();
+                    }
+                    st.editing = 0;
+                    calendar_draw(&st);
+                } else if (ch == 8 || ch == 127) {
+                    int len = slen(st.edit);
+                    if (len > 0) {
+                        st.edit[len - 1] = 0;
+                        calendar_draw(&st);
+                    }
+                } else if (ch >= 32 && ch < 127) {
+                    int len = slen(st.edit);
+                    if (len < CAL_MEMO_LEN - 1) {
+                        st.edit[len] = (char)ch;
+                        st.edit[len + 1] = 0;
+                        calendar_draw(&st);
+                    }
+                }
+            } else if (key.scan_code == 0x17 || ch == 'q' ||
+                       ch == 'Q' ||
+                       (key.scan_code == 14 && g_ps2_alt)) {
+                break;                  /* Esc / q / Alt+F4 */
+            } else {
+                int moved = 0;
+                if (key.scan_code == 4 || ch == 'h' || ch == 'H') {
+                    cal_move_day(&st.sel_y, &st.sel_m, &st.sel_d, -1);
+                    moved = 1;
+                } else if (key.scan_code == 3 || ch == 'l' ||
+                           ch == 'L') {
+                    cal_move_day(&st.sel_y, &st.sel_m, &st.sel_d, 1);
+                    moved = 1;
+                } else if (key.scan_code == 1 || ch == 'k' ||
+                           ch == 'K') {
+                    cal_move_day(&st.sel_y, &st.sel_m, &st.sel_d, -7);
+                    moved = 1;
+                } else if (key.scan_code == 2 || ch == 'j' ||
+                           ch == 'J') {
+                    cal_move_day(&st.sel_y, &st.sel_m, &st.sel_d, 7);
+                    moved = 1;
+                } else if (ch == 'n' || ch == 'N') {
+                    cal_add_months(&st.sel_y, &st.sel_m, &st.sel_d, 1);
+                    moved = 1;
+                } else if (ch == 'p' || ch == 'P') {
+                    cal_add_months(&st.sel_y, &st.sel_m, &st.sel_d,
+                                   -1);
+                    moved = 1;
+                } else if (ch == 't' || ch == 'T') {
+                    st.sel_y = st.today_y;
+                    st.sel_m = st.today_m;
+                    st.sel_d = st.today_d;
+                    moved = 1;
+                } else if (ch == '\r' || ch == '\n' || ch == 'e' ||
+                           ch == 'E') {
+                    const char *memo = cal_get(&st.store, st.sel_y,
+                                               st.sel_m, st.sel_d);
+                    copy_bounded(st.edit, CAL_MEMO_LEN,
+                                 memo ? memo : "");
+                    st.editing = 1;
+                    calendar_draw(&st);
+                }
+                if (moved) {
+                    st.view_y = st.sel_y;
+                    st.view_m = st.sel_m;
+                    calendar_draw(&st);
+                }
+            }
+        }
+        stall_ms(4);
+    }
+    print_line("calendar: quit");
+    redraw_shell_full();
+}
+
 static void execute(const char *cmdline)
 {
     fs_init();
@@ -27224,6 +28099,7 @@ static void execute(const char *cmdline)
         print_line("apps: monitor  (live memory/battery/network, Esc quit)");
         print_line("apps: music  (built-in tracks; Space play, N/P skip, L loop)");
         print_line("games: blocks (falling blocks; Space hard drop, C hold, P pause)");
+        print_line("apps: calendar (month view; arrows day, N/P month, Enter memo)");
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
@@ -27251,7 +28127,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.54 x86_64 uefi");
+        print_line("MASSANGO 1.15.57 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -27396,29 +28272,14 @@ static void execute(const char *cmdline)
             sappend(line, " "); sappend(line, file);
             print_line(line);
         } else {
-            /* collect lines, then print matching / first 10 / last 10 */
-            static char lines_buf[32][LINE_LEN];
-            int count = 0;
-            const char *q = g_nodes[node].content;
-            while (*q && count < 128) {
-                int n = 0;
-                while (*q && *q != '\n' && n < LINE_LEN - 1) lines_buf[count][n++] = *q++;
-                lines_buf[count][n] = 0;
-                count++;
-                if (*q == '\n') q++;
-            }
-            int from = 0, to = count;
-            if (seq(cmd, "head") && to > 10) to = 10;
-            if (seq(cmd, "tail") && count > 10) from = count - 10;
-            for (int i = from; i < to; i++) {
-                if (seq(cmd, "grep")) {
-                    int found = 0;
-                    for (int j = 0; lines_buf[i][j] && !found; j++)
-                        if (starts(lines_buf[i] + j, pattern)) found = 1;
-                    if (!found) continue;
-                }
+            static char lines_buf[128][LINE_LEN];
+            int mode = seq(cmd, "head") ? SHELL_PICK_HEAD
+                       : seq(cmd, "tail") ? SHELL_PICK_TAIL
+                                          : SHELL_PICK_GREP;
+            int count = shell_pick_lines(g_nodes[node].content, mode,
+                                         pattern, lines_buf, 128);
+            for (int i = 0; i < count; i++)
                 print_line(lines_buf[i]);
-            }
         }
     } else if (seq(cmd, "find") || seq(cmd, "tree")) {
         int root = arg[0] ? fs_resolve(arg) : g_cwd;
@@ -27691,6 +28552,8 @@ static void execute(const char *cmdline)
         run_music();
     } else if (seq(cmd, "blocks")) {
         run_blocks();
+    } else if (seq(cmd, "calendar")) {
+        run_calendar();
     } else if (seq(cmd, "uptime")) {
         char line[LINE_LEN];
         scopy(line, "up ");
@@ -27725,34 +28588,7 @@ static void execute(const char *cmdline)
         do_play(arg);
     } else if (seq(cmd, "gpu")) {
         int found = do_gpu_amd();
-        int intel_found = 0;
-        for (int bus = 0; bus < 256 && !intel_found; bus++)
-            for (int dev = 0; dev < 32 && !intel_found; dev++)
-                for (int fn = 0; fn < 8; fn++) {
-                    u32 id = pci_read32(bus, dev, fn, 0);
-                    if ((id & 0xffff) == 0x8086 &&
-                        (pci_read32(bus, dev, fn, 8) >> 16) == 0x0300) {
-                        char line[LINE_LEN];
-                        scopy(line, "gpu: Intel ");
-                        fmt_hex(line, LINE_LEN, id >> 16, 4);
-                        sappend(line, " rev ");
-                        fmt_hex(line, LINE_LEN,
-                                pci_read32(bus, dev, fn, 8) & 0xff, 2);
-                        sappend(line, " BAR0 ");
-                        fmt_hex(line, LINE_LEN,
-                                pci_read32(bus, dev, fn, 0x10), 8);
-                        print_line(line);
-                        scopy(line, "gpu: aperture BAR2 ");
-                        fmt_hex(line, LINE_LEN,
-                                pci_read32(bus, dev, fn, 0x18), 8);
-                        sappend(line, " stolen BDSM ");
-                        fmt_hex(line, LINE_LEN,
-                                pci_read32(bus, dev, fn, 0x5c), 8);
-                        print_line(line);
-                        intel_found = 1;
-                        break;
-                    }
-                }
+        int intel_found = do_gpu_intel();
         if (!found && !intel_found)
             print_line("gpu: no AMD or Intel display device found");
         char line[LINE_LEN];
@@ -27766,7 +28602,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.54 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.57 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -29457,8 +30293,10 @@ static void complete_input(void)
     char prefix[80];
     copy_bounded(prefix, sizeof(prefix), g_input + start);
 
-    static char cand[32][80];
-    static char suffix[32];
+    /* Sized to the count < 128 guards below: an empty prefix
+     * matches every command, far more than the old 32 slots. */
+    static char cand[128][80];
+    static char suffix[128];
     int count = 0;
     if (first) {
         for (int i = 0; g_commands[i] && count < 128; i++) {
@@ -30318,6 +31156,7 @@ static const launcher_app g_launcher_all[] = {
     {"Monitor", "Memory / battery / network", "monitor", 21, 0x173a2a, 0},
     {"Music", "Built-in track player", "music", 22, 0x2a2438, 0},
     {"Blocks", "Falling-block puzzle", "blocks", 23, 0x173a36, 0},
+    {"Calendar", "Month view + day memos", "calendar", 24, 0x3a2a2a, 0},
     {"Help", "Command list", "help", 8, 0x2a3648, 1},
     {"IP address", "Network status", "ip", 9, 0x173a36, 1},
     {"DHCP", "Get an IP address", "dhcp", 9, 0x173a36, 1},
@@ -30743,8 +31582,21 @@ static int g_explorer_filtering;
 static int g_explorer_renaming;
 static char g_explorer_rename_buf[32];
 static int g_explorer_menu, g_explorer_menu_x, g_explorer_menu_y;
-static int g_explorer_back[32], g_explorer_back_count;
-static int g_explorer_fwd[32], g_explorer_fwd_count;
+#define EXPLORER_HIST_MAX 32
+static int g_explorer_back[EXPLORER_HIST_MAX], g_explorer_back_count;
+static int g_explorer_fwd[EXPLORER_HIST_MAX], g_explorer_fwd_count;
+/* Push onto a back/forward stack, dropping the oldest entry when
+ * full. The old guards allowed count < 128 into 32-entry arrays,
+ * so navigating through 33+ folders wrote past the stack. */
+static void explorer_hist_push(int *stack, int *count, int node)
+{
+    if (*count >= EXPLORER_HIST_MAX) {
+        for (int i = 1; i < EXPLORER_HIST_MAX; i++)
+            stack[i - 1] = stack[i];
+        *count = EXPLORER_HIST_MAX - 1;
+    }
+    stack[(*count)++] = node;
+}
 
 static int name_contains(const char *name, const char *filter)
 {
@@ -30834,8 +31686,8 @@ static void explorer_go(int node)
 {
     if (node < 0 || node == g_explorer_dir || !g_nodes[node].is_dir)
         return;
-    if (g_explorer_back_count < 128)
-        g_explorer_back[g_explorer_back_count++] = g_explorer_dir;
+    explorer_hist_push(g_explorer_back, &g_explorer_back_count,
+                       g_explorer_dir);
     g_explorer_fwd_count = 0;
     g_explorer_dir = node;
     g_explorer_selected = 0;
@@ -31249,17 +32101,17 @@ static void run_explorer(void)
             if (cy >= wy + 84 && cy < wy + 118) {
                 if (cx >= wx + 16 && cx < wx + 56 &&
                     g_explorer_back_count > 0) {
-                    if (g_explorer_fwd_count < 128)
-                        g_explorer_fwd[g_explorer_fwd_count++] =
-                            g_explorer_dir;
+                    explorer_hist_push(g_explorer_fwd,
+                                       &g_explorer_fwd_count,
+                                       g_explorer_dir);
                     g_explorer_dir =
                         g_explorer_back[--g_explorer_back_count];
                     g_explorer_selected = 0;
                 } else if (cx >= wx + 62 && cx < wx + 102 &&
                            g_explorer_fwd_count > 0) {
-                    if (g_explorer_back_count < 128)
-                        g_explorer_back[g_explorer_back_count++] =
-                            g_explorer_dir;
+                    explorer_hist_push(g_explorer_back,
+                                       &g_explorer_back_count,
+                                       g_explorer_dir);
                     g_explorer_dir = g_explorer_fwd[--g_explorer_fwd_count];
                     g_explorer_selected = 0;
                 } else if (cx >= wx + 108 && cx < wx + 148) {
@@ -31385,13 +32237,13 @@ static void run_explorer(void)
         else if (key.unicode_char == '/')
             g_explorer_filtering = 1;
         else if (key.unicode_char == '[' && g_explorer_back_count > 0) {
-            if (g_explorer_fwd_count < 128)
-                g_explorer_fwd[g_explorer_fwd_count++] = g_explorer_dir;
+            explorer_hist_push(g_explorer_fwd, &g_explorer_fwd_count,
+                               g_explorer_dir);
             g_explorer_dir = g_explorer_back[--g_explorer_back_count];
             g_explorer_selected = 0;
         } else if (key.unicode_char == ']' && g_explorer_fwd_count > 0) {
-            if (g_explorer_back_count < 128)
-                g_explorer_back[g_explorer_back_count++] = g_explorer_dir;
+            explorer_hist_push(g_explorer_back, &g_explorer_back_count,
+                               g_explorer_dir);
             g_explorer_dir = g_explorer_fwd[--g_explorer_fwd_count];
             g_explorer_selected = 0;
         } else if ((key.scan_code == 2 || key.unicode_char == 'j') &&
@@ -31898,7 +32750,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.54 - Powered by MASSANGO - built from scratch");
+                            "v1.15.57 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -33734,7 +34586,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.54  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.57  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent

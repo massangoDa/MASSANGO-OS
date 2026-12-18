@@ -1,0 +1,115 @@
+/* Host-side shell buffer-capacity test.
+ * Build: gcc -fsanitize=address,undefined -O1 -o /tmp/shell_test tools/shell_test.c
+ * Run: /tmp/shell_test  (exit 0 = all checks pass)
+ *
+ * Regression: several 32-entry buffers were guarded by count < 128:
+ * grep/head/tail collected into lines_buf[32] (any file over 32
+ * lines wrote past it), Tab completion cand[32]/suffix[32] (an
+ * empty prefix matches every command), Explorer back/forward
+ * stacks [32] (33+ folder navigations), and py_new_list allowed
+ * 128 lists into g_py_lists[32].
+ */
+#define MASSANGO_HOST_TEST
+#include <stdio.h>
+#include <string.h>
+#include "../uefi/main.c"
+
+static int fails;
+static void check_int(const char *label, int got, int want)
+{
+    if (got != want) {
+        printf("FAIL %s: got %d want %d\n", label, got, want);
+        fails++;
+    } else {
+        printf("ok   %s\n", label);
+    }
+}
+static void check_str(const char *label, const char *got,
+                      const char *want)
+{
+    if (strcmp(got, want) != 0) {
+        printf("FAIL %s: got %s want %s\n", label, got, want);
+        fails++;
+    } else {
+        printf("ok   %s\n", label);
+    }
+}
+
+int main(void)
+{
+    static char content[8192];
+    static char out[128][LINE_LEN];
+    content[0] = 0;
+    for (int i = 1; i <= 100; i++) {
+        char tmp[32];
+        snprintf(tmp, sizeof(tmp), "line%d\n", i);
+        strcat(content, tmp);
+    }
+
+    int n = shell_pick_lines(content, SHELL_PICK_HEAD, "", out, 128);
+    check_int("head count", n, 10);
+    check_str("head first", out[0], "line1");
+    check_str("head last", out[9], "line10");
+
+    n = shell_pick_lines(content, SHELL_PICK_TAIL, "", out, 128);
+    check_int("tail count (100-line file)", n, 10);
+    check_str("tail first is line91", out[0], "line91");
+    check_str("tail last is line100", out[9], "line100");
+
+    n = shell_pick_lines(content, SHELL_PICK_GREP, "line9", out, 128);
+    check_int("grep line9 count", n, 11); /* line9, line90..line99 */
+    check_str("grep first", out[0], "line9");
+    check_str("grep last", out[10], "line99");
+
+    n = shell_pick_lines("", SHELL_PICK_TAIL, "", out, 128);
+    check_int("tail empty", n, 0);
+    n = shell_pick_lines("a\nb", SHELL_PICK_TAIL, "", out, 128);
+    check_int("tail no trailing newline", n, 2);
+    check_str("tail last chunk", out[1], "b");
+    n = shell_pick_lines("x\ny\n", SHELL_PICK_HEAD, "", out, 128);
+    check_int("head short file", n, 2);
+
+    /* Long line splits into LINE_LEN-1 chunks, as cat prints. */
+    static char big[512];
+    memset(big, 'a', 250);
+    big[250] = '\n';
+    big[251] = 0;
+    n = shell_pick_lines(big, SHELL_PICK_HEAD, "", out, 128);
+    check_int("long line chunks", n, 3);
+    check_int("chunk length", slen(out[0]), LINE_LEN - 1);
+
+    /* Grep output respects the caller's cap. */
+    n = shell_pick_lines(content, SHELL_PICK_GREP, "line", out, 5);
+    check_int("grep cap", n, 5);
+
+    /* Explorer history: pushing past capacity drops the oldest. */
+    int stack[EXPLORER_HIST_MAX];
+    int count = 0;
+    for (int i = 0; i < 100; i++)
+        explorer_hist_push(stack, &count, i);
+    check_int("explorer hist count capped", count, EXPLORER_HIST_MAX);
+    check_int("explorer hist oldest kept", stack[0], 100 - EXPLORER_HIST_MAX);
+    check_int("explorer hist newest", stack[count - 1], 99);
+
+    /* Python lists: never hand out an id past the array. */
+    g_py_list_count = 0;
+    int max_id = -1;
+    for (int i = 0; i < 64; i++) {
+        int id = py_new_list();
+        if (id > max_id)
+            max_id = id;
+    }
+    check_int("py list count capped", g_py_list_count, PY_MAX_LISTS);
+    check_int("py list max id in range", max_id, PY_MAX_LISTS - 1);
+
+    /* Tab completion on an empty prefix matches every command:
+     * that must exceed the old 32 slots and fit the new 128. */
+    int cmds = 0;
+    while (g_commands[cmds])
+        cmds++;
+    check_int("commands exceed old cand[32]", cmds > 32, 1);
+    check_int("commands fit cand[128]", cmds <= 128, 1);
+
+    printf(fails ? "SHELL TEST FAIL (%d)\n" : "SHELL TEST PASS\n", fails);
+    return fails ? 1 : 0;
+}

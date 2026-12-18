@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.54 - UEFI USB boot image
+MASSANGO OS v1.15.57 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -600,6 +600,56 @@ v1.15.54 notes:
   clear a line, try C hold and P pause. Quit and reopen and
   check the best score is still there (after a reboot too =
   FS.DAT persistence check).
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.55 notes:
+- New Calendar app (launcher / `calendar` command): full month
+  view with today highlighted, Sundays/Saturdays colored, and a
+  per-day memo. Arrows or H/J/K/L move the selected day (the view
+  follows across months), N/P switch month, T jumps to today,
+  Enter/E edits the day's memo (Enter saves, Esc cancels, an
+  empty memo deletes it). Memo days get a gold dot and a preview
+  in the cell. Memos are saved to ~/calendar.txt. In the plain
+  shell, `calendar` prints a text month instead.
+- Please test: open Calendar, check today is highlighted and the
+  weekday columns line up, add a memo to a day, quit and reopen
+  (after a reboot too = FS.DAT persistence check).
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.56 notes:
+- Vulkan path for Intel UHD Graphics 630, stage 1: the `gpu`
+  command now probes the Intel GPU in detail, read-only. It
+  prints the device/revision, subsystem, command bits, all BARs
+  (GTTMMADR / GMADR aperture bases), BDSM stolen-memory base,
+  GGC data/GTT stolen sizes, the RCS/VCS/VECS/BCS ring
+  tail/head/base/ctl registers, GDRST, and the first GGTT PTEs
+  firmware mapped. No register writes; display path unchanged.
+- Please test: run `gpu` and send a photo of the whole output.
+  That dump is what stage 2 (GTT + ring submission) is designed
+  against.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.57 notes:
+- Vulkan path for Intel UHD Graphics 630, stage 1b: the `gpu`
+  probe now also decodes what it dumps, still read-only. Each
+  engine ring line is followed by ring on/off, ring size in KB,
+  and head/tail offsets; GGTT PTEs show rw/ro and the physical
+  page; and the first 1024 GGTT entries are scanned to report
+  how many slots firmware already mapped (present count, runs,
+  first/last index and physical pages). That tells stage 2
+  which GTT slots it must not hand out. No register writes;
+  display path unchanged.
+- Please test: run `gpu` and send a photo of the whole output,
+  especially the GGTT[0..1023] summary line.
 - Still unverified on hardware: FS.DAT persistence (`storage`,
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio.
