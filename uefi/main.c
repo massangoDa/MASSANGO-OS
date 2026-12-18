@@ -1807,6 +1807,57 @@ static void draw_app_icon(int cx, int cy, int s, int kind)
             circle_aa(cx + i * s / 8, cy + i * s / 16, 2,
                       COL_TEXT, 255);
         circle_aa(cx, cy, 3, COL_GOLD, 255);
+    } else if (kind == 18) {            /* mines game */
+        rect(cx - s, cy - 2, s * 2, 4, 0x0d141f);
+        rect(cx - 2, cy - s, 4, s * 2, 0x0d141f);
+        circle_aa(cx, cy, s * 2 / 3, 0x0d141f, 255);
+        circle_aa(cx - s / 4, cy - s / 4, 3, 0xe8edf2, 255);
+        rounded_rect(cx + s / 3, cy - s, s * 2 / 3, s / 2, 2,
+                     0xe5484d);
+    } else if (kind == 19) {            /* piano keys */
+        rounded_rect(cx - s, cy - s, s * 2, s * 2, 4, 0xe8edf2);
+        for (int i = 1; i < 4; i++)
+            rect(cx - s + i * s / 2, cy - s, 1, s * 2, 0x9fb0c0);
+        for (int i = 0; i < 3; i++)
+            if (i != 1)
+                rounded_rect(cx - s + (i + 1) * s / 2 - s / 6,
+                             cy - s, s / 3, s * 6 / 5, 2, 0x11161f);
+    } else if (kind == 20) {            /* 2048 tiles */
+        static const u32 tc[4] = {0x3a4a5e, 0x2a7f8f, 0xe8c15a, 0xe5484d};
+        for (int i = 0; i < 4; i++)
+            rounded_rect(cx - s + (i % 2) * s + 1,
+                         cy - s + (i / 2) * s + 1,
+                         s - 2, s - 2, 3, tc[i]);
+    } else if (kind == 21) {            /* monitor: pulse line */
+        rounded_rect(cx - s, cy - s, s * 2, s * 2, 4, 0x0d141f);
+        static const int pxp[6] = {-10, -4, -1, 2, 5, 10};
+        static const int pyp[6] = {0, 0, -7, 7, 0, 0};
+        for (int i = 0; i < 5; i++) {
+            int x0 = cx + pxp[i] * s / 12, y0 = cy + pyp[i] * s / 12;
+            int x1 = cx + pxp[i + 1] * s / 12;
+            int y1 = cy + pyp[i + 1] * s / 12;
+            int steps = x1 - x0;
+            if (steps < 1) steps = 1;
+            for (int t = 0; t <= steps; t++)
+                circle_aa(x0 + t, y0 + (y1 - y0) * t / steps, 2,
+                          0x46c26a, 255);
+        }
+    } else if (kind == 22) {            /* music note */
+        rounded_rect(cx + s / 3, cy - s, s / 3, s * 3 / 2, 2,
+                     COL_GOLD);
+        rounded_rect(cx - s / 3, cy - s, s, s / 3, 2, COL_GOLD);
+        circle_aa(cx - s / 3, cy + s / 2, s / 2, COL_ACCENT, 255);
+        circle_aa(cx + s / 2, cy + s / 2, s / 2, COL_ACCENT, 255);
+    } else if (kind == 23) {            /* falling blocks */
+        static const int bxp[4] = {-1, 0, 1, 0};
+        static const int byp[4] = {-1, -1, -1, 0};
+        static const u32 bcol[4] = {0x38b6c9, 0x8b5cf6, 0xe5484d,
+                                    0xe8c15a};
+        for (int i = 0; i < 4; i++)
+            rounded_rect(cx + bxp[i] * (s * 2 / 3) - s / 3 + 1,
+                         cy + byp[i] * (s * 2 / 3) - s / 3 + 1,
+                         s * 2 / 3 - 2, s * 2 / 3 - 2, 2, bcol[i]);
+        rect(cx - s, cy + s - 2, s * 2, 3, 0x9fb0c0);
     } else {                            /* settings gear */
         for (int i = 0; i < 8; i++) {
             static const int dx8[8] = {0, 7, 10, 7, 0, -7, -10, -7};
@@ -3786,7 +3837,7 @@ static const char *const g_commands[] = {
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
     "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
-    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock",
+    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048", "paint", "monitor", "music", "blocks",
     NULL
 };
 
@@ -4053,6 +4104,21 @@ static u32 pci_read32(int bus, int dev, int fn, int off)
     return inl(0xcfc);
 }
 
+/* Decode a memory BAR (BARn + BARn+1) to an MMIO address, 0 if
+ * unusable. The next BAR is the high half only for a 64-bit memory
+ * BAR (type bits 2:1 == 2); on a 32-bit BAR it is a separate
+ * register whose value must not be shifted into the address, and
+ * an I/O-space BAR is not MMIO at all. Pure; host-tested. */
+static u64 pci_bar_addr(u32 bar_lo, u32 bar_hi)
+{
+    if (bar_lo & 0x1)
+        return 0;               /* I/O space, not MMIO */
+    u64 addr = bar_lo & ~0xfu;
+    if ((bar_lo & 0x6) == 0x4)  /* 64-bit memory BAR */
+        addr |= (u64)bar_hi << 32;
+    return addr;
+}
+
 static const char *pci_vendor_name(int vendor)
 {
     switch (vendor) {
@@ -4069,6 +4135,117 @@ static const char *pci_vendor_name(int vendor)
     case 0x1234: return "QEMU";
     default: return "unknown";
     }
+}
+
+/* AMD RDNA 4 (Navi 48) first step: read-only PCI identification,
+ * contributed in PR #1 by anishimura0718-ks and transplanted onto the
+ * current tree (the PR branch predated 2048/Paint, so merging it as-is
+ * would have deleted them). RX 9070 / 9070 XT / 9070 GRE share PCI ID
+ * 1002:7550 and are told apart by revision (0xc3 / 0xc0 / 0xc2). This
+ * deliberately does not enable MMIO or bus mastering and does not size
+ * BARs (sizing needs config writes): real bring-up needs
+ * ExitBootServices, PSP/SMU firmware loading and command submission,
+ * staged in docs/amd-rdna4-driver.md. */
+static const char *amd_navi48_name(int rev)
+{
+    switch (rev) {
+    case 0xc0: return "Radeon RX 9070 XT";
+    case 0xc2: return "Radeon RX 9070 GRE";
+    case 0xc3: return "Radeon RX 9070";
+    default: return "Navi 48 (unknown revision)";
+    }
+}
+
+/* Display name for an AMD display device, or NULL when unknown. */
+static const char *amd_gpu_name(int device, int rev)
+{
+    if (device == 0x7550)
+        return amd_navi48_name(rev);
+    return 0;
+}
+
+/* Decode a BAR's low dword without touching it. */
+static const char *pci_bar_kind(u32 bar)
+{
+    if (!bar)
+        return "unused";
+    if (bar & 1)
+        return "io";
+    if (((bar >> 1) & 3) == 2)
+        return (bar & 8) ? "mem64+prefetch" : "mem64";
+    return (bar & 8) ? "mem32+prefetch" : "mem32";
+}
+
+static int pci_bar_is_mem64(u32 bar)
+{
+    return bar && !(bar & 1) && (((bar >> 1) & 3) == 2);
+}
+
+/* Print every AMD display device found; returns how many. Read-only:
+ * config reads only, no MMIO enable, no bus mastering, no BAR sizing. */
+static int do_gpu_amd(void)
+{
+    int found = 0;
+    for (int bus = 0; bus < 256; bus++)
+        for (int dev = 0; dev < 32; dev++)
+            for (int fn = 0; fn < 8; fn++) {
+                u32 id = pci_read32(bus, dev, fn, 0);
+                if ((id & 0xffff) != 0x1002)
+                    continue;
+                int device = (id >> 16) & 0xffff;
+                u32 cls = pci_read32(bus, dev, fn, 8);
+                if ((cls >> 16) != 0x0300)
+                    continue;
+                int rev = cls & 0xff;
+                char line[LINE_LEN];
+                scopy(line, "gpu: AMD ");
+                fmt_hex(line, LINE_LEN, device, 4);
+                sappend(line, " rev ");
+                fmt_hex(line, LINE_LEN, rev, 2);
+                sappend(line, " at ");
+                fmt_hex(line, LINE_LEN, bus, 2);
+                sappend(line, ":");
+                fmt_hex(line, LINE_LEN, dev, 2);
+                sappend(line, ".");
+                fmt_num(line, LINE_LEN, fn);
+                print_line(line);
+                const char *name = amd_gpu_name(device, rev);
+                if (name) {
+                    scopy(line, "gpu: ");
+                    sappend(line, name);
+                    sappend(line, " (Navi 48, RDNA 4, gfx1201)");
+                    print_line(line);
+                }
+                u32 cmd = pci_read32(bus, dev, fn, 4);
+                u32 sub = pci_read32(bus, dev, fn, 0x2c);
+                scopy(line, "gpu: subsystem ");
+                fmt_hex(line, LINE_LEN, sub & 0xffff, 4);
+                sappend(line, ":");
+                fmt_hex(line, LINE_LEN, sub >> 16, 4);
+                sappend(line, " cmd/status ");
+                fmt_hex(line, LINE_LEN, (int)cmd, 8);
+                sappend(line, (cmd & 1) ? " io" : "");
+                sappend(line, (cmd & 2) ? " mem" : "");
+                sappend(line, (cmd & 4) ? " busmaster" : "");
+                print_line(line);
+                int bar_high = 0;
+                for (int bar = 0; bar < 6; bar++) {
+                    u32 v = pci_read32(bus, dev, fn, 0x10 + bar * 4);
+                    scopy(line, "gpu: BAR");
+                    fmt_num(line, LINE_LEN, bar);
+                    sappend(line, " ");
+                    fmt_hex(line, LINE_LEN, (int)v, 8);
+                    sappend(line, " ");
+                    sappend(line, bar_high ? "(high dword)"
+                                           : pci_bar_kind(v));
+                    print_line(line);
+                    bar_high = !bar_high && pci_bar_is_mem64(v);
+                }
+                found++;
+            }
+    if (found)
+        print_line("note: AMD detection only; driver bring-up is staged in docs/amd-rdna4-driver.md");
+    return found;
 }
 
 static void do_lspci(void)
@@ -4110,6 +4287,11 @@ static void do_lspci(void)
                     append_bounded(line, LINE_LEN, "Ethernet I219-V ");
                 else if (vendor == 0x8086 && device == 0x9b41)
                     append_bounded(line, LINE_LEN, "UHD Graphics 630 ");
+                else if (vendor == 0x1002 && amd_gpu_name(device, cls & 0xff)) {
+                    append_bounded(line, LINE_LEN,
+                                   amd_gpu_name(device, cls & 0xff));
+                    append_bounded(line, LINE_LEN, " ");
+                }
                 fmt_hex(line, LINE_LEN, vendor, 4);
                 append_bounded(line, LINE_LEN, ":");
                 fmt_hex(line, LINE_LEN, device, 4);
@@ -4227,9 +4409,9 @@ static int i219_init(void)
                     continue;
                 u32 bar_lo = pci_read32(bus, dev, fn, 0x10);
                 u32 bar_hi = pci_read32(bus, dev, fn, 0x14);
-                u64 bar = ((u64)bar_hi << 32) | (bar_lo & ~0xfu);
+                u64 bar = pci_bar_addr(bar_lo, bar_hi);
                 if (!bar)
-                    return 0;
+                    continue;   /* unconfigured: try next controller */
                 u32 command = pci_read32(bus, dev, fn, 4);
                 pci_write32(bus, dev, fn, 4, command | 0x06);
                 g_i219_mmio = (volatile u32 *)(u64)bar;
@@ -5616,7 +5798,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.44)\r\n"
+                   "MASSANGO-Browser/1.15.54)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -20754,9 +20936,9 @@ static int xhci_init(void)
                     continue;
                 u32 bar_lo = pci_read32(bus, dev, fn, 0x10);
                 u32 bar_hi = pci_read32(bus, dev, fn, 0x14);
-                u64 bar = ((u64)bar_hi << 32) | (bar_lo & ~0xfu);
+                u64 bar = pci_bar_addr(bar_lo, bar_hi);
                 if (!bar)
-                    return 0;
+                    continue;   /* unconfigured: try next controller */
                 u32 command = pci_read32(bus, dev, fn, 4);
                 pci_write32(bus, dev, fn, 4, command | 0x06);
                 volatile u32 *cap = (volatile u32 *)(u64)bar;
@@ -21029,103 +21211,85 @@ static u32 *ctx_at(u8 *base, int index)
 {
     return (u32 *)(base + index * g_xhci_ctx_size);
 }
-/* Report ID of the mouse collection in a HID report descriptor:
- * 0 when the mouse report has no ID prefix, >0 for its ID, -1 when
- * the descriptor has no mouse (Generic Desktop page, Mouse usage)
- * collection at all. The ID may be declared before the collection
- * or inside it, and other collections (keyboard, consumer, ...)
- * on a composite receiver may carry their own IDs first, so walk
- * the short items properly instead of pattern-matching bytes. */
-static int hid_mouse_report_id(const u8 *report, int len)
+
+/* Find the report ID of the mouse collection in a HID report
+ * descriptor: -1 = no mouse collection, 0 = mouse with no report
+ * ID prefix, >0 = that ID prefixes every mouse report. The ID may
+ * be declared before the mouse collection or inside it; IDs of
+ * other collections (a receiver's keyboard) must not be picked. */
+static int hid_mouse_report_id(const u8 *desc, int len)
 {
-    int usage_page = 0, report_id = 0;
-    int local_mouse = 0, usage_min = -1;
-    int depth = 0, mouse_depth = -1, mouse_id = 0;
+    int page = 0, report_id = 0, depth = 0;
+    int mouse_pending = 0, mouse_depth = -1, mouse_id = 0;
     for (int i = 0; i < len;) {
-        int prefix = report[i];
+        u8 prefix = desc[i];
         if (prefix == 0xfe) {           /* long item */
-            if (i + 2 > len)
+            if (i + 2 >= len)
                 break;
-            i += 3 + report[i + 1];
+            i += 3 + desc[i + 1];
             continue;
         }
-        int size_code = prefix & 3;
-        int size = size_code == 3 ? 4 : size_code;
+        int size = prefix & 3;
+        if (size == 3)
+            size = 4;
+        if (i + 1 + size > len)
+            break;                      /* truncated tail item */
+        u32 value = 0;
+        for (int b = size - 1; b >= 0; b--)
+            value = (value << 8) | desc[i + 1 + b];
         int type = (prefix >> 2) & 3;
         int tag = (prefix >> 4) & 0x0f;
-        if (i + 1 + size > len)
-            break;
-        int value = 0;
-        for (int b = size - 1; b >= 0; b--)
-            value = (value << 8) | report[i + 1 + b];
-        if (type == 1) {                /* global */
-            if (tag == 0)
-                usage_page = value;
-            else if (tag == 8) {        /* Report ID */
-                report_id = value;
-                if (mouse_depth >= 0 && depth >= mouse_depth)
-                    mouse_id = value;
+        if (type == 1 && tag == 0)      /* Usage Page (global) */
+            page = (int)value;
+        else if (type == 1 && tag == 8) { /* Report ID (global) */
+            report_id = (int)value;
+            if (mouse_pending || mouse_depth >= 0)
+                mouse_id = report_id;
+        } else if (type == 2 && tag == 0) { /* Usage (local) */
+            int usage_page = size == 4 ? (int)(value >> 16) : page;
+            int usage = size == 4 ? (int)(value & 0xffff) : (int)value;
+            if (usage_page == 1 && usage == 2 && mouse_depth < 0) {
+                mouse_pending = 1;
+                mouse_id = report_id;
             }
-        } else if (type == 2) {         /* local */
-            if (tag == 0) {             /* Usage */
-                int page = usage_page, usage = value;
-                if (size == 4) {        /* extended usage */
-                    page = value >> 16;
-                    usage = value & 0xffff;
-                }
-                if (page == 1 && usage == 2)
-                    local_mouse = 1;
-            } else if (tag == 1) {      /* Usage Minimum */
-                usage_min = value;
-            } else if (tag == 2) {      /* Usage Maximum */
-                if (usage_page == 1 && usage_min >= 0 &&
-                    usage_min <= 2 && value >= 2)
-                    local_mouse = 1;
+        } else if (type == 0 && tag == 10) { /* Collection */
+            depth++;
+            if (mouse_pending) {
+                mouse_pending = 0;
+                mouse_depth = depth;
             }
-        } else if (type == 0) {         /* main */
-            if (tag == 10) {            /* Collection */
-                depth++;
-                if (local_mouse && mouse_depth < 0) {
-                    mouse_depth = depth;
-                    mouse_id = report_id;
-                }
-            } else if (tag == 12) {     /* End Collection */
-                if (mouse_depth >= 0 && depth == mouse_depth)
-                    return mouse_id;
-                if (depth > 0)
-                    depth--;
-            } else if (tag == 8) {      /* Input */
-                if (mouse_depth >= 0 && depth >= mouse_depth)
-                    return mouse_id;
-            }
-            local_mouse = 0;
-            usage_min = -1;
+        } else if (type == 0 && tag == 12) { /* End Collection */
+            if (depth == mouse_depth)
+                return mouse_id;
+            if (depth > 0)
+                depth--;
         }
         i += 1 + size;
     }
-    return mouse_depth >= 0 ? mouse_id : -1;
+    if (mouse_depth >= 0 || mouse_pending)
+        return mouse_id;
+    return -1;
 }
-/* Decode one mouse report (buttons, dx, dy, optional wheel).
- * report_id is the expected ID prefix: 0 = none (boot protocol or
- * an ID-less report), >0 = that ID (reports carrying a different
- * ID on a multiplexed endpoint are not mouse reports and are
- * dropped), -1 = format unknown, where the old guess is kept as a
- * last resort. Guessing when the format is known is wrong: a
- * 5-byte boot report for "left button held, dx = 3" starts with
- * bytes 01 03 and was misread as report ID 1, losing the click
- * and swapping the axes. Returns 1 when a report was decoded. */
+/* Decode one HID mouse report. report_id comes from the report
+ * descriptor / boot-protocol switch (see hid_mouse_report_id);
+ * -1 = unknown format, keep the old byte guess as a last resort.
+ * Guessing when the format is known misreads a boot report like
+ * "left held, dx = 3" (01 03 ...) as report ID 1, losing the
+ * click, and parses other report IDs as mouse input.
+ * Returns 0 when the report is not mouse input / too short. */
 static int usb_mouse_parse_report(const u8 *r, int got, int report_id,
                                   int *left, int *right,
                                   int *dx, int *dy, int *wheel)
 {
     int off = 0;
     if (report_id > 0) {
-        if (got < 1 || r[0] != report_id)
+        if (got < 4 || r[0] != (u8)report_id)
             return 0;
         off = 1;
-    } else if (report_id < 0 && got >= 5 &&
-               (r[0] == 1 || r[0] == 2) && (r[1] & 0xf8) == 0) {
-        off = 1;
+    } else if (report_id < 0) {
+        if (got >= 5 && (r[0] == 1 || r[0] == 2) &&
+            (r[1] & 0xf8) == 0)
+            off = 1;
     }
     if (got < off + 3)
         return 0;
@@ -21249,8 +21413,7 @@ static int xhci_enumerate_port(int port)
     /* Parse interfaces/endpoints for a HID boot mouse */
     int mouse_iface = -1, mouse_ep_addr = 0, mouse_ep_mps = 0;
     int mouse_interval = 10;
-    int mouse_boot = 0;                 /* boot subclass interface */
-    int mouse_report_id = -1;           /* -1 until determined */
+    int mouse_report_id = -1;   /* -1 unknown, 0 none, >0 prefix */
     int hid_ifaces[8], hid_eps[8], hid_mps[8], hid_int[8], hid_count = 0;
     int cur_iface = -1, cur_class = 0, cur_sub = 0, cur_proto = 0;
     int first_class = -1;
@@ -21278,7 +21441,6 @@ static int xhci_enumerate_port(int port)
                     mouse_ep_addr = addr;
                     mouse_ep_mps = mps;
                     mouse_interval = interval;
-                    mouse_boot = 1;
                 } else if (hid_count < 8) {
                     hid_ifaces[hid_count] = cur_iface;
                     hid_eps[hid_count] = addr;
@@ -21347,37 +21509,29 @@ static int xhci_enumerate_port(int port)
         return 0;
     xhci_control_transfer(slot, &ep0, 0x00, 9, (u16)config_value, 0,
                           NULL, 0, 0);
-    /* SET_PROTOCOL boot is only defined for boot-subclass
-     * interfaces; a report-only receiver stays in report protocol
-     * and its reports keep the descriptor's report ID. When the
-     * boot switch succeeds the format is the fixed boot report
-     * with no ID prefix, whatever the descriptor says. */
-    if (mouse_boot) {
-        if (xhci_control_transfer(slot, &ep0, 0x21, 0x0b, 0,
-                                  (u16)mouse_iface, NULL, 0, 0) >= 0)
-            mouse_report_id = 0;
-        else
-            /* Stalled EP0 stays halted in the xHC until Reset
-             * Endpoint; without this every later control transfer
-             * times out. */
-            xhci_command(14, 0, slot, (1u << 16), NULL);
-    }
-    if (mouse_report_id < 0) {
-        /* Report protocol with the ID still unknown (boot switch
-         * refused): read it from the report descriptor. */
-        static u8 report[512];
-        int rn = xhci_control_transfer(
-            slot, &ep0, 0x81, 6, 0x2200, (u16)mouse_iface,
-            report, (int)sizeof(report), 1);
-        if (rn >= 0) {
-            int rid = hid_mouse_report_id(report, rn);
-            if (rid >= 0)
-                mouse_report_id = rid;
-        } else {
-            xhci_command(14, 0, slot, (1u << 16), NULL);
+    /* SET_PROTOCOL boot, SET_IDLE 0 (may stall on report-only mice).
+     * Boot protocol reports have no report ID prefix; if the switch
+     * stalls the device stays in report protocol, so the prefix is
+     * whatever the report descriptor declared (read it now if the
+     * boot interface was found without scanning descriptors). */
+    if (xhci_control_transfer(slot, &ep0, 0x21, 0x0b, 0,
+                              (u16)mouse_iface, NULL, 0, 0) < 0) {
+        /* Stalled EP0 stays halted in the xHC until Reset Endpoint;
+         * without this every later control transfer times out. */
+        xhci_command(14, 0, slot, (1u << 16), NULL);
+        if (mouse_report_id < 0) {
+            static u8 report[512];
+            int rn = xhci_control_transfer(
+                slot, &ep0, 0x81, 6, 0x2200, (u16)mouse_iface,
+                report, (int)sizeof(report), 1);
+            if (rn < 0)
+                xhci_command(14, 0, slot, (1u << 16), NULL);
+            else
+                mouse_report_id = hid_mouse_report_id(report, rn);
         }
+    } else {
+        mouse_report_id = 0;
     }
-    /* SET_IDLE 0 (may stall on some mice) */
     if (xhci_control_transfer(slot, &ep0, 0x21, 0x0a, 0,
                               (u16)mouse_iface, NULL, 0, 0) < 0)
         xhci_command(14, 0, slot, (1u << 16), NULL);
@@ -21427,16 +21581,12 @@ static int xhci_enumerate_port(int port)
     ring_push(&g_usb_mouse_ring, (u64)g_usb_mouse_buf, 8,
               (1u << 10) | (1u << 5));
     g_xhci_db[slot] = (u32)dci;
-    if (mouse_report_id > 0) {
-        scopy(line, "usb: HID mouse ready (report id ");
-        fmt_num(line, sizeof(line), mouse_report_id);
-        sappend(line, ")");
-    } else if (mouse_report_id == 0) {
-        scopy(line, "usb: HID mouse ready (no report id)");
-    } else {
-        scopy(line, "usb: HID mouse ready (report format unknown)");
+    {
+        char ready[128];
+        scopy(ready, "usb: HID mouse ready report_id=");
+        fmt_num(ready, sizeof(ready), mouse_report_id);
+        xhci_log(ready);
     }
-    xhci_log(line);
     return 1;
 }
 static int usb_mouse_init(void)
@@ -21459,7 +21609,9 @@ static int usb_mouse_init(void)
                     continue;
                 u32 bar_lo = pci_read32(bus, dev, fn, 0x10);
                 u32 bar_hi = pci_read32(bus, dev, fn, 0x14);
-                bar = ((u64)bar_hi << 32) | (bar_lo & ~0xfu);
+                bar = pci_bar_addr(bar_lo, bar_hi);
+                if (!bar)
+                    continue;   /* unconfigured: try next controller */
                 u32 command = pci_read32(bus, dev, fn, 4);
                 pci_write32(bus, dev, fn, 4, command | 0x06);
                 break;
@@ -21604,26 +21756,24 @@ static void usb_mouse_poll(int *wheel)
             int remaining = (int)(status & 0xffffff);
             int got = 8 - remaining;
             if ((code == 1 || code == 13) && got >= 3) {
-                int left, right, dx, dy, report_wheel;
+                int left, right, dx, dy, wh;
                 if (usb_mouse_parse_report(g_usb_mouse_buf, got,
                                            g_usb_mouse_report_id,
                                            &left, &right,
-                                           &dx, &dy, &report_wheel)) {
+                                           &dx, &dy, &wh)) {
                     g_usb_left = left;
                     g_usb_right = right;
-                    *wheel += report_wheel;
-                } else {
-                    dx = dy = 0;
-                }
-                if (dx || dy) {
-                    g_usb_frac_x += dx;
-                    g_usb_frac_y += dy;
-                    int move_x = g_usb_frac_x / g_mouse_sens;
-                    int move_y = g_usb_frac_y / g_mouse_sens;
-                    g_usb_frac_x %= g_mouse_sens;
-                    g_usb_frac_y %= g_mouse_sens;
-                    if (move_x || move_y)
-                        mouse_queue_move(move_x, move_y);
+                    *wheel += wh;
+                    if (dx || dy) {
+                        g_usb_frac_x += dx;
+                        g_usb_frac_y += dy;
+                        int move_x = g_usb_frac_x / g_mouse_sens;
+                        int move_y = g_usb_frac_y / g_mouse_sens;
+                        g_usb_frac_x %= g_mouse_sens;
+                        g_usb_frac_y %= g_mouse_sens;
+                        if (move_x || move_y)
+                            mouse_queue_move(move_x, move_y);
+                    }
                 }
             }
             if (code != 1 && code != 13) {
@@ -21658,9 +21808,9 @@ static int hda_init(void)
                     continue;
                 u32 bar_lo = pci_read32(bus, dev, fn, 0x10);
                 u32 bar_hi = pci_read32(bus, dev, fn, 0x14);
-                u64 bar = ((u64)bar_hi << 32) | (bar_lo & ~0xfu);
+                u64 bar = pci_bar_addr(bar_lo, bar_hi);
                 if (!bar)
-                    return 0;
+                    continue;   /* unconfigured: try next controller */
                 u32 command = pci_read32(bus, dev, fn, 4);
                 pci_write32(bus, dev, fn, 4, command | 0x07);
                 g_hda_mmio = (volatile u32 *)(u64)bar;
@@ -22265,7 +22415,7 @@ static int wav_sample(const u8 *buf, const wav_info *w, int frame, int ch)
     }
     switch (w->bits) {
     case 8:                     /* unsigned */
-        return ((int)p[0] - 128) << 8;
+        return ((int)p[0] - 128) * 256;  /* not <<: negative shift UB */
     case 16:
         return (i16)wav_rd16(p);
     case 24: {
@@ -22357,7 +22507,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.44"
+#define MASSANGO_VERSION "1.15.54"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -22715,8 +22865,11 @@ static void do_audio(const char *arg)
             p++;
         if (*p >= '0' && *p <= '9') {
             int v = 0;
-            while (*p >= '0' && *p <= '9')
-                v = v * 10 + (*p++ - '0');
+            while (*p >= '0' && *p <= '9') {
+                if (v < 100000)         /* clamp: no int overflow */
+                    v = v * 10 + (*p - '0');
+                p++;
+            }
             set_volume(v, 1);
         }
         char line[LINE_LEN];
@@ -22765,8 +22918,11 @@ static void do_beep(const char *arg)
         if (*p < '0' || *p > '9')
             break;
         int v = 0;
-        while (*p >= '0' && *p <= '9')
-            v = v * 10 + (*p++ - '0');
+        while (*p >= '0' && *p <= '9') {
+            if (v < 100000)             /* clamp: no int overflow */
+                v = v * 10 + (*p - '0');
+            p++;
+        }
         vals[vi++] = v;
     }
     if (vi >= 1) freq = vals[0];
@@ -23178,6 +23334,398 @@ static void run_snake(void)
     fmt_num(line, (int)sizeof(line), g.score);
     sappend(line, "  best ");
     fmt_num(line, (int)sizeof(line), g_snake_best);
+    print_line(line);
+    redraw_shell_full();
+}
+
+/* --- Mines: second MASSANGO-native game (Minesweeper) --------------
+ * Pure core (placement, adjacency, flood reveal, flags, chording,
+ * win/lose) is host-tested in tools/mines_test.c; the GUI loop is
+ * keyboard-first like Snake. Mines are placed on the first reveal
+ * with a guaranteed-safe 3x3 around it, so the first move always
+ * opens an area instead of being a coin flip. */
+#define MINES_W 16
+#define MINES_H 12
+#define MINES_COUNT 28
+#define MINES_CELLS (MINES_W * MINES_H)
+typedef struct {
+    unsigned char mine[MINES_CELLS];
+    unsigned char open[MINES_CELLS];
+    unsigned char flag[MINES_CELLS];
+    int started;        /* mines placed (first reveal done) */
+    int over;
+    int won;
+    int opened;         /* revealed safe cells */
+    int flags;
+    int cx, cy;         /* cursor */
+    int exploded;       /* cell index of the mine hit, -1 none */
+    u32 rng;
+} mines_game;
+static int g_mines_best;        /* best clear time, seconds; 0 none */
+
+static u32 mines_rand(mines_game *g)
+{
+    u32 v = g->rng ? g->rng : 0x85ebca6bu;
+    v ^= v << 13;
+    v ^= v >> 17;
+    v ^= v << 5;
+    g->rng = v;
+    return v;
+}
+static void mines_init(mines_game *g, u32 seed)
+{
+    for (int i = 0; i < MINES_CELLS; i++)
+        g->mine[i] = g->open[i] = g->flag[i] = 0;
+    g->started = 0;
+    g->over = 0;
+    g->won = 0;
+    g->opened = 0;
+    g->flags = 0;
+    g->cx = MINES_W / 2;
+    g->cy = MINES_H / 2;
+    g->exploded = -1;
+    g->rng = seed ? seed : 0xc2b2ae35u;
+}
+/* Place MINES_COUNT mines uniformly outside the 3x3 around (sx,sy). */
+static void mines_place(mines_game *g, int sx, int sy)
+{
+    int eligible = 0;
+    for (int y = 0; y < MINES_H; y++)
+        for (int x = 0; x < MINES_W; x++)
+            if (x < sx - 1 || x > sx + 1 || y < sy - 1 || y > sy + 1)
+                eligible++;
+    for (int n = 0; n < MINES_COUNT && eligible > 0; n++) {
+        int pick = (int)(mines_rand(g) % (u32)eligible);
+        for (int y = 0; y < MINES_H; y++)
+            for (int x = 0; x < MINES_W; x++) {
+                int i = y * MINES_W + x;
+                if (g->mine[i] ||
+                    (x >= sx - 1 && x <= sx + 1 &&
+                     y >= sy - 1 && y <= sy + 1))
+                    continue;
+                if (pick-- == 0) {
+                    g->mine[i] = 1;
+                    eligible--;
+                    y = MINES_H;        /* break both loops */
+                    break;
+                }
+            }
+    }
+    g->started = 1;
+}
+static int mines_adj(const mines_game *g, int x, int y)
+{
+    int n = 0;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            int nx = x + dx, ny = y + dy;
+            if ((dx || dy) && nx >= 0 && ny >= 0 &&
+                nx < MINES_W && ny < MINES_H &&
+                g->mine[ny * MINES_W + nx])
+                n++;
+        }
+    return n;
+}
+/* Reveal one unopened, unflagged cell, flood-filling zero areas.
+ * Returns 1 opened, 2 mine hit, 3 board cleared. */
+static int mines_reveal_cell(mines_game *g, int x, int y)
+{
+    int stack[MINES_CELLS];
+    unsigned char queued[MINES_CELLS];
+    for (int i = 0; i < MINES_CELLS; i++)
+        queued[i] = 0;
+    int sp = 0;
+    stack[sp++] = y * MINES_W + x;
+    queued[y * MINES_W + x] = 1;
+    while (sp > 0) {
+        int i = stack[--sp];
+        if (g->open[i] || g->flag[i])
+            continue;
+        if (g->mine[i]) {
+            g->open[i] = 1;
+            g->exploded = i;
+            g->over = 1;
+            return 2;
+        }
+        g->open[i] = 1;
+        g->opened++;
+        int cx = i % MINES_W, cy = i / MINES_W;
+        if (mines_adj(g, cx, cy) != 0)
+            continue;
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++) {
+                int nx = cx + dx, ny = cy + dy;
+                if ((dx || dy) && nx >= 0 && ny >= 0 &&
+                    nx < MINES_W && ny < MINES_H &&
+                    !queued[ny * MINES_W + nx]) {
+                    /* Each cell is queued once, so the stack can
+                     * never overflow and drop cells (duplicates
+                     * used to crowd it out on big zero areas). */
+                    queued[ny * MINES_W + nx] = 1;
+                    stack[sp++] = ny * MINES_W + nx;
+                }
+            }
+    }
+    if (g->opened >= MINES_CELLS - MINES_COUNT) {
+        g->over = 1;
+        g->won = 1;
+        return 3;
+    }
+    return 1;
+}
+/* Reveal (x,y). On an already-open number whose neighbouring flag
+ * count matches, chords: reveals every other neighbour (a wrong
+ * flag therefore still explodes). Returns 0 nothing, 1 opened,
+ * 2 mine hit, 3 cleared. */
+static int mines_reveal(mines_game *g, int x, int y)
+{
+    if (g->over || x < 0 || y < 0 || x >= MINES_W || y >= MINES_H)
+        return 0;
+    int i = y * MINES_W + x;
+    if (g->flag[i])
+        return 0;
+    if (!g->started)
+        mines_place(g, x, y);
+    if (!g->open[i])
+        return mines_reveal_cell(g, x, y);
+    int adj = mines_adj(g, x, y);
+    if (adj == 0)
+        return 0;
+    int flags = 0;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            int nx = x + dx, ny = y + dy;
+            if ((dx || dy) && nx >= 0 && ny >= 0 &&
+                nx < MINES_W && ny < MINES_H &&
+                g->flag[ny * MINES_W + nx])
+                flags++;
+        }
+    if (flags != adj)
+        return 0;
+    int result = 0;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            int nx = x + dx, ny = y + dy;
+            if (!(dx || dy) || nx < 0 || ny < 0 ||
+                nx >= MINES_W || ny >= MINES_H)
+                continue;
+            int j = ny * MINES_W + nx;
+            if (g->open[j] || g->flag[j])
+                continue;
+            int ev = mines_reveal_cell(g, nx, ny);
+            if (ev == 2)
+                return 2;
+            if (ev == 3)
+                result = 3;
+            else if (!result)
+                result = 1;
+        }
+    return result;
+}
+/* Toggle a flag. Returns 1 if the board changed. */
+static int mines_toggle_flag(mines_game *g, int x, int y)
+{
+    if (g->over || x < 0 || y < 0 || x >= MINES_W || y >= MINES_H)
+        return 0;
+    int i = y * MINES_W + x;
+    if (g->open[i])
+        return 0;
+    g->flag[i] = g->flag[i] ? 0 : 1;
+    g->flags += g->flag[i] ? 1 : -1;
+    return 1;
+}
+static void mines_move(mines_game *g, int dx, int dy)
+{
+    g->cx += dx;
+    g->cy += dy;
+    if (g->cx < 0) g->cx = 0;
+    if (g->cy < 0) g->cy = 0;
+    if (g->cx >= MINES_W) g->cx = MINES_W - 1;
+    if (g->cy >= MINES_H) g->cy = MINES_H - 1;
+}
+
+#define MINES_CELL 34
+#define MINES_BX 368
+#define MINES_BY 140
+static void mines_draw(const mines_game *g, int seconds)
+{
+    static const u32 num_col[9] = {
+        0, 0x4cc2ff, 0x46c26a, 0xe5484d, 0x8b7bff,
+        0xe8a33d, 0x2ad4c4, 0xe8edf2, 0x9fb0c0
+    };
+    mouse_hide();
+    int wx = 240, wy = 70, ww = 800, wh = 560;
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Mines");
+    char line[96];
+    scopy(line, "mines ");
+    fmt_num(line, (int)sizeof(line), MINES_COUNT - g->flags);
+    sappend(line, "    time ");
+    fmt_num(line, (int)sizeof(line), seconds);
+    sappend(line, "s");
+    if (g_mines_best) {
+        sappend(line, "    best ");
+        fmt_num(line, (int)sizeof(line), g_mines_best);
+        sappend(line, "s");
+    }
+    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
+              COL_DIM, line);
+    rounded_rect(MINES_BX - 6, MINES_BY - 6,
+                 MINES_W * MINES_CELL + 12,
+                 MINES_H * MINES_CELL + 12, 12, 0x0d141f);
+    for (int y = 0; y < MINES_H; y++)
+        for (int x = 0; x < MINES_W; x++) {
+            int i = y * MINES_W + x;
+            int px = MINES_BX + x * MINES_CELL;
+            int py = MINES_BY + y * MINES_CELL;
+            int show_mine = g->mine[i] &&
+                            ((g->over && !g->won) || i == g->exploded);
+            if (g->open[i] && !g->mine[i]) {
+                rounded_rect(px + 1, py + 1, MINES_CELL - 2,
+                             MINES_CELL - 2, 6, 0x111a26);
+                int adj = mines_adj(g, x, y);
+                if (adj > 0) {
+                    char num[2] = {(char)('0' + adj), 0};
+                    draw_text(px + MINES_CELL / 2 -
+                              text_width(1, 0, num) / 2,
+                              py + 9, 1, 0, num_col[adj], num);
+                }
+            } else {
+                u32 col = ((x + y) & 1) ? 0x24344a : 0x2a3d57;
+                if (i == g->exploded)
+                    col = 0x7a2430;
+                rounded_rect(px + 1, py + 1, MINES_CELL - 2,
+                             MINES_CELL - 2, 6, col);
+                if (show_mine) {
+                    int ccx = px + MINES_CELL / 2;
+                    int ccy = py + MINES_CELL / 2;
+                    rect(ccx - 9, ccy - 1, 18, 3, 0x0d141f);
+                    rect(ccx - 1, ccy - 9, 3, 18, 0x0d141f);
+                    circle_aa(ccx, ccy, 7, 0x0d141f, 255);
+                    circle_aa(ccx - 2, ccy - 2, 2, 0xe8edf2, 255);
+                    if (g->flag[i])     /* correctly flagged mine */
+                        circle_aa(ccx, ccy, 3, 0x46c26a, 255);
+                } else if (g->flag[i]) {
+                    int ccx = px + MINES_CELL / 2;
+                    int ccy = py + MINES_CELL / 2;
+                    rect(ccx - 1, ccy - 9, 3, 18, 0xe8edf2);
+                    rounded_rect(ccx + 2, ccy - 9, 10, 8, 2,
+                                 0xe5484d);
+                    rect(ccx - 7, ccy + 8, 15, 3, 0xe8edf2);
+                }
+            }
+            if (x == g->cx && y == g->cy && !g->over) {
+                rounded_frame_alpha(px, py, MINES_CELL, MINES_CELL,
+                                    7, COL_ACCENT, 255);
+                rounded_frame_alpha(px + 2, py + 2, MINES_CELL - 4,
+                                    MINES_CELL - 4, 5, COL_ACCENT,
+                                    160);
+            }
+        }
+    const char *foot = g->over
+        ? "Enter / R to play again    Esc quit"
+        : "Arrows/WASD/hjkl move   Enter open/chord   F flag"
+          "   R restart   Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2, wy + wh - 36,
+              1, 0, COL_FAINT, foot);
+    if (g->over) {
+        /* Result in the header so the whole board (and every mine)
+         * stays visible for review. */
+        const char *big = g->won ? "Cleared!" : "Boom!";
+        draw_text(wx + ww / 2 - text_width(2, 0, big) / 2, wy + 22,
+                  2, 0, g->won ? 0x46c26a : 0xe5484d, big);
+    }
+    mouse_show();
+    present();
+}
+
+static void run_mines(void)
+{
+    if (!g_graphics) {
+        print_line("mines: needs the graphical desktop");
+        return;
+    }
+    static mines_game g;
+    mines_init(&g, (u32)read_tsc() ^ (u32)(read_tsc() >> 32));
+    u64 start_tsc = 0;
+    int shown_sec = -1;
+    mines_draw(&g, 0);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* WASD must stay WASD */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        int seconds = 0;
+        if (start_tsc && g_tsc_per_ms)
+            seconds = (int)((read_tsc() - start_tsc) /
+                            (g_tsc_per_ms * 1000));
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (ch >= 'A' && ch <= 'Z')
+                ch = (u16)(ch - 'A' + 'a');
+            if (key.scan_code == 0x17 || ch == 'q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            else if (key.scan_code == 1 || ch == 'w' || ch == 'k')
+                mines_move(&g, 0, -1);
+            else if (key.scan_code == 2 || ch == 's' || ch == 'j')
+                mines_move(&g, 0, 1);
+            else if (key.scan_code == 3 || ch == 'd' || ch == 'l')
+                mines_move(&g, 1, 0);
+            else if (key.scan_code == 4 || ch == 'a' || ch == 'h')
+                mines_move(&g, -1, 0);
+            else if (ch == 'f') {
+                if (mines_toggle_flag(&g, g.cx, g.cy))
+                    hda_beep(740, 30);
+            } else if (ch == 'r' || ((ch == '\r' || ch == '\n') &&
+                                     g.over)) {
+                mines_init(&g, (u32)read_tsc() ^
+                               (u32)(read_tsc() >> 32));
+                start_tsc = 0;
+                seconds = 0;
+            } else if (ch == '\r' || ch == '\n' || ch == ' ') {
+                int was_started = g.started;
+                int ev = mines_reveal(&g, g.cx, g.cy);
+                if (ev && !was_started)
+                    start_tsc = read_tsc();
+                if (ev == 1)
+                    hda_beep(520, 30);
+                else if (ev == 2)
+                    hda_beep(160, 260);
+                else if (ev == 3) {
+                    hda_beep(1175, 220);
+                    if (seconds > 0 &&
+                        (!g_mines_best || seconds < g_mines_best))
+                        g_mines_best = seconds;
+                }
+            } else
+                continue;
+            shown_sec = seconds;
+            mines_draw(&g, seconds);
+        } else if (start_tsc && !g.over && seconds != shown_sec) {
+            shown_sec = seconds;
+            mines_draw(&g, seconds);
+        }
+        stall_ms(4);
+    }
+    char line[96];
+    scopy(line, "mines: ");
+    sappend(line, g.won ? "cleared" : g.over ? "boom" : "quit");
+    sappend(line, "  opened ");
+    fmt_num(line, (int)sizeof(line), g.opened);
+    sappend(line, "/");
+    fmt_num(line, (int)sizeof(line), MINES_CELLS - MINES_COUNT);
+    if (g_mines_best) {
+        sappend(line, "  best ");
+        fmt_num(line, (int)sizeof(line), g_mines_best);
+        sappend(line, "s");
+    }
     print_line(line);
     redraw_shell_full();
 }
@@ -23647,14 +24195,58 @@ static void apply_theme(int theme)
     }
 }
 
-/* calc: integer expression evaluator (+ - * / % parentheses, unary -) */
+/* calc: integer expression evaluator (+ - * / % parentheses, unary -).
+ * Overflow is an error, never a wrapped value: digit runs, unary
+ * minus, + - * and INT64_MIN / -1 are all range-checked. The pure
+ * core (calc_eval + the GUI key state machine below) is host-tested
+ * in tools/calc_test.c. */
+#define CALC_I64_MAX 9223372036854775807LL
+#define CALC_I64_MIN (-CALC_I64_MAX - 1)
 static const char *g_calc_p;
 static int g_calc_error;
+static i64 calc_checked_add(i64 a, i64 b)
+{
+    if ((b > 0 && a > CALC_I64_MAX - b) ||
+        (b < 0 && a < CALC_I64_MIN - b)) {
+        g_calc_error = 1;
+        return 0;
+    }
+    return a + b;
+}
+static i64 calc_checked_sub(i64 a, i64 b)
+{
+    if ((b < 0 && a > CALC_I64_MAX + b) ||
+        (b > 0 && a < CALC_I64_MIN + b)) {
+        g_calc_error = 1;
+        return 0;
+    }
+    return a - b;
+}
+static i64 calc_checked_mul(i64 a, i64 b)
+{
+    if (a != 0 && b != 0) {
+        if ((a == CALC_I64_MIN && b == -1) ||
+            (b == CALC_I64_MIN && a == -1) ||
+            (a > 0 && b > 0 && a > CALC_I64_MAX / b) ||
+            (a > 0 && b < 0 && b < CALC_I64_MIN / a) ||
+            (a < 0 && b > 0 && a < CALC_I64_MIN / b) ||
+            (a < 0 && b < 0 && a < CALC_I64_MAX / b)) {
+            g_calc_error = 1;
+            return 0;
+        }
+    }
+    return a * b;
+}
 static i64 calc_expr(void);
 static i64 calc_factor(void)
 {
     while (*g_calc_p == ' ') g_calc_p++;
-    if (*g_calc_p == '-') { g_calc_p++; return -calc_factor(); }
+    if (*g_calc_p == '-') {
+        g_calc_p++;
+        i64 v = calc_factor();
+        if (v == CALC_I64_MIN) { g_calc_error = 1; return 0; }
+        return -v;
+    }
     if (*g_calc_p == '+') { g_calc_p++; return calc_factor(); }
     if (*g_calc_p == '(') {
         g_calc_p++;
@@ -23669,8 +24261,14 @@ static i64 calc_factor(void)
         return 0;
     }
     i64 v = 0;
-    while (*g_calc_p >= '0' && *g_calc_p <= '9')
-        v = v * 10 + (*g_calc_p++ - '0');
+    while (*g_calc_p >= '0' && *g_calc_p <= '9') {
+        int d = *g_calc_p++ - '0';
+        if (v > (CALC_I64_MAX - d) / 10) {
+            g_calc_error = 1;
+            return 0;
+        }
+        v = v * 10 + d;
+    }
     return v;
 }
 static i64 calc_term(void)
@@ -23683,8 +24281,11 @@ static i64 calc_term(void)
             return v;
         g_calc_p++;
         i64 rhs = calc_factor();
-        if (op == '*') v *= rhs;
-        else if (rhs == 0) { g_calc_error = 1; return 0; }
+        if (op == '*') v = calc_checked_mul(v, rhs);
+        else if (rhs == 0 || (v == CALC_I64_MIN && rhs == -1)) {
+            g_calc_error = 1;
+            return 0;
+        }
         else if (op == '/') v /= rhs;
         else v %= rhs;
     }
@@ -23699,43 +24300,2890 @@ static i64 calc_expr(void)
             return v;
         g_calc_p++;
         i64 rhs = calc_term();
-        v = op == '+' ? v + rhs : v - rhs;
+        v = op == '+' ? calc_checked_add(v, rhs)
+                      : calc_checked_sub(v, rhs);
     }
+}
+/* Evaluate a whole expression; 1 = ok (*out set), 0 = bad/overflow. */
+static int calc_eval(const char *expr, i64 *out)
+{
+    if (!expr[0])
+        return 0;
+    g_calc_p = expr;
+    g_calc_error = 0;
+    i64 v = calc_expr();
+    while (*g_calc_p == ' ') g_calc_p++;
+    if (g_calc_error || *g_calc_p)
+        return 0;
+    *out = v;
+    return 1;
+}
+/* Decimal text for an i64 (INT64_MIN included) into buf[24+]. */
+static void calc_fmt_i64(char *buf, i64 v)
+{
+    char tmp[24];
+    int n = 0, pos = 0;
+    u64 u = v < 0 ? (u64)(-(v + 1)) + 1 : (u64)v;
+    if (v < 0)
+        buf[pos++] = '-';
+    if (u == 0)
+        tmp[n++] = '0';
+    while (u > 0) {
+        tmp[n++] = (char)('0' + (int)(u % 10));
+        u /= 10;
+    }
+    while (n > 0)
+        buf[pos++] = tmp[--n];
+    buf[pos] = 0;
+}
+
+/* --- Calc GUI: keyboard-first calculator window ----------------------
+ * `calc` with no argument opens it; `calc 1+2*3` still prints in the
+ * shell. Type digits/operators, Enter or = evaluates, Backspace
+ * edits, C clears, Esc/q quits. A live preview shows the value of
+ * the expression so far. After "=", an operator continues from the
+ * result and a digit starts a new expression. */
+#define CALC_EXPR_MAX 63
+typedef struct {
+    char expr[CALC_EXPR_MAX + 1];
+    i64 result;
+    int evaluated;      /* expr was just evaluated; result is shown */
+    int error;          /* last evaluation failed */
+} calc_state;
+static void calc_state_clear(calc_state *st)
+{
+    st->expr[0] = 0;
+    st->result = 0;
+    st->evaluated = 0;
+    st->error = 0;
+}
+static int calc_is_op(char c)
+{
+    return c == '+' || c == '-' || c == '*' || c == '/' || c == '%';
+}
+static int calc_append(calc_state *st, char c)
+{
+    int n = slen(st->expr);
+    if (n >= CALC_EXPR_MAX)
+        return 0;
+    st->expr[n] = c;
+    st->expr[n + 1] = 0;
+    return 1;
+}
+/* Feed one key: digit, operator, '(' ')' '=' 'C' or '\b'.
+ * Returns 1 when the display changed. */
+static int calc_key(calc_state *st, int key)
+{
+    if (key == 'C' || key == 'c') {
+        if (!st->expr[0] && !st->evaluated && !st->error)
+            return 0;
+        calc_state_clear(st);
+        return 1;
+    }
+    if (key == '\b') {
+        if (st->error || st->evaluated) {
+            st->error = 0;
+            st->evaluated = 0;
+            if (st->expr[0])
+                st->expr[slen(st->expr) - 1] = 0;
+            return 1;
+        }
+        int n = slen(st->expr);
+        if (!n)
+            return 0;
+        st->expr[n - 1] = 0;
+        return 1;
+    }
+    if (key == '=') {
+        if (!st->expr[0] || st->evaluated)
+            return 0;
+        i64 v;
+        if (calc_eval(st->expr, &v)) {
+            st->result = v;
+            st->evaluated = 1;
+            st->error = 0;
+        } else {
+            st->error = 1;
+            st->evaluated = 0;
+        }
+        return 1;
+    }
+    int digit = key >= '0' && key <= '9';
+    if (!digit && !calc_is_op((char)key) && key != '(' && key != ')')
+        return 0;
+    if (st->error) {
+        if (!digit && key != '(' && key != '-')
+            return 0;
+        calc_state_clear(st);
+    } else if (st->evaluated) {
+        if (digit || key == '(') {
+            calc_state_clear(st);
+        } else if (calc_is_op((char)key)) {
+            calc_fmt_i64(st->expr, st->result);
+            st->evaluated = 0;
+        } else {
+            return 0;           /* ')' right after a result */
+        }
+    }
+    int n = slen(st->expr);
+    char prev = n ? st->expr[n - 1] : 0;
+    if (key == ')') {
+        int open = 0;
+        for (int i = 0; st->expr[i]; i++) {
+            if (st->expr[i] == '(') open++;
+            else if (st->expr[i] == ')') open--;
+        }
+        if (open <= 0 || (!(prev >= '0' && prev <= '9') && prev != ')'))
+            return 0;
+        return calc_append(st, ')');
+    }
+    if (key == '(') {
+        if ((prev >= '0' && prev <= '9') || prev == ')') {
+            if (!calc_append(st, '*'))
+                return 0;
+        }
+        return calc_append(st, '(');
+    }
+    if (digit && prev == ')') {
+        if (!calc_append(st, '*'))
+            return 0;
+    }
+    if (calc_is_op((char)key)) {
+        if (!n || prev == '(') {
+            if (key != '-')
+                return 0;       /* only unary minus may lead */
+        } else if (calc_is_op(prev) && key != '-') {
+            st->expr[n - 1] = (char)key;    /* 1+ then * -> 1* */
+            return 1;
+        }
+    }
+    return calc_append(st, (char)key);
+}
+/* Live preview value; 0 when the expression is incomplete/invalid
+ * or is just a plain number (nothing to preview). */
+static int calc_preview(const calc_state *st, i64 *out)
+{
+    if (st->evaluated || st->error || !st->expr[0])
+        return 0;
+    int has_op = 0;
+    for (int i = 0; st->expr[i]; i++)
+        if (calc_is_op(st->expr[i]) && i > 0)
+            has_op = 1;
+    if (!has_op)
+        return 0;
+    return calc_eval(st->expr, out);
+}
+
+#define CALC_WX 420
+#define CALC_WY 76
+#define CALC_WW 440
+#define CALC_WH 548
+static const char *const g_calc_keys[5] = {
+    "C()/", "789*", "456-", "123+", "0=<%",
+};
+static void calc_draw(const calc_state *st, int last_key)
+{
+    mouse_hide();
+    rounded_rect(CALC_WX, CALC_WY, CALC_WW, CALC_WH, 20, COL_WINDOW);
+    rounded_frame_alpha(CALC_WX, CALC_WY, CALC_WW, CALC_WH, 20,
+                        0xffffff, 46);
+    draw_text(CALC_WX + 28, CALC_WY + 22, 2, 0, COL_TEXT, "Calc");
+    draw_text(CALC_WX + CALC_WW - 28 - text_width(1, 0, "integer math"),
+              CALC_WY + 30, 1, 0, COL_DIM, "integer math");
+    /* display */
+    int dx = CALC_WX + 28, dy = CALC_WY + 72, dw = CALC_WW - 56;
+    rounded_rect(dx, dy, dw, 104, 14, 0x0d141f);
+    char line[80];
+    if (st->evaluated || st->error) {
+        scopy(line, st->expr);
+        sappend(line, " =");
+        draw_text(dx + dw - 20 - text_width(1, 0, line), dy + 14, 1, 0,
+                  COL_DIM, line);
+    }
+    const char *big;
+    char bigbuf[80];
+    if (st->error)
+        big = "Error";
+    else if (st->evaluated) {
+        calc_fmt_i64(bigbuf, st->result);
+        big = bigbuf;
+    } else
+        big = st->expr[0] ? st->expr : "0";
+    int scale = text_width(2, 0, big) <= dw - 40 ? 2 : 1;
+    draw_text(dx + dw - 20 - text_width(scale, 0, big),
+              dy + (scale == 2 ? 44 : 56), scale, 0,
+              st->error ? 0xe5484d : COL_TEXT, big);
+    i64 pv;
+    if (calc_preview(st, &pv)) {
+        scopy(line, "= ");
+        char num[24];
+        calc_fmt_i64(num, pv);
+        sappend(line, num);
+        draw_text(dx + dw - 20 - text_width(1, 0, line), dy + 14, 1, 0,
+                  COL_DIM, line);
+    }
+    /* keypad (visual guide; typing is the input, last key lights up) */
+    int kw = (dw - 24) / 4, kh = 56;
+    for (int r = 0; r < 5; r++)
+        for (int c = 0; c < 4; c++) {
+            char k = g_calc_keys[r][c];
+            int bx = dx + c * (kw + 8), by = dy + 124 + r * (kh + 8);
+            int lit = last_key == k ||
+                      (k == '<' && last_key == '\b') ||
+                      (k == '=' && last_key == '=');
+            u32 col = lit ? COL_ACCENT
+                    : k == '=' ? 0x1f4d3a
+                    : calc_is_op(k) || k == '(' || k == ')' ||
+                      k == 'C' || k == '<' ? 0x24344a : 0x1c2836;
+            rounded_rect(bx, by, kw, kh, 12, col);
+            char label[2] = {k, 0};
+            draw_text(bx + kw / 2 - text_width(2, 0, label) / 2,
+                      by + 14, 2, 0, COL_TEXT, label);
+        }
+    const char *foot = "Type expression   Enter =   Backspace edit"
+                       "   C clear   Esc quit";
+    draw_text(CALC_WX + CALC_WW / 2 - text_width(1, 0, foot) / 2,
+              CALC_WY + CALC_WH - 32, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+static void run_calc_gui(void)
+{
+    if (!g_graphics) {
+        print_line("usage: calc 1+2*3  (integer math, parentheses ok)");
+        return;
+    }
+    static calc_state st;
+    calc_state_clear(&st);
+    int last_key = 0;
+    calc_draw(&st, 0);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* keys must stay ASCII */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            int k = 0;
+            if (ch == '\r' || ch == '\n')
+                k = '=';
+            else if (ch == 8 || ch == 127)
+                k = '\b';
+            else if (ch < 128)
+                k = (int)ch;
+            if (k && calc_key(&st, k)) {
+                last_key = k;
+                if (st.error)
+                    hda_beep(160, 120);
+                calc_draw(&st, last_key);
+            }
+        }
+        stall_ms(4);
+    }
+    if (st.evaluated) {
+        char line[96];
+        scopy(line, "calc: ");
+        sappend(line, st.expr);
+        sappend(line, " = ");
+        char num[24];
+        calc_fmt_i64(num, st.result);
+        sappend(line, num);
+        print_line(line);
+    }
+    redraw_shell_full();
 }
 static void do_calc(const char *arg)
 {
     if (!arg[0]) {
-        print_line("usage: calc 1+2*3  (integer math, parentheses ok)");
+        run_calc_gui();
         return;
     }
-    g_calc_p = arg;
-    g_calc_error = 0;
-    i64 v = calc_expr();
-    while (*g_calc_p == ' ') g_calc_p++;
-    if (g_calc_error || *g_calc_p) {
+    i64 v;
+    if (!calc_eval(arg, &v)) {
         print_line("calc: bad expression");
         return;
     }
     char line[LINE_LEN];
     scopy(line, arg);
     sappend(line, " = ");
-    if (v < 0) {
-        sappend(line, "-");
-        v = -v;
-    }
-    char tmp[24];
-    int n = 0;
-    if (v == 0) tmp[n++] = '0';
-    while (v > 0) {
-        tmp[n++] = (char)('0' + (int)(v % 10));
-        v /= 10;
-    }
-    int pos = slen(line);
-    for (int i = n - 1; i >= 0 && pos < LINE_LEN - 1; i--)
-        line[pos++] = tmp[i];
-    line[pos] = 0;
+    char num[24];
+    calc_fmt_i64(num, v);
+    sappend(line, num);
     print_line(line);
 }
+/* --- Piano: keyboard-first instrument over the HDA output -----------
+ * Rotation (b) audio / (a) GUI apps: a playable piano so the HDA
+ * path gets exercised musically, not only by beep/play demo.
+ * A W S E D F T G Y H U J K O L P ; ' is C..F (white/black like a
+ * real keyboard), Z/X shift octave, Tab cycles note length, R
+ * records up to 64 notes, Space plays them back, M plays a built-in
+ * melody, C clears the recording, Esc/q quits. Pure core (key map,
+ * frequencies, note names, record state, demo melody) is
+ * host-tested in tools/piano_test.c. Notes are single sine tones
+ * through hda_beep, so playback blocks per note; Esc stops a
+ * recording/demo playback between notes. */
+#define PIANO_REC_MAX 64
+#define PIANO_OCT_MIN 2
+#define PIANO_OCT_MAX 6
+enum {
+    PIANO_NONE = 0, PIANO_NOTE, PIANO_OCTAVE, PIANO_DUR,
+    PIANO_REC, PIANO_PLAY, PIANO_DEMO, PIANO_CLEAR
+};
+typedef struct {
+    int octave;                 /* base octave of the A key (C) */
+    int dur_idx;                /* index into g_piano_durs */
+    int last_midi;              /* -1 before the first note */
+    int recording;
+    int rec[PIANO_REC_MAX];     /* recorded MIDI notes */
+    int rec_len;
+    int audio_ok;               /* -1 unknown, 0 no output, 1 ok */
+} piano_state;
+static const int g_piano_durs[3] = {220, 450, 900};
+static const char g_piano_keys[] = "awsedftgyhujkolp;'";
+#define PIANO_KEY_COUNT 18      /* semitones C..F above the base C */
+
+static void piano_init(piano_state *st)
+{
+    st->octave = 4;
+    st->dur_idx = 1;
+    st->last_midi = -1;
+    st->recording = 0;
+    st->rec_len = 0;
+    st->audio_ok = -1;
+}
+/* Semitone offset from the base C for a typing key, or -1. */
+static int piano_key_semitone(int key)
+{
+    if (key >= 'A' && key <= 'Z')
+        key = key - 'A' + 'a';
+    for (int i = 0; i < PIANO_KEY_COUNT; i++)
+        if (g_piano_keys[i] == key)
+            return i;
+    return -1;
+}
+static __attribute__((unused)) int piano_is_black(int semitone)  /* draw uses tables; host test checks pattern */
+{
+    int pc = semitone % 12;
+    return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
+}
+/* Equal-temperament frequency (Hz, rounded) for a MIDI note.
+ * Octave-4 table scaled by powers of two; A4 = 440 exactly. */
+static int piano_freq(int midi)
+{
+    static const int base[12] = {
+        262, 277, 294, 311, 330, 349, 370, 392, 415, 440, 466, 494
+    };
+    if (midi < 12 || midi > 119)
+        return 0;
+    int pc = midi % 12;
+    int oct = midi / 12 - 1;
+    if (oct >= 4)
+        return base[pc] << (oct - 4);
+    int shift = 4 - oct;
+    return (base[pc] + (1 << (shift - 1))) >> shift;
+}
+/* "C4" / "F#5" into buf (needs 5 bytes). */
+static void piano_note_name(int midi, char *buf)
+{
+    static const char *const names[12] = {
+        "C", "C#", "D", "D#", "E", "F",
+        "F#", "G", "G#", "A", "A#", "B"
+    };
+    if (midi < 12 || midi > 119) {
+        buf[0] = '?';
+        buf[1] = 0;
+        return;
+    }
+    const char *n = names[midi % 12];
+    int i = 0;
+    while (n[i]) {
+        buf[i] = n[i];
+        i++;
+    }
+    buf[i++] = (char)('0' + midi / 12 - 1);
+    buf[i] = 0;
+}
+/* Built-in melody (Twinkle Twinkle, public domain): semitone
+ * offsets from the base C and lengths in beats. */
+static const short g_piano_demo_off[42] = {
+    0, 0, 7, 7, 9, 9, 7, 5, 5, 4, 4, 2, 2, 0,
+    7, 7, 5, 5, 4, 4, 2, 7, 7, 5, 5, 4, 4, 2,
+    0, 0, 7, 7, 9, 9, 7, 5, 5, 4, 4, 2, 2, 0
+};
+static const short g_piano_demo_beats[42] = {
+    1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2,
+    1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2,
+    1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2
+};
+static int piano_demo_count(void) { return 42; }
+static int piano_demo_note(int i, int *offset, int *beats)
+{
+    if (i < 0 || i >= piano_demo_count())
+        return 0;
+    *offset = g_piano_demo_off[i];
+    *beats = g_piano_demo_beats[i];
+    return 1;
+}
+/* One key press -> action for the GUI loop. On PIANO_NOTE the note
+ * is in st->last_midi (and appended to the recording if armed). */
+static int piano_key(piano_state *st, int key)
+{
+    if (key >= 'A' && key <= 'Z')
+        key = key - 'A' + 'a';
+    int semi = piano_key_semitone(key);
+    if (semi >= 0) {
+        int midi = (st->octave + 1) * 12 + semi;
+        st->last_midi = midi;
+        if (st->recording && st->rec_len < PIANO_REC_MAX) {
+            st->rec[st->rec_len++] = midi;
+            if (st->rec_len >= PIANO_REC_MAX)
+                st->recording = 0;      /* full: stop, keep notes */
+        }
+        return PIANO_NOTE;
+    }
+    if (key == 'z' || key == ',' || key == '-') {
+        if (st->octave <= PIANO_OCT_MIN)
+            return PIANO_NONE;
+        st->octave--;
+        return PIANO_OCTAVE;
+    }
+    if (key == 'x' || key == '.' || key == '+' || key == '=') {
+        if (st->octave >= PIANO_OCT_MAX)
+            return PIANO_NONE;
+        st->octave++;
+        return PIANO_OCTAVE;
+    }
+    if (key == '\t') {
+        st->dur_idx = (st->dur_idx + 1) % 3;
+        return PIANO_DUR;
+    }
+    if (key >= '1' && key <= '3') {
+        st->dur_idx = key - '1';
+        return PIANO_DUR;
+    }
+    if (key == 'r') {
+        if (!st->recording && st->rec_len >= PIANO_REC_MAX)
+            st->rec_len = 0;    /* full recording: start over */
+        st->recording = !st->recording;
+        return PIANO_REC;
+    }
+    if (key == 'c') {
+        st->recording = 0;
+        st->rec_len = 0;
+        return PIANO_CLEAR;
+    }
+    if (key == ' ' || key == '\r' || key == '\n') {
+        if (!st->rec_len)
+            return PIANO_NONE;
+        st->recording = 0;
+        return PIANO_PLAY;
+    }
+    if (key == 'm') {
+        st->recording = 0;
+        return PIANO_DEMO;
+    }
+    return PIANO_NONE;
+}
+
+static void piano_draw(const piano_state *st, int active_midi)
+{
+    /* Window clamps to the logical desktop so it stays on-screen
+     * at 125%/150% display scale (853x480 design units). */
+    int ww = g_design_w - 32 < 880 ? g_design_w - 32 : 880;
+    int wh = g_design_h - 110 < 520 ? g_design_h - 110 : 520;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Piano");
+    char line[128];
+    scopy(line, "octave ");
+    fmt_num(line, (int)sizeof(line), st->octave);
+    sappend(line, "   length ");
+    fmt_num(line, (int)sizeof(line), g_piano_durs[st->dur_idx]);
+    sappend(line, "ms   vol ");
+    fmt_num(line, (int)sizeof(line), g_hda_volume);
+    sappend(line, g_muted ? "% muted" : "%");
+    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
+              COL_DIM, line);
+    /* display strip: last note, recording state, audio state */
+    int dx = wx + 28, dy = wy + 66, dw = ww - 56;
+    rounded_rect(dx, dy, dw, 68, 14, 0x0d141f);
+    if (st->last_midi >= 0) {
+        char name[8];
+        piano_note_name(st->last_midi, name);
+        draw_text(dx + 20, dy + 14, 2, 0, COL_TEXT, name);
+        scopy(line, "");
+        fmt_num(line, (int)sizeof(line), piano_freq(st->last_midi));
+        sappend(line, " Hz");
+        draw_text(dx + 20 + text_width(2, 0, name) + 16, dy + 26, 1,
+                  0, COL_DIM, line);
+    } else {
+        draw_text(dx + 20, dy + 26, 1, 0, COL_DIM,
+                  "Play: A W S E D F T G Y H U J K O L P ; '");
+    }
+    const char *status;
+    u32 status_col = COL_DIM;
+    char status_buf[96];
+    if (st->audio_ok == 0) {
+        status = "no audio output - run `audio` in the shell";
+        status_col = 0xe5484d;
+    } else if (st->recording) {
+        scopy(status_buf, "REC ");
+        fmt_num(status_buf, (int)sizeof(status_buf), st->rec_len);
+        sappend(status_buf, "/64");
+        status = status_buf;
+        status_col = 0xe5484d;
+    } else if (st->rec_len) {
+        scopy(status_buf, "recorded ");
+        fmt_num(status_buf, (int)sizeof(status_buf), st->rec_len);
+        sappend(status_buf, " notes - Space plays, C clears");
+        status = status_buf;
+    } else {
+        status = "R records, M plays a melody";
+    }
+    draw_text(dx + dw - 20 - text_width(1, 0, status), dy + 26, 1, 0,
+              status_col, status);
+    /* keys: 11 white (C..F), 7 black between them */
+    static const int white_semi[11] = {
+        0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17
+    };
+    static const int black_semi[7] = {1, 3, 6, 8, 10, 13, 15};
+    static const int black_after[7] = {0, 1, 3, 4, 5, 7, 8};
+    int base = (st->octave + 1) * 12;
+    int kx = dx, ky = wy + 150;
+    int white_w = dw / 11;
+    int kh = wh - 150 - 56;
+    if (kh > 250)
+        kh = 250;
+    if (kh < 90)
+        kh = 90;
+    for (int i = 0; i < 11; i++) {
+        int semi = white_semi[i];
+        int lit = active_midi == base + semi;
+        int x = kx + i * white_w;
+        rounded_rect(x + 1, ky, white_w - 2, kh, 6,
+                     lit ? COL_ACCENT : 0xe8edf2);
+        char name[8];
+        piano_note_name(base + semi, name);
+        draw_text(x + white_w / 2 - text_width(1, 0, name) / 2,
+                  ky + kh - 44, 1, 0, 0x55636f, name);
+        char label[2] = {g_piano_keys[semi], 0};
+        if (label[0] >= 'a' && label[0] <= 'z')
+            label[0] = (char)(label[0] - 'a' + 'A');
+        draw_text(x + white_w / 2 - text_width(1, 0, label) / 2,
+                  ky + kh - 24, 1, 0, 0x1a2432, label);
+        if (semi == 0 || semi == 12)   /* mark the Cs */
+            circle_aa(x + white_w / 2, ky + kh - 58, 3, COL_GOLD,
+                      255);
+    }
+    int black_w = white_w * 3 / 5;
+    int black_h = kh * 3 / 5;
+    for (int i = 0; i < 7; i++) {
+        int semi = black_semi[i];
+        int lit = active_midi == base + semi;
+        int x = kx + (black_after[i] + 1) * white_w - black_w / 2;
+        rounded_rect(x, ky, black_w, black_h, 5,
+                     lit ? COL_ACCENT : 0x11161f);
+        char label[2] = {g_piano_keys[semi], 0};
+        if (label[0] >= 'a' && label[0] <= 'z')
+            label[0] = (char)(label[0] - 'a' + 'A');
+        draw_text(x + black_w / 2 - text_width(1, 0, label) / 2,
+                  ky + black_h - 22, 1, 0,
+                  lit ? 0x1a2432 : COL_DIM, label);
+    }
+    const char *foot = "A-' play   Z/X octave   Tab length   "
+                       "R record   Space play   M melody   Esc quit";
+    if (text_width(1, 0, foot) > ww - 40)
+        foot = "A-' play  Z/X octave  R rec  Space play  Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+/* 1 when Esc/q is waiting (stops playback between notes). */
+static int piano_quit_pending(efi_read_key read_key)
+{
+    efi_input_key key;
+    int ps2 = ps2_keyboard_poll(&key);
+    if (ps2 == 1 || (!ps2 && read_key(g_st->con_in, &key) == 0))
+        return key.scan_code == 0x17 || key.unicode_char == 'q' ||
+               key.unicode_char == 'Q';
+    return 0;
+}
+static void piano_play_midi(piano_state *st, int midi, int ms)
+{
+    st->last_midi = midi;
+    piano_draw(st, midi);       /* key lit while it sounds */
+    st->audio_ok = hda_beep(piano_freq(midi), ms) ? 1 : 0;
+    piano_draw(st, -1);
+}
+static void run_piano(void)
+{
+    if (!g_graphics) {
+        print_line("piano: needs the graphical desktop");
+        return;
+    }
+    static piano_state st;
+    piano_init(&st);
+    piano_draw(&st, -1);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* keys must stay ASCII */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            int act = ch < 128 ? piano_key(&st, (int)ch) : PIANO_NONE;
+            if (act == PIANO_NOTE) {
+                piano_play_midi(&st, st.last_midi,
+                                g_piano_durs[st.dur_idx]);
+            } else if (act == PIANO_PLAY) {
+                for (int i = 0; i < st.rec_len; i++) {
+                    piano_play_midi(&st, st.rec[i],
+                                    g_piano_durs[st.dur_idx]);
+                    if (piano_quit_pending(read_key))
+                        break;
+                }
+            } else if (act == PIANO_DEMO) {
+                int base = (st.octave + 1) * 12;
+                for (int i = 0; i < piano_demo_count(); i++) {
+                    int off, beats;
+                    piano_demo_note(i, &off, &beats);
+                    piano_play_midi(&st, base + off, beats * 300);
+                    if (piano_quit_pending(read_key))
+                        break;
+                }
+            } else if (act != PIANO_NONE) {
+                piano_draw(&st, -1);
+            }
+        }
+        stall_ms(4);
+    }
+    char line[96];
+    scopy(line, "piano: quit");
+    if (st.rec_len) {
+        sappend(line, "  (");
+        fmt_num(line, (int)sizeof(line), st.rec_len);
+        sappend(line, " notes were recorded)");
+    }
+    if (st.audio_ok == 0)
+        sappend(line, "  - no audio output (run audio)");
+    print_line(line);
+    redraw_shell_full();
+}
+
+/* --- 2048: slide-and-merge tile game --------------------------------
+ * Rotation (c) games: third native game after Snake and Mines.
+ * Arrows/WASD/hjkl slide all tiles; equal tiles merge once per
+ * move (2 2 2 2 -> 4 4, never 8), a new 2 (90%) or 4 (10%)
+ * spawns only after a move that changed the board, U undoes one
+ * move (including out of game over), R restarts, Esc/q quits.
+ * Reaching 2048 shows a banner but play continues. Pure core
+ * (slide/merge, spawn, undo, game-over) is host-tested in
+ * tools/g2048_test.c. */
+enum { G2048_UP = 0, G2048_DOWN, G2048_LEFT, G2048_RIGHT };
+typedef struct {
+    int cell[16];               /* row-major, 0 = empty */
+    int prev[16];               /* board before the last move */
+    int score, prev_score;
+    int moves, prev_moves;
+    int can_undo;
+    int over;                   /* no empty cell and no merge */
+    int won;                    /* a 2048 tile is on the board */
+    int last_spawn;             /* cell index, -1 = none */
+    int last_gain;              /* score gained by the last move */
+    u32 rng;
+} g2048_game;
+static int g_g2048_best;        /* session best score */
+
+static u32 g2048_rand(g2048_game *g)
+{
+    u32 v = g->rng ? g->rng : 0x9e3779b9u;
+    v ^= v << 13;
+    v ^= v >> 17;
+    v ^= v << 5;
+    g->rng = v;
+    return v;
+}
+/* Spawn a 2 (90%) or 4 (10%) on a uniformly chosen empty cell. */
+static int g2048_spawn(g2048_game *g)
+{
+    int empty = 0;
+    for (int i = 0; i < 16; i++)
+        if (!g->cell[i])
+            empty++;
+    if (!empty)
+        return 0;
+    int pick = (int)(g2048_rand(g) % (u32)empty);
+    for (int i = 0; i < 16; i++) {
+        if (g->cell[i])
+            continue;
+        if (pick-- == 0) {
+            g->cell[i] = g2048_rand(g) % 10 == 0 ? 4 : 2;
+            g->last_spawn = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+static int g2048_max_tile(const g2048_game *g)
+{
+    int m = 0;
+    for (int i = 0; i < 16; i++)
+        if (g->cell[i] > m)
+            m = g->cell[i];
+    return m;
+}
+static int g2048_can_move(const g2048_game *g)
+{
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++) {
+            int v = g->cell[y * 4 + x];
+            if (!v)
+                return 1;
+            if (x < 3 && g->cell[y * 4 + x + 1] == v)
+                return 1;
+            if (y < 3 && g->cell[(y + 1) * 4 + x] == v)
+                return 1;
+        }
+    return 0;
+}
+static void g2048_init(g2048_game *g, u32 seed)
+{
+    for (int i = 0; i < 16; i++) {
+        g->cell[i] = 0;
+        g->prev[i] = 0;
+    }
+    g->score = 0;
+    g->prev_score = 0;
+    g->moves = 0;
+    g->prev_moves = 0;
+    g->can_undo = 0;
+    g->over = 0;
+    g->won = 0;
+    g->last_spawn = -1;
+    g->last_gain = 0;
+    g->rng = seed ? seed : 0x2545f491u;
+    g2048_spawn(g);
+    g2048_spawn(g);
+}
+/* Slide in dir. Returns 1 when the board changed (then a tile
+ * spawns and undo is armed); a slide into a wall changes nothing
+ * and spawns nothing. Merged value lands in g->last_gain. */
+static int g2048_move(g2048_game *g, int dir)
+{
+    if (g->over || dir < 0 || dir > 3)
+        return 0;
+    int next[16];
+    for (int i = 0; i < 16; i++)
+        next[i] = 0;
+    int gain = 0;
+    for (int line = 0; line < 4; line++) {
+        int idx[4], vals[4], n = 0;
+        for (int j = 0; j < 4; j++) {
+            if (dir == G2048_LEFT)
+                idx[j] = line * 4 + j;
+            else if (dir == G2048_RIGHT)
+                idx[j] = line * 4 + (3 - j);
+            else if (dir == G2048_UP)
+                idx[j] = j * 4 + line;
+            else
+                idx[j] = (3 - j) * 4 + line;
+            if (g->cell[idx[j]])
+                vals[n++] = g->cell[idx[j]];
+        }
+        int out = 0;
+        for (int j = 0; j < n; j++) {
+            if (j + 1 < n && vals[j] == vals[j + 1]) {
+                next[idx[out++]] = vals[j] * 2;
+                gain += vals[j] * 2;
+                j++;            /* merged tile cannot merge again */
+            } else {
+                next[idx[out++]] = vals[j];
+            }
+        }
+    }
+    int changed = 0;
+    for (int i = 0; i < 16; i++)
+        if (next[i] != g->cell[i])
+            changed = 1;
+    if (!changed)
+        return 0;
+    for (int i = 0; i < 16; i++) {
+        g->prev[i] = g->cell[i];
+        g->cell[i] = next[i];
+    }
+    g->prev_score = g->score;
+    g->prev_moves = g->moves;
+    g->can_undo = 1;
+    g->score += gain;
+    g->last_gain = gain;
+    g->moves++;
+    g2048_spawn(g);
+    g->won = g2048_max_tile(g) >= 2048;
+    g->over = !g2048_can_move(g);
+    if (g->score > g_g2048_best)
+        g_g2048_best = g->score;
+    return 1;
+}
+static int g2048_undo(g2048_game *g)
+{
+    if (!g->can_undo)
+        return 0;
+    for (int i = 0; i < 16; i++)
+        g->cell[i] = g->prev[i];
+    g->score = g->prev_score;
+    g->moves = g->prev_moves;
+    g->can_undo = 0;
+    g->over = 0;
+    g->won = g2048_max_tile(g) >= 2048;
+    g->last_spawn = -1;
+    g->last_gain = 0;
+    return 1;
+}
+/* Direction for a typing key, or -1. */
+static int g2048_dir_for_key(int key)
+{
+    if (key >= 'A' && key <= 'Z')
+        key = key - 'A' + 'a';
+    if (key == 'w' || key == 'k')
+        return G2048_UP;
+    if (key == 's' || key == 'j')
+        return G2048_DOWN;
+    if (key == 'a' || key == 'h')
+        return G2048_LEFT;
+    if (key == 'd' || key == 'l')
+        return G2048_RIGHT;
+    return -1;
+}
+static u32 g2048_tile_color(int v)
+{
+    switch (v) {
+    case 2:    return 0x3a4a5e;
+    case 4:    return 0x2f5d6e;
+    case 8:    return 0x2a7f8f;
+    case 16:   return 0x2f9e7a;
+    case 32:   return 0x46c26a;
+    case 64:   return 0x8fc24a;
+    case 128:  return 0xd9b84a;
+    case 256:  return 0xe8c15a;
+    case 512:  return 0xe8a34a;
+    case 1024: return 0xe87a4a;
+    case 2048: return 0xe5484d;
+    default:   return v > 2048 ? 0xb83a6e : 0x232f42;
+    }
+}
+
+static void g2048_draw(const g2048_game *g)
+{
+    /* Window clamps to the logical desktop (scale-safe, as Piano). */
+    int ww = g_design_w - 32 < 560 ? g_design_w - 32 : 560;
+    int wh = g_design_h - 110 < 620 ? g_design_h - 110 : 620;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "2048");
+    char line[128];
+    scopy(line, "score ");
+    fmt_num(line, (int)sizeof(line), g->score);
+    if (g->last_gain) {
+        sappend(line, " (+");
+        fmt_num(line, (int)sizeof(line), g->last_gain);
+        sappend(line, ")");
+    }
+    sappend(line, "   best ");
+    fmt_num(line, (int)sizeof(line), g_g2048_best);
+    sappend(line, "   moves ");
+    fmt_num(line, (int)sizeof(line), g->moves);
+    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
+              COL_DIM, line);
+    const char *status = "Slide tiles, merge equals, reach 2048";
+    u32 status_col = COL_DIM;
+    if (g->over) {
+        status = "No moves left - U undo, R restart";
+        status_col = 0xe5484d;
+    } else if (g->won) {
+        status = "2048! Keep going for a bigger tile";
+        status_col = COL_GOLD;
+    }
+    draw_text(wx + 28, wy + 62, 1, 0, status_col, status);
+    int board = ww - 56;
+    if (board > wh - 150)
+        board = wh - 150;
+    if (board < 160)
+        board = 160;
+    int bx = wx + (ww - board) / 2;
+    int by = wy + 92;
+    int gap = 10;
+    int tile = (board - gap * 5) / 4;
+    rounded_rect(bx, by, board, board, 16, 0x0d141f);
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++) {
+            int i = y * 4 + x;
+            int v = g->cell[i];
+            int tx = bx + gap + x * (tile + gap);
+            int ty = by + gap + y * (tile + gap);
+            rounded_rect(tx, ty, tile, tile, 10,
+                         g2048_tile_color(v));
+            if (i == g->last_spawn)
+                rounded_frame_alpha(tx, ty, tile, tile, 10,
+                                    COL_ACCENT, 255);
+            if (!v)
+                continue;
+            char num[16];
+            num[0] = 0;
+            fmt_num(num, (int)sizeof(num), v);
+            int scale = text_width(2, 0, num) <= tile - 12 ? 2 : 1;
+            u32 col = v >= 128 && v <= 512 ? 0x1a2432 : COL_TEXT;
+            draw_text(tx + tile / 2 - text_width(scale, 0, num) / 2,
+                      ty + tile / 2 - 8 * scale, scale, 0, col, num);
+        }
+    const char *foot = "Arrows/WASD/hjkl slide   U undo   "
+                       "R restart   Esc quit";
+    if (text_width(1, 0, foot) > ww - 40)
+        foot = "Arrows slide  U undo  R restart  Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+static void run_g2048(void)
+{
+    if (!g_graphics) {
+        print_line("2048: needs the graphical desktop");
+        return;
+    }
+    static g2048_game g;
+    g2048_init(&g, (u32)read_tsc() ^ (u32)(read_tsc() >> 32));
+    g2048_draw(&g);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* WASD must stay WASD */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            int dir = -1;
+            if (key.scan_code == 1)
+                dir = G2048_UP;
+            else if (key.scan_code == 2)
+                dir = G2048_DOWN;
+            else if (key.scan_code == 3)
+                dir = G2048_RIGHT;
+            else if (key.scan_code == 4)
+                dir = G2048_LEFT;
+            else if (ch < 128)
+                dir = g2048_dir_for_key((int)ch);
+            if (dir >= 0) {
+                int was_won = g.won;
+                if (g2048_move(&g, dir)) {
+                    if (g.over)
+                        hda_beep(160, 260);
+                    else if (g.won && !was_won)
+                        hda_beep(1175, 220);
+                    else if (g.last_gain)
+                        hda_beep(520, 30);
+                    g2048_draw(&g);
+                }
+            } else if (ch == 'u' || ch == 'U') {
+                if (g2048_undo(&g))
+                    g2048_draw(&g);
+            } else if (ch == 'r' || ch == 'R' ||
+                       ((ch == '\r' || ch == '\n') && g.over)) {
+                g2048_init(&g, (u32)read_tsc() ^
+                               (u32)(read_tsc() >> 32));
+                g2048_draw(&g);
+            }
+        }
+        stall_ms(4);
+    }
+    char line[96];
+    scopy(line, "2048: ");
+    sappend(line, g.over ? "game over" : "quit");
+    sappend(line, "  score ");
+    fmt_num(line, (int)sizeof(line), g.score);
+    sappend(line, "  best tile ");
+    fmt_num(line, (int)sizeof(line), g2048_max_tile(&g));
+    if (g_g2048_best) {
+        sappend(line, "  best score ");
+        fmt_num(line, (int)sizeof(line), g_g2048_best);
+    }
+    print_line(line);
+    redraw_shell_full();
+}
+
+/* --- Blocks: falling-block puzzle game -------------------------------
+ * Rotation (c) games: fourth native game after Snake, Mines and
+ * 2048. Seven tetrominoes from a shuffled 7-bag (every bag holds
+ * each piece once), 10x20 well, ghost piece, next + hold (C, once
+ * per piece), soft drop (Down/S/J, +1/cell), hard drop (Space,
+ * +2/cell), rotate CW (Up/W/K/X) and CCW (Z) with simple wall
+ * kicks, 450 ms lock delay (move/rotate resets it, max 12 resets),
+ * P pause, R restart, Esc/q quit. Lines score 100/300/500/800 x
+ * level; level rises every 10 lines and gravity speeds up. Best
+ * score persists in ~/blocks.txt in the mutable FS (survives via
+ * FS.DAT like paint.txt). Pure core (bag, collide, rotate/kick,
+ * lock, line clear, scoring, hold, game over) is host-tested in
+ * tools/blocks_test.c. */
+#define BLOCKS_W 10
+#define BLOCKS_H 20
+enum { BLOCKS_I = 0, BLOCKS_O, BLOCKS_T, BLOCKS_S, BLOCKS_Z,
+       BLOCKS_J, BLOCKS_L, BLOCKS_PIECES };
+/* Base cells relative to the pivot, rotation state 0. */
+static const int g_blocks_base[BLOCKS_PIECES][4][2] = {
+    {{-1, 0}, {0, 0}, {1, 0}, {2, 0}},      /* I */
+    {{0, 0}, {1, 0}, {0, 1}, {1, 1}},       /* O */
+    {{-1, 0}, {0, 0}, {1, 0}, {0, 1}},      /* T */
+    {{0, 0}, {1, 0}, {-1, 1}, {0, 1}},      /* S */
+    {{-1, 0}, {0, 0}, {0, 1}, {1, 1}},      /* Z */
+    {{-1, -1}, {-1, 0}, {0, 0}, {1, 0}},    /* J */
+    {{1, -1}, {-1, 0}, {0, 0}, {1, 0}},     /* L */
+};
+static const u32 g_blocks_colors[BLOCKS_PIECES] = {
+    0x38b6c9, 0xe8c15a, 0x8b5cf6, 0x46c26a,
+    0xe5484d, 0x2f6fed, 0xe87a4a,
+};
+typedef struct {
+    unsigned char cell[BLOCKS_W * BLOCKS_H]; /* 0 empty, else piece+1 */
+    int piece, rot, px, py;     /* falling piece + pivot position */
+    int next;                   /* preview piece */
+    int hold;                   /* held piece, -1 = none */
+    int can_hold;
+    int bag[BLOCKS_PIECES], bag_pos;
+    int score, lines, pieces;   /* pieces = locked count */
+    int last_lines, last_gain;  /* from the most recent lock */
+    int over;
+    u32 rng;
+} blocks_game;
+static int g_blocks_best;       /* best score (loaded from FS) */
+
+static u32 blocks_rand(blocks_game *g)
+{
+    u32 v = g->rng ? g->rng : 0x9e3779b9u;
+    v ^= v << 13;
+    v ^= v >> 17;
+    v ^= v << 5;
+    g->rng = v;
+    return v;
+}
+/* Cells of piece in rotation state rot (0..3, CW steps). */
+static void blocks_cells(int piece, int rot, int out[4][2])
+{
+    for (int i = 0; i < 4; i++) {
+        int x = g_blocks_base[piece][i][0];
+        int y = g_blocks_base[piece][i][1];
+        if (piece != BLOCKS_O)
+            for (int r = 0; r < (rot & 3); r++) {
+                int t = x;
+                x = -y;         /* CW in screen coords (y down) */
+                y = t;
+            }
+        out[i][0] = x;
+        out[i][1] = y;
+    }
+}
+static int blocks_collide(const blocks_game *g, int piece, int rot,
+                          int px, int py)
+{
+    int c[4][2];
+    blocks_cells(piece, rot, c);
+    for (int i = 0; i < 4; i++) {
+        int x = px + c[i][0], y = py + c[i][1];
+        if (x < 0 || x >= BLOCKS_W || y >= BLOCKS_H)
+            return 1;
+        if (y >= 0 && g->cell[y * BLOCKS_W + x])
+            return 1;
+    }
+    return 0;
+}
+/* Draw the next piece from the 7-bag, refilling (shuffled) when
+ * the bag runs out, so every 7 pieces contain each kind once. */
+static int blocks_draw_piece(blocks_game *g)
+{
+    if (g->bag_pos >= BLOCKS_PIECES) {
+        for (int i = 0; i < BLOCKS_PIECES; i++)
+            g->bag[i] = i;
+        for (int i = BLOCKS_PIECES - 1; i > 0; i--) {
+            int j = (int)(blocks_rand(g) % (u32)(i + 1));
+            int t = g->bag[i];
+            g->bag[i] = g->bag[j];
+            g->bag[j] = t;
+        }
+        g->bag_pos = 0;
+    }
+    return g->bag[g->bag_pos++];
+}
+static void blocks_spawn(blocks_game *g, int piece)
+{
+    g->piece = piece;
+    g->rot = 0;
+    g->px = 4;
+    g->py = 1;
+    if (blocks_collide(g, piece, 0, g->px, g->py))
+        g->over = 1;
+}
+static void blocks_init(blocks_game *g, u32 seed)
+{
+    for (int i = 0; i < BLOCKS_W * BLOCKS_H; i++)
+        g->cell[i] = 0;
+    g->hold = -1;
+    g->can_hold = 1;
+    g->bag_pos = BLOCKS_PIECES; /* force a fresh bag */
+    g->score = 0;
+    g->lines = 0;
+    g->pieces = 0;
+    g->last_lines = 0;
+    g->last_gain = 0;
+    g->over = 0;
+    g->rng = seed ? seed : 0x2545f491u;
+    blocks_spawn(g, blocks_draw_piece(g));
+    g->next = blocks_draw_piece(g);
+}
+static int blocks_level(const blocks_game *g)
+{
+    return g->lines / 10 + 1;
+}
+/* Gravity period: 800 ms at level 1, 65 ms faster per level. */
+static int blocks_interval_ms(int level)
+{
+    int ms = 800 - (level - 1) * 65;
+    return ms < 60 ? 60 : ms;
+}
+static int blocks_move(blocks_game *g, int dx)
+{
+    if (g->over ||
+        blocks_collide(g, g->piece, g->rot, g->px + dx, g->py))
+        return 0;
+    g->px += dx;
+    return 1;
+}
+/* Rotate dir (+1 CW, -1 CCW) with simple kicks. Returns 1 when
+ * the rotation (possibly kicked) was applied. */
+static int blocks_rotate(blocks_game *g, int dir)
+{
+    static const int kicks[8][2] = {
+        {0, 0}, {-1, 0}, {1, 0}, {-2, 0},
+        {2, 0}, {0, -1}, {-1, -1}, {1, -1},
+    };
+    if (g->over || g->piece == BLOCKS_O)
+        return 0;
+    int rot = (g->rot + (dir > 0 ? 1 : 3)) & 3;
+    for (int i = 0; i < 8; i++) {
+        int px = g->px + kicks[i][0];
+        int py = g->py + kicks[i][1];
+        if (!blocks_collide(g, g->piece, rot, px, py)) {
+            g->rot = rot;
+            g->px = px;
+            g->py = py;
+            return 1;
+        }
+    }
+    return 0;
+}
+static int blocks_grounded(const blocks_game *g)
+{
+    return blocks_collide(g, g->piece, g->rot, g->px, g->py + 1);
+}
+/* Where the piece would land if hard-dropped (ghost row). */
+static int blocks_ghost_y(const blocks_game *g)
+{
+    int y = g->py;
+    while (!blocks_collide(g, g->piece, g->rot, g->px, y + 1))
+        y++;
+    return y;
+}
+/* Lock the falling piece, clear full rows, score, spawn next.
+ * Sets last_lines/last_gain. Locking partly above the well is
+ * game over, as is a spawn that collides. */
+static void blocks_lock(blocks_game *g)
+{
+    int c[4][2];
+    blocks_cells(g->piece, g->rot, c);
+    int above = 0;
+    for (int i = 0; i < 4; i++) {
+        int x = g->px + c[i][0], y = g->py + c[i][1];
+        if (y < 0)
+            above = 1;
+        else
+            g->cell[y * BLOCKS_W + x] =
+                (unsigned char)(g->piece + 1);
+    }
+    int cleared = 0;
+    int write = BLOCKS_H - 1;
+    for (int y = BLOCKS_H - 1; y >= 0; y--) {
+        int full = 1;
+        for (int x = 0; x < BLOCKS_W; x++)
+            if (!g->cell[y * BLOCKS_W + x])
+                full = 0;
+        if (full) {
+            cleared++;
+            continue;
+        }
+        if (write != y)
+            for (int x = 0; x < BLOCKS_W; x++)
+                g->cell[write * BLOCKS_W + x] =
+                    g->cell[y * BLOCKS_W + x];
+        write--;
+    }
+    for (; write >= 0; write--)
+        for (int x = 0; x < BLOCKS_W; x++)
+            g->cell[write * BLOCKS_W + x] = 0;
+    static const int line_score[5] = {0, 100, 300, 500, 800};
+    int gain = line_score[cleared] * blocks_level(g);
+    g->score += gain;
+    g->lines += cleared;
+    g->pieces++;
+    g->last_lines = cleared;
+    g->last_gain = gain;
+    g->can_hold = 1;
+    if (above) {
+        g->over = 1;
+        return;
+    }
+    blocks_spawn(g, g->next);
+    g->next = blocks_draw_piece(g);
+}
+/* One gravity step: fall one row, or lock when grounded.
+ * Returns 1 fell, 2 locked, 0 game already over. */
+static int blocks_step(blocks_game *g)
+{
+    if (g->over)
+        return 0;
+    if (!blocks_grounded(g)) {
+        g->py++;
+        return 1;
+    }
+    blocks_lock(g);
+    return 2;
+}
+/* Soft drop one row (+1 point). Returns 0 when grounded; the
+ * caller decides whether that locks immediately. */
+static int blocks_soft_drop(blocks_game *g)
+{
+    if (g->over || blocks_grounded(g))
+        return 0;
+    g->py++;
+    g->score += 1;
+    return 1;
+}
+/* Hard drop (+2/cell) and lock. Returns the drop distance. */
+static int blocks_hard_drop(blocks_game *g)
+{
+    if (g->over)
+        return 0;
+    int dist = blocks_ghost_y(g) - g->py;
+    g->py += dist;
+    g->score += 2 * dist;
+    blocks_lock(g);
+    return dist;
+}
+/* Hold/swap the falling piece, once per piece. */
+static int blocks_hold(blocks_game *g)
+{
+    if (g->over || !g->can_hold)
+        return 0;
+    int cur = g->piece;
+    if (g->hold < 0) {
+        g->hold = cur;
+        blocks_spawn(g, g->next);
+        g->next = blocks_draw_piece(g);
+    } else {
+        int held = g->hold;
+        g->hold = cur;
+        blocks_spawn(g, held);
+    }
+    g->can_hold = 0;
+    return 1;
+}
+enum {
+    BLOCKS_NONE = 0, BLOCKS_LEFT, BLOCKS_RIGHT, BLOCKS_SOFT,
+    BLOCKS_CW, BLOCKS_CCW, BLOCKS_DROP, BLOCKS_HOLD, BLOCKS_PAUSE
+};
+/* Action for a typing key, or BLOCKS_NONE. */
+static int blocks_key_action(int key)
+{
+    if (key >= 'A' && key <= 'Z')
+        key = key - 'A' + 'a';
+    if (key == 'a' || key == 'h')
+        return BLOCKS_LEFT;
+    if (key == 'd' || key == 'l')
+        return BLOCKS_RIGHT;
+    if (key == 's' || key == 'j')
+        return BLOCKS_SOFT;
+    if (key == 'w' || key == 'k' || key == 'x')
+        return BLOCKS_CW;
+    if (key == 'z')
+        return BLOCKS_CCW;
+    if (key == ' ')
+        return BLOCKS_DROP;
+    if (key == 'c')
+        return BLOCKS_HOLD;
+    if (key == 'p')
+        return BLOCKS_PAUSE;
+    return BLOCKS_NONE;
+}
+/* Best score from ~/blocks.txt content ("best 1234" or "1234"). */
+static int blocks_parse_best(const char *s)
+{
+    if (!s)
+        return 0;
+    while (*s && (*s < '0' || *s > '9'))
+        s++;
+    int v = 0;
+    while (*s >= '0' && *s <= '9') {
+        if (v < 100000000)
+            v = v * 10 + (*s - '0');
+        s++;
+    }
+    return v;
+}
+
+static void blocks_draw_mini(int x, int y, int piece, int cell,
+                             int dim)
+{
+    if (piece < 0) {
+        draw_text(x + cell, y + cell / 2, 1, 0, COL_FAINT, "-");
+        return;
+    }
+    int c[4][2];
+    blocks_cells(piece, 0, c);
+    for (int i = 0; i < 4; i++)
+        rounded_rect(x + (c[i][0] + 1) * cell + 1,
+                     y + (c[i][1] + 1) * cell + 1,
+                     cell - 2, cell - 2, 3,
+                     dim ? 0x3a4656 : g_blocks_colors[piece]);
+}
+static void blocks_draw(const blocks_game *g, int paused)
+{
+    /* Window clamps to the logical desktop (scale-safe, as 2048). */
+    int ww = g_design_w - 32 < 560 ? g_design_w - 32 : 560;
+    int wh = g_design_h - 110 < 660 ? g_design_h - 110 : 660;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Blocks");
+    char line[128];
+    scopy(line, "score ");
+    fmt_num(line, (int)sizeof(line), g->score);
+    sappend(line, "   best ");
+    fmt_num(line, (int)sizeof(line),
+            g->score > g_blocks_best ? g->score : g_blocks_best);
+    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
+              COL_DIM, line);
+    int cell = (wh - 170) / BLOCKS_H;
+    if (cell > 26)
+        cell = 26;
+    if (cell < 12)
+        cell = 12;
+    int bw = cell * BLOCKS_W, bh = cell * BLOCKS_H;
+    int bx = wx + 36, by = wy + 92;
+    rounded_rect(bx - 6, by - 6, bw + 12, bh + 12, 12, 0x0d141f);
+    for (int y = 0; y < BLOCKS_H; y++)
+        for (int x = 0; x < BLOCKS_W; x++) {
+            int v = g->cell[y * BLOCKS_W + x];
+            if (v)
+                rounded_rect(bx + x * cell + 1, by + y * cell + 1,
+                             cell - 2, cell - 2, 3,
+                             g_blocks_colors[v - 1]);
+            else
+                rect(bx + x * cell + cell / 2 - 1,
+                     by + y * cell + cell / 2 - 1, 2, 2, 0x1c2736);
+        }
+    if (!g->over) {
+        int c[4][2];
+        blocks_cells(g->piece, g->rot, c);
+        int gy = blocks_ghost_y(g);
+        if (gy != g->py)
+            for (int i = 0; i < 4; i++) {
+                int x = g->px + c[i][0], y = gy + c[i][1];
+                if (y >= 0)
+                    rounded_frame_alpha(bx + x * cell + 1,
+                                        by + y * cell + 1,
+                                        cell - 2, cell - 2, 3,
+                                        g_blocks_colors[g->piece],
+                                        120);
+            }
+        for (int i = 0; i < 4; i++) {
+            int x = g->px + c[i][0], y = g->py + c[i][1];
+            if (y >= 0)
+                rounded_rect(bx + x * cell + 1, by + y * cell + 1,
+                             cell - 2, cell - 2, 3,
+                             g_blocks_colors[g->piece]);
+        }
+    }
+    /* Side panel: next, hold, stats. */
+    int sx = bx + bw + 36;
+    int mini = cell > 18 ? 18 : cell;
+    draw_text(sx, by, 1, 0, COL_DIM, "NEXT");
+    blocks_draw_mini(sx, by + 22, g->next, mini, 0);
+    draw_text(sx, by + 22 + mini * 3 + 14, 1, 0, COL_DIM, "HOLD (C)");
+    blocks_draw_mini(sx, by + 22 + mini * 3 + 36, g->hold, mini,
+                     !g->can_hold);
+    int sy = by + 22 + mini * 6 + 64;
+    const char *labels[3] = {"level", "lines", "pieces"};
+    int values[3];
+    values[0] = blocks_level(g);
+    values[1] = g->lines;
+    values[2] = g->pieces;
+    for (int i = 0; i < 3; i++) {
+        scopy(line, labels[i]);
+        sappend(line, " ");
+        fmt_num(line, (int)sizeof(line), values[i]);
+        draw_text(sx, sy + i * 24, 1, 0, COL_TEXT, line);
+    }
+    if (g->last_lines) {
+        scopy(line, g->last_lines == 4 ? "4 lines! +" : "+");
+        fmt_num(line, (int)sizeof(line), g->last_gain);
+        draw_text(sx, sy + 3 * 24 + 8, 1, 0, COL_GOLD, line);
+    }
+    if (paused || g->over) {
+        const char *msg = g->over ? "Game over - R restart"
+                                  : "Paused - P resume";
+        int mw = text_width(1, 0, msg) + 36;
+        int mx = bx + (bw - mw) / 2, my = by + bh / 2 - 22;
+        rounded_rect(mx, my, mw, 44, 12, 0x111927);
+        rounded_frame_alpha(mx, my, mw, 44, 12,
+                            g->over ? 0xe5484d : COL_ACCENT, 200);
+        draw_text(mx + 18, my + 14, 1, 0,
+                  g->over ? 0xe5484d : COL_TEXT, msg);
+    }
+    const char *foot = "Arrows move/drop  Up/X rotate  Z back  "
+                       "Space hard drop  C hold  P pause  Esc quit";
+    if (text_width(1, 0, foot) > ww - 40)
+        foot = "Arrows  Space drop  C hold  P pause  Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+static void run_blocks(void)
+{
+    if (!g_graphics) {
+        print_line("blocks: needs the graphical desktop");
+        return;
+    }
+    int node = fs_resolve("~/blocks.txt");
+    if (node >= 0 && !g_nodes[node].is_dir) {
+        int saved = blocks_parse_best(g_nodes[node].content);
+        if (saved > g_blocks_best)
+            g_blocks_best = saved;
+    }
+    static blocks_game g;
+    blocks_init(&g, (u32)read_tsc() ^ (u32)(read_tsc() >> 32));
+    int paused = 0, resets = 0, seen_pieces = 0;
+    blocks_draw(&g, paused);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    u64 next_step = read_tsc();
+    u64 lock_deadline = 0;      /* tsc when a grounded piece locks */
+    for (;;) {
+        g_ime_context = 0;      /* WASD must stay WASD */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            int act = BLOCKS_NONE;
+            if (key.scan_code == 1)
+                act = BLOCKS_CW;
+            else if (key.scan_code == 2)
+                act = BLOCKS_SOFT;
+            else if (key.scan_code == 3)
+                act = BLOCKS_RIGHT;
+            else if (key.scan_code == 4)
+                act = BLOCKS_LEFT;
+            else if (ch < 128)
+                act = blocks_key_action((int)ch);
+            if (act == BLOCKS_PAUSE && !g.over) {
+                paused = !paused;
+                next_step = read_tsc();
+                lock_deadline = 0;
+                blocks_draw(&g, paused);
+            } else if ((ch == 'r' || ch == 'R' ||
+                        ((ch == '\r' || ch == '\n') && g.over)) &&
+                       act == BLOCKS_NONE) {
+                if (g.score > g_blocks_best)
+                    g_blocks_best = g.score;
+                blocks_init(&g, (u32)read_tsc() ^
+                                 (u32)(read_tsc() >> 32));
+                paused = 0;
+                resets = 0;
+                seen_pieces = 0;
+                next_step = read_tsc();
+                lock_deadline = 0;
+                blocks_draw(&g, paused);
+            } else if (!paused && !g.over && act != BLOCKS_NONE) {
+                int changed = 0, locked = 0;
+                if (act == BLOCKS_LEFT)
+                    changed = blocks_move(&g, -1);
+                else if (act == BLOCKS_RIGHT)
+                    changed = blocks_move(&g, 1);
+                else if (act == BLOCKS_CW)
+                    changed = blocks_rotate(&g, 1);
+                else if (act == BLOCKS_CCW)
+                    changed = blocks_rotate(&g, -1);
+                else if (act == BLOCKS_SOFT) {
+                    if (blocks_soft_drop(&g)) {
+                        changed = 1;
+                        next_step = read_tsc();
+                    } else {
+                        blocks_lock(&g);   /* pressed into floor */
+                        locked = 1;
+                    }
+                } else if (act == BLOCKS_DROP) {
+                    blocks_hard_drop(&g);
+                    locked = 1;
+                    hda_beep(220, 30);
+                } else if (act == BLOCKS_HOLD) {
+                    changed = blocks_hold(&g);
+                    if (changed)
+                        next_step = read_tsc();
+                }
+                if (locked) {
+                    if (g.over)
+                        hda_beep(160, 260);
+                    else if (g.last_lines == 4)
+                        hda_beep(1175, 160);
+                    else if (g.last_lines)
+                        hda_beep(660 + g.last_lines * 110, 80);
+                    next_step = read_tsc();
+                    lock_deadline = 0;
+                    changed = 1;
+                } else if (changed && blocks_grounded(&g) &&
+                           resets < 12 && g_tsc_per_ms) {
+                    /* Lock-delay reset, capped per piece. */
+                    lock_deadline = read_tsc() +
+                                    g_tsc_per_ms * 450;
+                    resets++;
+                }
+                if (changed)
+                    blocks_draw(&g, paused);
+            }
+        }
+        if (g.pieces != seen_pieces) {
+            seen_pieces = g.pieces;
+            resets = 0;
+        }
+        if (!paused && !g.over) {
+            u64 now = read_tsc();
+            if (blocks_grounded(&g)) {
+                if (!g_tsc_per_ms) {
+                    blocks_lock(&g);
+                    blocks_draw(&g, paused);
+                } else if (!lock_deadline) {
+                    lock_deadline = now + g_tsc_per_ms * 450;
+                } else if (now >= lock_deadline) {
+                    blocks_lock(&g);
+                    lock_deadline = 0;
+                    next_step = read_tsc();
+                    if (g.over)
+                        hda_beep(160, 260);
+                    else if (g.last_lines == 4)
+                        hda_beep(1175, 160);
+                    else if (g.last_lines)
+                        hda_beep(660 + g.last_lines * 110, 80);
+                    else
+                        hda_beep(300, 25);
+                    blocks_draw(&g, paused);
+                }
+            } else {
+                lock_deadline = 0;
+                u64 step_ticks = g_tsc_per_ms
+                    ? g_tsc_per_ms *
+                          (u64)blocks_interval_ms(blocks_level(&g))
+                    : 0;
+                if (!step_ticks || now >= next_step) {
+                    blocks_step(&g);    /* not grounded: falls */
+                    blocks_draw(&g, paused);
+                    next_step = read_tsc() + step_ticks;
+                    if (!step_ticks)
+                        stall_ms((u64)blocks_interval_ms(
+                                     blocks_level(&g)));
+                }
+            }
+        }
+        stall_ms(4);
+    }
+    if (g.score > g_blocks_best) {
+        g_blocks_best = g.score;
+        char buf[32];
+        scopy(buf, "best ");
+        fmt_num(buf, (int)sizeof(buf), g_blocks_best);
+        sappend(buf, "\n");
+        if (fs_write_file("~/blocks.txt", buf))
+            fs_save_if_changed();
+    }
+    char line[96];
+    scopy(line, "blocks: ");
+    sappend(line, g.over ? "game over" : "quit");
+    sappend(line, "  score ");
+    fmt_num(line, (int)sizeof(line), g.score);
+    sappend(line, "  lines ");
+    fmt_num(line, (int)sizeof(line), g.lines);
+    sappend(line, "  best ");
+    fmt_num(line, (int)sizeof(line), g_blocks_best);
+    print_line(line);
+    redraw_shell_full();
+}
+
+/* --- Paint: keyboard-first pixel canvas ------------------------------
+ * Rotation (a) GUI apps: a 64x36 (16:9) canvas with a 16-color
+ * palette. Arrows/hjkl move the cursor, Space toggles the pen
+ * (moving with the pen down draws a stroke), Enter stamps once,
+ * Tab / 1-9,0 pick a color, E is the eraser (paper color),
+ * B cycles brush size 1-3, F flood-fills, C clears (twice to
+ * confirm), U undoes the last stroke/fill/clear, S saves to
+ * ~/paint.txt in the mutable FS (hex-digit rows, so it survives
+ * via FS.DAT like notes.txt) and the saved picture is loaded
+ * again on the next launch. Quitting with unsaved changes asks
+ * for a second Esc/q. Pure core (stamp, fill, undo, encode /
+ * decode) is host-tested in tools/paint_test.c. */
+#define PAINT_W 64
+#define PAINT_H 36
+#define PAINT_COLORS 16
+static const u32 g_paint_palette[PAINT_COLORS] = {
+    0xf2efe6, 0x1a2432, 0xe5484d, 0xe87a4a,
+    0xe8c15a, 0x46c26a, 0x2a7f8f, 0x2f6fed,
+    0x8b5cf6, 0xff7eb6, 0x8a5a3b, 0x8b98a5,
+    0x9fd8ff, 0x7ee0b8, 0xf5d7a1, 0xffffff,
+};
+static const char *const g_paint_names[PAINT_COLORS] = {
+    "paper", "ink", "red", "orange", "gold", "green", "teal",
+    "blue", "purple", "pink", "brown", "gray", "sky", "mint",
+    "cream", "white",
+};
+typedef struct {
+    u8 cell[PAINT_W * PAINT_H];
+    u8 prev[PAINT_W * PAINT_H]; /* canvas before last stroke/op */
+    int can_undo;
+    int cx, cy;                 /* cursor */
+    int color;                  /* palette index */
+    int brush;                  /* 1..3 */
+    int pen_down;
+    int dirty;                  /* unsaved changes */
+} paint_state;
+
+static void paint_init(paint_state *st)
+{
+    for (int i = 0; i < PAINT_W * PAINT_H; i++) {
+        st->cell[i] = 0;
+        st->prev[i] = 0;
+    }
+    st->can_undo = 0;
+    st->cx = PAINT_W / 2;
+    st->cy = PAINT_H / 2;
+    st->color = 1;              /* ink */
+    st->brush = 1;
+    st->pen_down = 0;
+    st->dirty = 0;
+}
+static void paint_snapshot(paint_state *st)
+{
+    for (int i = 0; i < PAINT_W * PAINT_H; i++)
+        st->prev[i] = st->cell[i];
+    st->can_undo = 1;
+}
+/* Stamp the brush at the cursor. Returns cells changed. */
+static int paint_stamp(paint_state *st)
+{
+    int changed = 0;
+    int off = (st->brush - 1) / 2;
+    for (int y = 0; y < st->brush; y++)
+        for (int x = 0; x < st->brush; x++) {
+            int px = st->cx - off + x;
+            int py = st->cy - off + y;
+            if (px < 0 || px >= PAINT_W || py < 0 || py >= PAINT_H)
+                continue;
+            if (st->cell[py * PAINT_W + px] != (u8)st->color) {
+                st->cell[py * PAINT_W + px] = (u8)st->color;
+                changed++;
+            }
+        }
+    if (changed)
+        st->dirty = 1;
+    return changed;
+}
+/* Move the cursor (clamped); draws along the way with pen down. */
+static int paint_move(paint_state *st, int dx, int dy)
+{
+    int nx = st->cx + dx, ny = st->cy + dy;
+    if (nx < 0) nx = 0;
+    if (nx >= PAINT_W) nx = PAINT_W - 1;
+    if (ny < 0) ny = 0;
+    if (ny >= PAINT_H) ny = PAINT_H - 1;
+    if (nx == st->cx && ny == st->cy)
+        return 0;
+    st->cx = nx;
+    st->cy = ny;
+    if (st->pen_down)
+        paint_stamp(st);
+    return 1;
+}
+/* Pen down starts a stroke: snapshot once for undo, then stamp. */
+static void paint_set_pen(paint_state *st, int down)
+{
+    if (down && !st->pen_down) {
+        paint_snapshot(st);
+        st->pen_down = 1;
+        paint_stamp(st);
+    } else if (!down) {
+        st->pen_down = 0;
+    }
+}
+/* Flood fill the region under the cursor. Returns cells changed;
+ * filling with the region's own color is a no-op (no snapshot). */
+static int paint_fill(paint_state *st)
+{
+    int start = st->cy * PAINT_W + st->cx;
+    u8 target = st->cell[start];
+    if (target == (u8)st->color)
+        return 0;
+    paint_snapshot(st);
+    static int stack[PAINT_W * PAINT_H];
+    int sp = 0, changed = 0;
+    stack[sp++] = start;
+    st->cell[start] = (u8)st->color;
+    while (sp > 0) {
+        int i = stack[--sp];
+        changed++;
+        int x = i % PAINT_W, y = i / PAINT_W;
+        const int dx[4] = {1, -1, 0, 0};
+        const int dy[4] = {0, 0, 1, -1};
+        for (int d = 0; d < 4; d++) {
+            int px = x + dx[d], py = y + dy[d];
+            if (px < 0 || px >= PAINT_W || py < 0 || py >= PAINT_H)
+                continue;
+            int j = py * PAINT_W + px;
+            if (st->cell[j] == target) {
+                st->cell[j] = (u8)st->color;
+                stack[sp++] = j;
+            }
+        }
+    }
+    st->dirty = 1;
+    return changed;
+}
+static void paint_clear(paint_state *st)
+{
+    paint_snapshot(st);
+    for (int i = 0; i < PAINT_W * PAINT_H; i++)
+        st->cell[i] = 0;
+    st->pen_down = 0;
+    st->dirty = 1;
+}
+static int paint_undo(paint_state *st)
+{
+    if (!st->can_undo)
+        return 0;
+    for (int i = 0; i < PAINT_W * PAINT_H; i++)
+        st->cell[i] = st->prev[i];
+    st->can_undo = 0;
+    st->pen_down = 0;
+    st->dirty = 1;
+    return 1;
+}
+/* Serialize as a header line plus hex-digit rows (fits the 8 KiB
+ * FS node content). Returns length, or 0 if cap is too small. */
+static int paint_encode(const paint_state *st, char *out, int cap)
+{
+    static const char hexd[] = "0123456789abcdef";
+    const char *hdr = "MASSANGO PAINT 64 36\n";
+    int need = slen(hdr) + PAINT_H * (PAINT_W + 1) + 1;
+    if (cap < need)
+        return 0;
+    int pos = 0;
+    for (int i = 0; hdr[i]; i++)
+        out[pos++] = hdr[i];
+    for (int y = 0; y < PAINT_H; y++) {
+        for (int x = 0; x < PAINT_W; x++)
+            out[pos++] = hexd[st->cell[y * PAINT_W + x] & 15];
+        out[pos++] = '\n';
+    }
+    out[pos] = 0;
+    return pos;
+}
+/* Parse paint_encode output (header optional, whitespace ignored,
+ * truncated files keep the cells that were present). */
+static int paint_decode(paint_state *st, const char *text)
+{
+    if (!text)
+        return 0;
+    const char *p = text;
+    if (p[0] == 'M') {          /* skip header line */
+        while (*p && *p != '\n')
+            p++;
+        if (*p == '\n')
+            p++;
+    }
+    int idx = 0;
+    for (; *p && idx < PAINT_W * PAINT_H; p++) {
+        int v = -1;
+        if (*p >= '0' && *p <= '9')
+            v = *p - '0';
+        else if (*p >= 'a' && *p <= 'f')
+            v = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'F')
+            v = *p - 'A' + 10;
+        if (v >= 0)
+            st->cell[idx++] = (u8)v;
+    }
+    if (idx > 0) {
+        st->can_undo = 0;
+        st->pen_down = 0;
+        st->dirty = 0;
+    }
+    return idx > 0;
+}
+
+static void paint_draw(const paint_state *st, const char *status)
+{
+    int ww = g_design_w - 32 < 860 ? g_design_w - 32 : 860;
+    int wh = g_design_h - 110 < 620 ? g_design_h - 110 : 620;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Paint");
+    char line[128];
+    scopy(line, g_paint_names[st->color]);
+    sappend(line, "  brush ");
+    fmt_num(line, (int)sizeof(line), st->brush);
+    sappend(line, st->pen_down ? "  pen DOWN" : "  pen up");
+    if (st->dirty)
+        sappend(line, "  *unsaved");
+    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
+              st->dirty ? COL_GOLD : COL_DIM, line);
+    if (status && status[0])
+        draw_text(wx + 28, wy + 54, 1, 0, COL_ACCENT, status);
+    int cell = (ww - 56) / PAINT_W;
+    int cell_h = (wh - 190) / PAINT_H;
+    if (cell_h < cell)
+        cell = cell_h;
+    if (cell < 4)
+        cell = 4;
+    int cw = cell * PAINT_W, chh = cell * PAINT_H;
+    int bx = wx + (ww - cw) / 2;
+    int by = wy + 80;
+    rounded_rect(bx - 6, by - 6, cw + 12, chh + 12, 10, 0x0d141f);
+    for (int y = 0; y < PAINT_H; y++)
+        for (int x = 0; x < PAINT_W; x++)
+            rect(bx + x * cell, by + y * cell, cell, cell,
+                 g_paint_palette[st->cell[y * PAINT_W + x] & 15]);
+    /* Cursor: accent frame over the brush footprint. */
+    int off = (st->brush - 1) / 2;
+    int cur_x = bx + (st->cx - off) * cell;
+    int cur_y = by + (st->cy - off) * cell;
+    int cur_w = st->brush * cell;
+    u32 cur_col = st->pen_down ? 0xe5484d : COL_ACCENT;
+    rect(cur_x - 2, cur_y - 2, cur_w + 4, 2, cur_col);
+    rect(cur_x - 2, cur_y + cur_w, cur_w + 4, 2, cur_col);
+    rect(cur_x - 2, cur_y - 2, 2, cur_w + 4, cur_col);
+    rect(cur_x + cur_w, cur_y - 2, 2, cur_w + 4, cur_col);
+    /* Palette row. */
+    int sw = (ww - 56 - (PAINT_COLORS - 1) * 6) / PAINT_COLORS;
+    if (sw > 34)
+        sw = 34;
+    int pal_w = PAINT_COLORS * sw + (PAINT_COLORS - 1) * 6;
+    int pal_x = wx + (ww - pal_w) / 2;
+    int pal_y = by + chh + 22;
+    for (int i = 0; i < PAINT_COLORS; i++) {
+        int sx = pal_x + i * (sw + 6);
+        rounded_rect(sx, pal_y, sw, 24, 6, g_paint_palette[i]);
+        if (i == st->color)
+            rounded_frame_alpha(sx - 3, pal_y - 3, sw + 6, 30, 8,
+                                COL_ACCENT, 255);
+    }
+    const char *foot = "Arrows/hjkl move  Space pen  Enter stamp  "
+                       "Tab color  B brush  F fill  U undo  "
+                       "S save  C clear  Esc quit";
+    if (text_width(1, 0, foot) > ww - 40)
+        foot = "Space pen  Tab color  B brush  F fill  "
+               "U undo  S save  Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+static void run_paint(void)
+{
+    if (!g_graphics) {
+        print_line("paint: needs the graphical desktop");
+        return;
+    }
+    static paint_state st;
+    paint_init(&st);
+    const char *status = "Space puts the pen down; S saves";
+    int node = fs_resolve("~/paint.txt");
+    if (node >= 0 && !g_nodes[node].is_dir &&
+        paint_decode(&st, g_nodes[node].content))
+        status = "Loaded ~/paint.txt";
+    paint_draw(&st, status);
+    int confirm_clear = 0, confirm_quit = 0;
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* hjkl must stay hjkl */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt)) {
+                if (st.dirty && !confirm_quit) {
+                    confirm_quit = 1;
+                    paint_draw(&st, "Unsaved changes - Esc again "
+                                    "to quit, S to save");
+                    continue;
+                }
+                break;
+            }
+            int dx = 0, dy = 0;
+            if (key.scan_code == 1 || ch == 'k') dy = -1;
+            else if (key.scan_code == 2 || ch == 'j') dy = 1;
+            else if (key.scan_code == 3 || ch == 'l') dx = 1;
+            else if (key.scan_code == 4 || ch == 'h') dx = -1;
+            const char *msg = "";
+            if (dx || dy) {
+                paint_move(&st, dx, dy);
+            } else if (ch == ' ') {
+                paint_set_pen(&st, !st.pen_down);
+                msg = st.pen_down ? "Pen down - move to draw"
+                                  : "Pen up";
+            } else if (ch == '\r' || ch == '\n') {
+                paint_snapshot(&st);
+                paint_stamp(&st);
+            } else if (ch == '\t') {
+                st.color = (st.color + 1) % PAINT_COLORS;
+            } else if (ch >= '1' && ch <= '9') {
+                st.color = ch - '0';
+            } else if (ch == '0') {
+                st.color = 10;
+            } else if (ch == 'e' || ch == 'E') {
+                st.color = 0;   /* eraser = paper */
+                msg = "Eraser";
+            } else if (ch == 'b' || ch == 'B') {
+                st.brush = st.brush % 3 + 1;
+            } else if (ch == 'f' || ch == 'F') {
+                msg = paint_fill(&st) ? "Filled"
+                                       : "Already that color";
+            } else if (ch == 'u' || ch == 'U') {
+                msg = paint_undo(&st) ? "Undone"
+                                       : "Nothing to undo";
+            } else if (ch == 'c' || ch == 'C') {
+                if (!confirm_clear) {
+                    confirm_clear = 1;
+                    paint_draw(&st, "Press C again to clear "
+                                    "the canvas");
+                    continue;
+                }
+                paint_clear(&st);
+                msg = "Cleared (U undo)";
+            } else if (ch == 's' || ch == 'S') {
+                static char buf[2600];
+                int len = paint_encode(&st, buf, (int)sizeof(buf));
+                if (len && fs_write_file("~/paint.txt", buf)) {
+                    fs_save_if_changed();
+                    st.dirty = 0;
+                    msg = "Saved to ~/paint.txt";
+                } else {
+                    msg = "Save failed";
+                }
+            } else {
+                continue;       /* ignore other keys */
+            }
+            confirm_clear = 0;
+            confirm_quit = 0;
+            paint_draw(&st, msg);
+        }
+        stall_ms(4);
+    }
+    print_line(st.dirty ? "paint: quit (unsaved changes lost)"
+                        : "paint: quit (saved in ~/paint.txt)");
+    redraw_shell_full();
+}
+
+/* --- Monitor: live system status ------------------------------------
+ * Rotation (g) OS core + (a) GUI apps: real memory figures from the
+ * UEFI memory map (the old `free` printed fixed made-up numbers),
+ * uptime, display, battery, network, storage and audio in one
+ * window, refreshed once a second with a memory-use history graph.
+ * `monitor` opens it; `free` now prints the same real numbers.
+ * Pure core (memory-map summary, percent/bar math, MiB/uptime
+ * formatting, history ring) is host-tested in
+ * tools/monitor_test.c. */
+typedef struct {
+    u64 total_pages;        /* loader/boot/runtime/conventional RAM */
+    u64 free_pages;         /* conventional (EfiConventionalMemory) */
+    u64 largest_free_pages;
+    int regions;
+    int free_regions;
+} mem_summary;
+
+/* EFI_MEMORY_DESCRIPTOR: Type u32 @0, PhysicalStart u64 @8,
+ * VirtualStart u64 @16, NumberOfPages u64 @24, Attribute u64 @32.
+ * Descriptor size may exceed 40 on newer firmware; stride by it.
+ * Returns descriptors parsed, 0 on a malformed map. */
+static int memmap_summarize(const u8 *buf, u64 map_size, u64 desc_size,
+                            mem_summary *out)
+{
+    out->total_pages = 0;
+    out->free_pages = 0;
+    out->largest_free_pages = 0;
+    out->regions = 0;
+    out->free_regions = 0;
+    if (!buf || desc_size < 40 || map_size < desc_size)
+        return 0;
+    for (u64 off = 0; off + desc_size <= map_size; off += desc_size) {
+        const u8 *d = buf + off;
+        u32 type = (u32)d[0] | ((u32)d[1] << 8) | ((u32)d[2] << 16) |
+                   ((u32)d[3] << 24);
+        u64 pages = 0;
+        for (int i = 7; i >= 0; i--)
+            pages = (pages << 8) | d[24 + i];
+        out->regions++;
+        /* 1..6 loader/boot/runtime code+data, 7 conventional.
+         * Reserved, MMIO, ACPI and persistent types are not RAM
+         * the OS can use, so they stay out of the total. */
+        if (type >= 1 && type <= 7)
+            out->total_pages += pages;
+        if (type == 7) {
+            out->free_pages += pages;
+            out->free_regions++;
+            if (pages > out->largest_free_pages)
+                out->largest_free_pages = pages;
+        }
+    }
+    return out->regions;
+}
+static int monitor_used_percent(u64 total_pages, u64 free_pages)
+{
+    if (!total_pages || free_pages >= total_pages)
+        return 0;
+    u64 used = total_pages - free_pages;
+    int pct = (int)(used * 100 / total_pages);
+    return pct > 100 ? 100 : pct;
+}
+static int monitor_bar_w(int percent, int width)
+{
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    if (width < 0) width = 0;
+    return width * percent / 100;
+}
+/* 4 KiB pages -> "1234 MiB", or "12.3 GiB" from 10 GiB up. */
+static void monitor_fmt_size(char *buf, int cap, u64 pages)
+{
+    u64 mib = pages / 256;
+    buf[0] = 0;
+    if (mib >= 10240) {
+        fmt_num(buf, cap, (int)(mib / 1024));
+        append_bounded(buf, cap, ".");
+        fmt_num(buf, cap, (int)((mib % 1024) * 10 / 1024));
+        append_bounded(buf, cap, " GiB");
+    } else {
+        fmt_num(buf, cap, (int)mib);
+        append_bounded(buf, cap, " MiB");
+    }
+}
+static void monitor_fmt_uptime(char *buf, int cap, u64 sec)
+{
+    buf[0] = 0;
+    fmt_num(buf, cap, (int)(sec / 3600));
+    append_bounded(buf, cap, "h ");
+    int m = (int)((sec / 60) % 60), s = (int)(sec % 60);
+    if (m < 10)
+        append_bounded(buf, cap, "0");
+    fmt_num(buf, cap, m);
+    append_bounded(buf, cap, "m ");
+    if (s < 10)
+        append_bounded(buf, cap, "0");
+    fmt_num(buf, cap, s);
+    append_bounded(buf, cap, "s");
+}
+#define MONITOR_HIST 60
+typedef struct {
+    u8 pct[MONITOR_HIST];
+    int count;
+} monitor_hist;
+static void monitor_hist_push(monitor_hist *h, int percent)
+{
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    if (h->count == MONITOR_HIST) {
+        for (int i = 1; i < MONITOR_HIST; i++)
+            h->pct[i - 1] = h->pct[i];
+        h->count--;
+    }
+    h->pct[h->count++] = (u8)percent;
+}
+
+typedef efi_status (EFIAPI *efi_get_memory_map)(u64 *map_size, void *map,
+                                                u64 *map_key,
+                                                u64 *desc_size,
+                                                u32 *desc_version);
+static int monitor_read_memory(mem_summary *out)
+{
+    static u8 map_buf[65536];
+    u64 map_size = sizeof(map_buf), map_key = 0, desc_size = 0;
+    u32 desc_version = 0;
+    if (!g_st)
+        return 0;
+    efi_status st = BS_FN(g_st, 56, efi_get_memory_map)(
+        &map_size, map_buf, &map_key, &desc_size, &desc_version);
+    if (st != 0)
+        return 0;
+    return memmap_summarize(map_buf, map_size, desc_size, out) > 0;
+}
+static u64 monitor_uptime_sec(void)
+{
+    if (!g_tsc_per_ms || !g_boot_tsc)
+        return 0;
+    return (read_tsc() - g_boot_tsc) / (g_tsc_per_ms * 1000);
+}
+
+static void monitor_card(int x, int y, int w, int h, const char *label,
+                         const char *value, const char *sub)
+{
+    rounded_rect(x, y, w, h, 14, COL_PANEL);
+    rounded_frame_alpha(x, y, w, h, 14, 0xffffff, 34);
+    draw_text(x + 18, y + 14, 1, 0, COL_DIM, label);
+    draw_text(x + 18, y + 36, 2, 0, COL_TEXT, value);
+    if (sub && sub[0])
+        draw_text(x + 18, y + h - 26, 1, 0, COL_FAINT, sub);
+}
+static void monitor_draw(const mem_summary *mem, int mem_ok,
+                         const monitor_hist *hist)
+{
+    int ww = g_design_w - 32 < 860 ? g_design_w - 32 : 860;
+    int wh = g_design_h - 110 < 600 ? g_design_h - 110 : 600;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Monitor");
+    char line[128];
+    monitor_fmt_uptime(line, (int)sizeof(line), monitor_uptime_sec());
+    char up[160];
+    copy_bounded(up, (int)sizeof(up), "up ");
+    append_bounded(up, (int)sizeof(up), line);
+    draw_text(wx + ww - 28 - text_width(1, 0, up), wy + 30, 1, 0,
+              COL_DIM, up);
+
+    /* Memory panel with bar + history graph. */
+    int px = wx + 28, py = wy + 72, pw = ww - 56, ph = 168;
+    rounded_rect(px, py, pw, ph, 14, COL_PANEL);
+    rounded_frame_alpha(px, py, pw, ph, 14, 0xffffff, 34);
+    draw_text(px + 18, py + 14, 1, 0, COL_DIM, "MEMORY (UEFI MAP)");
+    if (mem_ok) {
+        int pct = monitor_used_percent(mem->total_pages,
+                                       mem->free_pages);
+        char used[32], total[32], free_s[32], largest[32];
+        monitor_fmt_size(used, (int)sizeof(used),
+                         mem->total_pages - mem->free_pages);
+        monitor_fmt_size(total, (int)sizeof(total), mem->total_pages);
+        monitor_fmt_size(free_s, (int)sizeof(free_s), mem->free_pages);
+        monitor_fmt_size(largest, (int)sizeof(largest),
+                         mem->largest_free_pages);
+        copy_bounded(line, (int)sizeof(line), used);
+        append_bounded(line, (int)sizeof(line), " / ");
+        append_bounded(line, (int)sizeof(line), total);
+        append_bounded(line, (int)sizeof(line), "  (");
+        fmt_num(line, (int)sizeof(line), pct);
+        append_bounded(line, (int)sizeof(line), "% used)");
+        draw_text(px + 18, py + 36, 2, 0, COL_TEXT, line);
+        int bar_x = px + 18, bar_y = py + 78, bar_w = pw - 36;
+        rounded_rect(bar_x, bar_y, bar_w, 14, 7, 0x0d141f);
+        int fill = monitor_bar_w(pct, bar_w);
+        if (fill > 0)
+            rounded_rect(bar_x, bar_y, fill < 14 ? 14 : fill, 14, 7,
+                         pct >= 90 ? 0xe5484d : COL_ACCENT);
+        copy_bounded(line, (int)sizeof(line), "free ");
+        append_bounded(line, (int)sizeof(line), free_s);
+        append_bounded(line, (int)sizeof(line), "  largest region ");
+        append_bounded(line, (int)sizeof(line), largest);
+        append_bounded(line, (int)sizeof(line), "  regions ");
+        fmt_num(line, (int)sizeof(line), mem->regions);
+        draw_text(px + 18, py + 100, 1, 0, COL_DIM, line);
+        /* History: one column per second, newest at the right. */
+        int gx = px + 18, gy = py + 122, gw = pw - 36, gh = 34;
+        rect(gx, gy + gh - 1, gw, 1, COL_BORDER);
+        int col_w = gw / MONITOR_HIST;
+        if (col_w < 2)
+            col_w = 2;
+        for (int i = 0; i < hist->count; i++) {
+            int bh = gh * hist->pct[i] / 100;
+            if (bh < 1)
+                bh = 1;
+            rect(gx + i * col_w, gy + gh - bh, col_w - 1, bh,
+                 COL_ACCENT);
+        }
+    } else {
+        draw_text(px + 18, py + 40, 1, 0, COL_GOLD,
+                  "memory map unavailable");
+    }
+
+    /* Status cards, 3 across (2 on a narrow desktop). */
+    int cols = ww >= 720 ? 3 : 2;
+    int gap = 14;
+    int cw = (ww - 56 - gap * (cols - 1)) / cols;
+    int chh = 104;
+    int cy = py + ph + 16;
+    char v1[64], s1[96];
+    for (int i = 0; i < 6; i++) {
+        int cx = wx + 28 + (i % cols) * (cw + gap);
+        int yy = cy + (i / cols) * (chh + gap);
+        if (yy + chh > wy + wh - 44)
+            break;
+        if (i == 0) {
+            copy_bounded(v1, (int)sizeof(v1), "");
+            fmt_num(v1, (int)sizeof(v1), (int)g_fb_w);
+            append_bounded(v1, (int)sizeof(v1), "x");
+            fmt_num(v1, (int)sizeof(v1), (int)g_fb_h);
+            copy_bounded(s1, (int)sizeof(s1), "logical ");
+            fmt_num(s1, (int)sizeof(s1), g_design_w);
+            append_bounded(s1, (int)sizeof(s1), "x");
+            fmt_num(s1, (int)sizeof(s1), g_design_h);
+            append_bounded(s1, (int)sizeof(s1), "  scale ");
+            fmt_num(s1, (int)sizeof(s1), g_scale256 * 100 / 256);
+            append_bounded(s1, (int)sizeof(s1), "%");
+            monitor_card(cx, yy, cw, chh, "DISPLAY", v1, s1);
+        } else if (i == 1) {
+            char batt[96];
+            battery_status_text(batt, (int)sizeof(batt));
+            monitor_card(cx, yy, cw, chh, "BATTERY", batt,
+                         g_ac_online == 1 ? "AC online"
+                         : g_ac_online == 0 ? "AC offline"
+                                            : "AC unknown");
+        } else if (i == 2) {
+            if (g_have_ip) {
+                v1[0] = 0;
+                fmt_ip(v1, (int)sizeof(v1), g_ip);
+                monitor_card(cx, yy, cw, chh, "NETWORK", v1,
+                             g_ip_static ? "static IP" : "DHCP");
+            } else {
+                monitor_card(cx, yy, cw, chh, "NETWORK", "no IP",
+                             "run dhcp in the shell");
+            }
+        } else if (i == 3) {
+            copy_bounded(v1, (int)sizeof(v1),
+                         g_storage_persistent ? "persistent"
+                                              : "RAM only");
+            copy_bounded(s1, (int)sizeof(s1), "files ");
+            fmt_num(s1, (int)sizeof(s1), g_node_count);
+            append_bounded(s1, (int)sizeof(s1), " / ");
+            fmt_num(s1, (int)sizeof(s1), MAX_NODES);
+            monitor_card(cx, yy, cw, chh, "STORAGE", v1, s1);
+        } else if (i == 4) {
+            copy_bounded(v1, (int)sizeof(v1), "vol ");
+            fmt_num(v1, (int)sizeof(v1), g_hda_volume);
+            append_bounded(v1, (int)sizeof(v1), "%");
+            monitor_card(cx, yy, cw, chh, "AUDIO", v1,
+                         g_muted ? "muted" : "HD Audio output");
+        } else {
+            copy_bounded(v1, (int)sizeof(v1), "");
+            fmt_num(v1, (int)sizeof(v1), g_fps_measured);
+            append_bounded(v1, (int)sizeof(v1), " FPS");
+            monitor_card(cx, yy, cw, chh, "RENDER", v1,
+                         g_blt_active ? "GOP Blt present"
+                                      : "CPU framebuffer copy");
+        }
+    }
+    const char *foot = "Refreshes every second  R refresh now  "
+                       "Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+static void run_monitor(void)
+{
+    if (!g_graphics) {
+        print_line("monitor: needs the graphical desktop "
+                   "(try free / uptime)");
+        return;
+    }
+    monitor_hist hist;
+    hist.count = 0;
+    mem_summary mem;
+    int mem_ok = monitor_read_memory(&mem);
+    if (mem_ok)
+        monitor_hist_push(&hist, monitor_used_percent(
+                                     mem.total_pages, mem.free_pages));
+    monitor_draw(&mem, mem_ok, &hist);
+    u64 last_sec = monitor_uptime_sec();
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;
+            if (ch == 'r' || ch == 'R') {
+                mem_ok = monitor_read_memory(&mem);
+                monitor_draw(&mem, mem_ok, &hist);
+            }
+        }
+        u64 sec = monitor_uptime_sec();
+        if (sec != last_sec) {
+            last_sec = sec;
+            mem_ok = monitor_read_memory(&mem);
+            if (mem_ok)
+                monitor_hist_push(&hist, monitor_used_percent(
+                                             mem.total_pages,
+                                             mem.free_pages));
+            monitor_draw(&mem, mem_ok, &hist);
+        }
+        stall_ms(16);
+    }
+    print_line("monitor: quit");
+    redraw_shell_full();
+}
+
+/* --- Music: built-in track player over the HDA output ---------------
+ * Rotation (b) audio: a small player for built-in melodies (two
+ * originals written for MASSANGO, the rest public domain), so the
+ * HDA path has a real app and not only beep/play demo. Up/Down or
+ * j/k select, Space/Enter plays, Space/Esc stops between notes,
+ * N/P skip tracks, L loops the current track, A toggles
+ * auto-advance to the next track, +/- volume, Esc/q quits from
+ * the list. Notes are single sine tones through hda_beep (rests
+ * are silent stalls), so playback blocks per note and keys are
+ * polled between notes. Pure core (track data, durations,
+ * progress, wrap-around selection, visualizer bars) is
+ * host-tested in tools/music_test.c. */
+typedef struct {
+    short off;                  /* semitones from base, -1 = rest */
+    short half;                 /* length in half-beats */
+} music_note;
+typedef struct {
+    const char *name;
+    const char *artist;
+    int base_midi;
+    int beat_ms;
+    int count;
+    const music_note *notes;
+} music_track;
+
+/* Original theme for MASSANGO OS (C major, singable, ends home). */
+static const music_note g_music_theme[] = {
+    {0,2},{4,2},{7,2},{12,4},{11,2},{7,2},{9,2},{4,4},
+    {5,2},{9,2},{7,2},{4,2},{2,2},{4,2},{0,6},{-1,2},
+    {0,2},{4,2},{7,2},{12,4},{14,2},{12,2},{11,2},{7,4},
+    {9,2},{7,2},{5,2},{4,2},{2,2},{-1,1},{2,1},{0,8},
+};
+/* Ode to Joy (Beethoven, public domain), first strain. */
+static const music_note g_music_ode[] = {
+    {4,2},{4,2},{5,2},{7,2},{7,2},{5,2},{4,2},{2,2},
+    {0,2},{0,2},{2,2},{4,2},{4,3},{2,1},{2,4},
+    {4,2},{4,2},{5,2},{7,2},{7,2},{5,2},{4,2},{2,2},
+    {0,2},{0,2},{2,2},{4,2},{2,3},{0,1},{0,4},
+};
+/* Mary Had a Little Lamb (public domain). */
+static const music_note g_music_mary[] = {
+    {4,2},{2,2},{0,2},{2,2},{4,2},{4,2},{4,4},
+    {2,2},{2,2},{2,4},{4,2},{7,2},{7,4},
+    {4,2},{2,2},{0,2},{2,2},{4,2},{4,2},{4,2},{4,2},
+    {2,2},{2,2},{4,2},{2,2},{0,8},
+};
+/* Original minor arpeggio, for the night-drive feel. */
+static const music_note g_music_night[] = {
+    {9,1},{12,1},{16,1},{21,1},{19,1},{16,1},{12,1},{16,1},
+    {5,1},{9,1},{12,1},{17,1},{16,1},{12,1},{9,1},{12,1},
+    {7,1},{11,1},{14,1},{19,1},{17,1},{14,1},{11,1},{14,1},
+    {9,1},{12,1},{16,1},{21,2},{19,1},{16,1},{12,2},{-1,2},
+    {9,1},{12,1},{16,1},{21,1},{19,1},{16,1},{12,1},{16,1},
+    {5,1},{9,1},{12,1},{17,1},{16,1},{12,1},{9,1},{12,1},
+    {4,1},{7,1},{11,1},{16,1},{14,1},{11,1},{7,1},{11,1},
+    {9,4},{-1,2},{9,2},{12,2},{16,8},
+};
+/* Original major arpeggio warm-up. */
+static const music_note g_music_morning[] = {
+    {0,1},{4,1},{7,1},{12,1},{7,1},{4,1},{0,1},{4,1},
+    {5,1},{9,1},{12,1},{17,1},{12,1},{9,1},{5,1},{9,1},
+    {7,1},{11,1},{14,1},{19,1},{14,1},{11,1},{7,1},{11,1},
+    {12,2},{7,1},{4,1},{0,4},{-1,2},{12,6},
+};
+static const music_track g_music_tracks[] = {
+    {"MASSANGO Theme", "original", 60, 300,
+     (int)(sizeof(g_music_theme) / sizeof(g_music_theme[0])),
+     g_music_theme},
+    {"Ode to Joy", "Beethoven", 60, 340,
+     (int)(sizeof(g_music_ode) / sizeof(g_music_ode[0])),
+     g_music_ode},
+    {"Mary Had a Little Lamb", "traditional", 60, 300,
+     (int)(sizeof(g_music_mary) / sizeof(g_music_mary[0])),
+     g_music_mary},
+    {"Night Drive", "original arpeggio", 57, 260,
+     (int)(sizeof(g_music_night) / sizeof(g_music_night[0])),
+     g_music_night},
+    {"Morning Arpeggio", "original arpeggio", 60, 240,
+     (int)(sizeof(g_music_morning) / sizeof(g_music_morning[0])),
+     g_music_morning},
+};
+#define MUSIC_TRACK_COUNT \
+    (int)(sizeof(g_music_tracks) / sizeof(g_music_tracks[0]))
+
+static const music_track *music_track_at(int i)
+{
+    if (i < 0 || i >= MUSIC_TRACK_COUNT)
+        return NULL;
+    return &g_music_tracks[i];
+}
+/* Milliseconds for the first idx notes of a track (idx clamped). */
+static int music_elapsed_ms(const music_track *t, int idx)
+{
+    if (!t)
+        return 0;
+    if (idx < 0)
+        idx = 0;
+    if (idx > t->count)
+        idx = t->count;
+    int half = 0;
+    for (int i = 0; i < idx; i++)
+        half += t->notes[i].half;
+    return half * t->beat_ms / 2;
+}
+static int music_total_ms(const music_track *t)
+{
+    return t ? music_elapsed_ms(t, t->count) : 0;
+}
+/* 0..1000 progress at note idx (start of that note). */
+static int music_progress_permille(const music_track *t, int idx)
+{
+    int total = music_total_ms(t);
+    if (total <= 0)
+        return 0;
+    int done = music_elapsed_ms(t, idx);
+    if (done < 0)
+        done = 0;
+    if (done > total)
+        done = total;
+    return done * 1000 / total;
+}
+/* Wrap-around track index after moving delta from cur. */
+static int music_wrap_index(int cur, int delta, int count)
+{
+    if (count <= 0)
+        return 0;
+    int v = (cur + delta) % count;
+    return v < 0 ? v + count : v;
+}
+/* Deterministic visualizer bar height 0..100 for a sounding note;
+ * rests and silence stay low. Pure, so the host test pins it. */
+static int music_bar_height(int midi, int bar, int note_idx)
+{
+    if (bar < 0)
+        bar = -bar;
+    if (midi < 12 || midi > 119)
+        return 4 + (bar * 7 + note_idx) % 5;
+    int pc = midi % 12;
+    int wave = (bar * 5 + pc * 3 + note_idx * 2) % 17;
+    int h = 18 + pc * 4 + wave * 2 - (bar % 4) * 6;
+    if (h < 6)
+        h = 6;
+    if (h > 100)
+        h = 100;
+    return h;
+}
+enum {
+    MUSIC_NONE = 0, MUSIC_PLAY, MUSIC_STOP, MUSIC_NEXT, MUSIC_PREV,
+    MUSIC_LOOP, MUSIC_AUTO, MUSIC_VOL_UP, MUSIC_VOL_DOWN
+};
+static int music_key_action(int key)
+{
+    if (key >= 'A' && key <= 'Z')
+        key = key - 'A' + 'a';
+    if (key == ' ' || key == '\r' || key == '\n')
+        return MUSIC_PLAY;
+    if (key == 'n')
+        return MUSIC_NEXT;
+    if (key == 'p')
+        return MUSIC_PREV;
+    if (key == 'l')
+        return MUSIC_LOOP;
+    if (key == 'a')
+        return MUSIC_AUTO;
+    if (key == '+' || key == '=')
+        return MUSIC_VOL_UP;
+    if (key == '-' || key == '_')
+        return MUSIC_VOL_DOWN;
+    return MUSIC_NONE;
+}
+
+typedef struct {
+    int sel;                    /* selected track in the list */
+    int playing;                /* track index, -1 = stopped */
+    int note_idx;               /* current note while playing */
+    int loop;                   /* repeat current track */
+    int auto_next;              /* advance after a track ends */
+    int audio_ok;               /* -1 unknown, 0 no output, 1 ok */
+} music_state;
+
+static void music_fmt_time(char *buf, int cap, int ms)
+{
+    if (ms < 0)
+        ms = 0;
+    int sec = ms / 1000;
+    copy_bounded(buf, cap, "");
+    fmt_num(buf, cap, sec / 60);
+    append_bounded(buf, cap, ":");
+    int s = sec % 60;
+    if (s < 10)
+        append_bounded(buf, cap, "0");
+    fmt_num(buf, cap, s);
+}
+
+static void music_draw(const music_state *st)
+{
+    int ww = g_design_w - 32 < 880 ? g_design_w - 32 : 880;
+    int wh = g_design_h - 110 < 540 ? g_design_h - 110 : 540;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Music");
+    char line[128];
+    scopy(line, "vol ");
+    fmt_num(line, (int)sizeof(line), g_hda_volume);
+    sappend(line, g_muted ? "% muted" : "%");
+    sappend(line, st->loop ? "   loop on" : "   loop off");
+    sappend(line, st->auto_next ? "   auto-next on"
+                                 : "   auto-next off");
+    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
+              COL_DIM, line);
+
+    /* Now-playing panel with visualizer + progress. */
+    int px = wx + 28, py = wy + 66, pw = ww - 56, ph = 150;
+    rounded_rect(px, py, pw, ph, 14, 0x0d141f);
+    int cur = st->playing >= 0 ? st->playing : st->sel;
+    const music_track *t = music_track_at(cur);
+    int midi = -1;
+    if (st->playing >= 0 && t && st->note_idx < t->count &&
+        t->notes[st->note_idx].off >= 0)
+        midi = t->base_midi + t->notes[st->note_idx].off;
+    if (t) {
+        draw_text(px + 20, py + 14, 2, 0, COL_TEXT, t->name);
+        draw_text(px + 20, py + 46, 1, 0, COL_DIM, t->artist);
+        const char *state = st->playing >= 0 ? "playing" : "ready";
+        u32 state_col = st->playing >= 0 ? 0x46c26a : COL_DIM;
+        if (st->audio_ok == 0) {
+            state = "no audio output - run `audio` in the shell";
+            state_col = 0xe5484d;
+        }
+        draw_text(px + pw - 20 - text_width(1, 0, state), py + 20, 1,
+                  0, state_col, state);
+        if (midi >= 0) {
+            char name[8];
+            piano_note_name(midi, name);
+            draw_text(px + pw - 20 - text_width(1, 0, name), py + 46,
+                      1, 0, COL_GOLD, name);
+        }
+    }
+    /* Visualizer bars along the panel bottom. */
+    int bars = 28;
+    int bw = (pw - 40) / bars;
+    int base_y = py + ph - 34;
+    for (int i = 0; i < bars; i++) {
+        int h = music_bar_height(midi, i, st->note_idx) * 52 / 100;
+        if (h < 3)
+            h = 3;
+        u32 col = midi >= 0 ? (i % 4 == 0 ? COL_GOLD : COL_ACCENT)
+                            : 0x2a3648;
+        rounded_rect(px + 20 + i * bw + 1, base_y - h, bw - 3, h, 2,
+                     col);
+    }
+    /* Progress bar + times. */
+    int prog = t ? music_progress_permille(
+                       t, st->playing >= 0 ? st->note_idx : 0)
+                 : 0;
+    int bar_x = px + 20, bar_w = pw - 40, bar_y = py + ph - 24;
+    rounded_rect(bar_x, bar_y, bar_w, 6, 3, 0x232f42);
+    if (prog > 0)
+        rounded_rect(bar_x, bar_y, bar_w * prog / 1000, 6, 3,
+                     COL_ACCENT);
+    char tbuf[16], tbuf2[16];
+    music_fmt_time(tbuf, sizeof(tbuf),
+                   t && st->playing >= 0
+                       ? music_elapsed_ms(t, st->note_idx) : 0);
+    music_fmt_time(tbuf2, sizeof(tbuf2), t ? music_total_ms(t) : 0);
+    scopy(line, tbuf);
+    sappend(line, " / ");
+    sappend(line, tbuf2);
+    draw_text(px + pw - 20 - text_width(1, 0, line), bar_y + 10, 1, 0,
+              COL_FAINT, line);
+
+    /* Track list. */
+    int ly = py + ph + 18;
+    int row_h = 40;
+    for (int i = 0; i < MUSIC_TRACK_COUNT; i++) {
+        const music_track *tr = music_track_at(i);
+        int ry = ly + i * row_h;
+        if (ry + row_h > wy + wh - 44)
+            break;
+        if (i == st->sel) {
+            rounded_rect_alpha(px, ry, pw, row_h - 4, 10, 0xffffff,
+                               30);
+            rounded_frame_alpha(px, ry, pw, row_h - 4, 10,
+                                COL_ACCENT, 140);
+        }
+        char num[8];
+        num[0] = 0;
+        fmt_num(num, (int)sizeof(num), i + 1);
+        draw_text(px + 16, ry + 10, 1, 0, COL_FAINT, num);
+        draw_text(px + 44, ry + 10, 1, 0,
+                  i == st->playing ? 0x46c26a : COL_TEXT, tr->name);
+        draw_text(px + 360, ry + 10, 1, 0, COL_DIM, tr->artist);
+        if (i == st->playing)
+            draw_text(px + pw - 120, ry + 10, 1, 0, 0x46c26a,
+                      "playing");
+        music_fmt_time(tbuf, sizeof(tbuf), music_total_ms(tr));
+        draw_text(px + pw - 20 - text_width(1, 0, tbuf), ry + 10, 1,
+                  0, COL_DIM, tbuf);
+    }
+    const char *foot = "Space play/stop   N/P next/prev   L loop   "
+                       "A auto-next   +/- volume   Esc quit";
+    if (text_width(1, 0, foot) > ww - 40)
+        foot = "Space play  N/P skip  L loop  +/- vol  Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+
+/* Poll one key between notes. Returns a MUSIC_* action; MUSIC_STOP
+ * for Esc/q/Space, MUSIC_NONE when nothing is waiting. Volume and
+ * loop/auto toggles are applied here so playback continues. */
+static int music_poll_action(music_state *st, efi_read_key read_key)
+{
+    efi_input_key key;
+    int ps2 = ps2_keyboard_poll(&key);
+    if (!(ps2 == 1 || (!ps2 && read_key(g_st->con_in, &key) == 0)))
+        return MUSIC_NONE;
+    u16 ch = key.unicode_char;
+    if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+        ch == ' ')
+        return MUSIC_STOP;
+    int act = ch < 128 ? music_key_action((int)ch) : MUSIC_NONE;
+    if (act == MUSIC_VOL_UP) {
+        set_volume(g_hda_volume + 5, 1);
+        return MUSIC_NONE;
+    }
+    if (act == MUSIC_VOL_DOWN) {
+        set_volume(g_hda_volume - 5, 1);
+        return MUSIC_NONE;
+    }
+    if (act == MUSIC_LOOP) {
+        st->loop = !st->loop;
+        return MUSIC_NONE;
+    }
+    if (act == MUSIC_AUTO) {
+        st->auto_next = !st->auto_next;
+        return MUSIC_NONE;
+    }
+    if (act == MUSIC_PLAY)
+        return MUSIC_STOP;
+    return act;                 /* NEXT / PREV / NONE */
+}
+
+/* Play track idx to the end (or until stopped/skipped). Returns
+ * the next track to play, or -1 to return to the list. */
+static int music_play_track(music_state *st, int idx,
+                            efi_read_key read_key)
+{
+    const music_track *t = music_track_at(idx);
+    if (!t)
+        return -1;
+    st->sel = idx;
+    st->playing = idx;
+    for (int i = 0; i < t->count; i++) {
+        st->note_idx = i;
+        music_draw(st);
+        int ms = t->notes[i].half * t->beat_ms / 2;
+        if (t->notes[i].off < 0) {
+            stall_ms(ms);
+        } else {
+            int freq = piano_freq(t->base_midi + t->notes[i].off);
+            /* Leave a small gap so repeated notes articulate. */
+            int sound = ms > 60 ? ms - 30 : ms;
+            st->audio_ok = hda_beep(freq, sound) ? 1 : 0;
+            if (!st->audio_ok) {
+                st->playing = -1;
+                st->note_idx = 0;
+                music_draw(st);
+                return -1;
+            }
+            if (ms > sound)
+                stall_ms(ms - sound);
+        }
+        int act = music_poll_action(st, read_key);
+        if (act == MUSIC_STOP) {
+            st->playing = -1;
+            st->note_idx = 0;
+            return -1;
+        }
+        if (act == MUSIC_NEXT || act == MUSIC_PREV) {
+            st->playing = -1;
+            st->note_idx = 0;
+            return music_wrap_index(idx, act == MUSIC_NEXT ? 1 : -1,
+                                    MUSIC_TRACK_COUNT);
+        }
+    }
+    st->playing = -1;
+    st->note_idx = 0;
+    if (st->loop)
+        return idx;
+    if (st->auto_next && idx + 1 < MUSIC_TRACK_COUNT)
+        return idx + 1;
+    return -1;
+}
+
+static void run_music(void)
+{
+    if (!g_graphics) {
+        print_line("music: needs the graphical desktop "
+                   "(try play demo)");
+        return;
+    }
+    static music_state st;
+    st.sel = 0;
+    st.playing = -1;
+    st.note_idx = 0;
+    st.loop = 0;
+    st.auto_next = 1;
+    st.audio_ok = -1;
+    music_draw(&st);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* keys must stay ASCII */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            int moved = 0;
+            if (key.scan_code == 2 || ch == 'j' || ch == 'J') {
+                st.sel = music_wrap_index(st.sel, 1,
+                                          MUSIC_TRACK_COUNT);
+                moved = 1;
+            } else if (key.scan_code == 1 || ch == 'k' || ch == 'K') {
+                st.sel = music_wrap_index(st.sel, -1,
+                                          MUSIC_TRACK_COUNT);
+                moved = 1;
+            } else if (ch >= '1' &&
+                       ch < '1' + MUSIC_TRACK_COUNT) {
+                st.sel = ch - '1';
+                moved = 1;
+            }
+            if (moved) {
+                music_draw(&st);
+            } else if (ch < 128) {
+                int act = music_key_action((int)ch);
+                if (act == MUSIC_PLAY || act == MUSIC_NEXT ||
+                    act == MUSIC_PREV) {
+                    int next = st.sel;
+                    if (act == MUSIC_NEXT)
+                        next = music_wrap_index(st.sel, 1,
+                                                MUSIC_TRACK_COUNT);
+                    else if (act == MUSIC_PREV)
+                        next = music_wrap_index(st.sel, -1,
+                                                MUSIC_TRACK_COUNT);
+                    while (next >= 0)
+                        next = music_play_track(&st, next, read_key);
+                    music_draw(&st);
+                } else if (act == MUSIC_LOOP) {
+                    st.loop = !st.loop;
+                    music_draw(&st);
+                } else if (act == MUSIC_AUTO) {
+                    st.auto_next = !st.auto_next;
+                    music_draw(&st);
+                } else if (act == MUSIC_VOL_UP) {
+                    set_volume(g_hda_volume + 5, 1);
+                    music_draw(&st);
+                } else if (act == MUSIC_VOL_DOWN) {
+                    set_volume(g_hda_volume - 5, 1);
+                    music_draw(&st);
+                }
+            }
+        }
+        stall_ms(4);
+    }
+    print_line(st.audio_ok == 0
+                   ? "music: quit - no audio output (run audio)"
+                   : "music: quit");
+    redraw_shell_full();
+}
+
+
 static void execute(const char *cmdline)
 {
     fs_init();
@@ -23767,7 +27215,15 @@ static void execute(const char *cmdline)
         print_line("misc:  neofetch pacman df free ps dmesg man which sudo date history reboot poweroff");
         print_line("apps:  terminal explorer launcher settings lock battery theme calc uptime sync version");
         print_line("games: snake  (arrows/WASD/hjkl, P pause, R restart, Esc quit)");
+        print_line("games: mines  (Minesweeper; Enter open/chord, F flag, R restart)");
         print_line("apps: clock  (analog clock / stopwatch / timer, Tab modes, Esc quit)");
+        print_line("apps: calc   (GUI calculator; calc 1+2*3 evaluates in shell)");
+        print_line("apps: piano  (A-' play, Z/X octave, R record, Space play, M melody)");
+        print_line("games: 2048  (arrows/WASD/hjkl slide, U undo, R restart)");
+        print_line("apps: paint  (Space pen, Tab color, F fill, S save ~/paint.txt)");
+        print_line("apps: monitor  (live memory/battery/network, Esc quit)");
+        print_line("apps: music  (built-in tracks; Space play, N/P skip, L loop)");
+        print_line("games: blocks (falling blocks; Space hard drop, C hold, P pause)");
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
@@ -23795,7 +27251,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.44 x86_64 uefi");
+        print_line("MASSANGO 1.15.54 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -24006,8 +27462,30 @@ static void execute(const char *cmdline)
         sappend(line, " bytes  mounted on /");
         print_line(line);
     } else if (seq(cmd, "free")) {
-        print_line("               total        used        free");
-        print_line("Mem:         1048576       65536      983040");
+        mem_summary mem;
+        if (monitor_read_memory(&mem)) {
+            char total[32], used[32], free_s[32], line[LINE_LEN];
+            monitor_fmt_size(total, (int)sizeof(total),
+                             mem.total_pages);
+            monitor_fmt_size(used, (int)sizeof(used),
+                             mem.total_pages - mem.free_pages);
+            monitor_fmt_size(free_s, (int)sizeof(free_s),
+                             mem.free_pages);
+            scopy(line, "Mem:  total ");
+            sappend(line, total);
+            sappend(line, "  used ");
+            sappend(line, used);
+            sappend(line, "  free ");
+            sappend(line, free_s);
+            sappend(line, "  (");
+            fmt_num(line, LINE_LEN, monitor_used_percent(
+                                        mem.total_pages,
+                                        mem.free_pages));
+            sappend(line, "% used, UEFI memory map)");
+            print_line(line);
+        } else {
+            print_line("free: memory map unavailable");
+        }
     } else if (seq(cmd, "ps")) {
         print_line("  PID TTY          TIME CMD");
         print_line("    1 ?        00:00:00 massango-init");
@@ -24197,8 +27675,22 @@ static void execute(const char *cmdline)
         run_snake();
     } else if (seq(cmd, "clock")) {
         run_clock();
+    } else if (seq(cmd, "mines")) {
+        run_mines();
     } else if (seq(cmd, "calc")) {
         do_calc(arg);
+    } else if (seq(cmd, "piano")) {
+        run_piano();
+    } else if (seq(cmd, "2048")) {
+        run_g2048();
+    } else if (seq(cmd, "paint")) {
+        run_paint();
+    } else if (seq(cmd, "monitor")) {
+        run_monitor();
+    } else if (seq(cmd, "music")) {
+        run_music();
+    } else if (seq(cmd, "blocks")) {
+        run_blocks();
     } else if (seq(cmd, "uptime")) {
         char line[LINE_LEN];
         scopy(line, "up ");
@@ -24232,9 +27724,10 @@ static void execute(const char *cmdline)
     } else if (seq(cmd, "play")) {
         do_play(arg);
     } else if (seq(cmd, "gpu")) {
-        int found = 0;
-        for (int bus = 0; bus < 256 && !found; bus++)
-            for (int dev = 0; dev < 32 && !found; dev++)
+        int found = do_gpu_amd();
+        int intel_found = 0;
+        for (int bus = 0; bus < 256 && !intel_found; bus++)
+            for (int dev = 0; dev < 32 && !intel_found; dev++)
                 for (int fn = 0; fn < 8; fn++) {
                     u32 id = pci_read32(bus, dev, fn, 0);
                     if ((id & 0xffff) == 0x8086 &&
@@ -24256,12 +27749,12 @@ static void execute(const char *cmdline)
                         fmt_hex(line, LINE_LEN,
                                 pci_read32(bus, dev, fn, 0x5c), 8);
                         print_line(line);
-                        found = 1;
+                        intel_found = 1;
                         break;
                     }
                 }
-        if (!found)
-            print_line("gpu: no Intel display device found");
+        if (!found && !intel_found)
+            print_line("gpu: no AMD or Intel display device found");
         char line[LINE_LEN];
         scopy(line, "present: ");
         sappend(line, g_blt_active ? "GOP Blt (firmware/UHD blitter)"
@@ -24271,9 +27764,9 @@ static void execute(const char *cmdline)
         sappend(line, "x");
         fmt_num(line, LINE_LEN, (int)g_fb_h);
         print_line(line);
-        print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
+        print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.44 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.54 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -24320,7 +27813,7 @@ static int command_opens_own_window(const char *cmd)
 {
     static const char *const names[] = {
         "explorer", "settings", "launcher", "lock", "browser",
-        "chrome", "google-chrome", "snake", "clock",
+        "chrome", "google-chrome", "snake", "clock", "mines", "calc", "piano", "2048", "paint", "monitor", "music", "blocks",
     };
     for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
         const char *name = names[i];
@@ -26814,10 +30307,17 @@ static const launcher_app g_launcher_all[] = {
     {"Browser", "MASSANGO Browser", "browser", 4, 0x16324f, 0},
     {"Settings", "System settings", "settings", 5, 0x2a3648, 0},
     {"nano", "Edit notes.txt", "nano notes.txt", 6, 0x2c3a2a, 1},
-    {"Calc", "Calculator", "calc", 7, 0x2a3648, 1},
+    {"Calc", "Calculator", "calc", 7, 0x2a3648, 0},
     {"Snake", "Native game", "snake", 16, 0x173a2a, 0},
     {"Neofetch", "System info", "neofetch", 8, 0x173a36, 1},
     {"Clock", "Clock / stopwatch / timer", "clock", 17, 0x1a2f3a, 0},
+    {"Mines", "Minesweeper game", "mines", 18, 0x2a2438, 0},
+    {"Piano", "Play / record / melody", "piano", 19, 0x2a2f3a, 0},
+    {"2048", "Slide and merge tiles", "2048", 20, 0x3a2f1a, 0},
+    {"Paint", "Draw and save a picture", "paint", 14, 0x2a2438, 0},
+    {"Monitor", "Memory / battery / network", "monitor", 21, 0x173a2a, 0},
+    {"Music", "Built-in track player", "music", 22, 0x2a2438, 0},
+    {"Blocks", "Falling-block puzzle", "blocks", 23, 0x173a36, 0},
     {"Help", "Command list", "help", 8, 0x2a3648, 1},
     {"IP address", "Network status", "ip", 9, 0x173a36, 1},
     {"DHCP", "Get an IP address", "dhcp", 9, 0x173a36, 1},
@@ -28398,7 +31898,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.44 - Powered by MASSANGO - built from scratch");
+                            "v1.15.54 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -29853,10 +33353,6 @@ static void run_browser_gui(const char *url)
         int wx, wy, ww, wh;
         browser_geom(&wx, &wy, &ww, &wh);
         if (g_ui_wheel) {
-            /* + = wheel up, so the page scrolls up (offset down);
-             * this used to add, scrolling the page down on wheel
-             * up while the shell and tray volume went the other
-             * way for the same notches. */
             g_browser_scroll -= g_ui_wheel * g_scroll_lines * 27;
             if (g_browser_scroll < 0)
                 g_browser_scroll = 0;
@@ -30238,7 +33734,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.44  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.54  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent

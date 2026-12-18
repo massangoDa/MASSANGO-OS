@@ -200,6 +200,20 @@ int main(void)
     frames = wav_render_48k(buf, &w, out, 48000, 100);
     check_int("96k->48k frames", frames, 4800);
 
+    /* PCI BAR decode (shared by HDA/xHCI/i219 init): BAR1 is the
+     * high half only on a 64-bit memory BAR. */
+    check_int("64-bit BAR", (int)(pci_bar_addr(0xf7c00004, 0x1) >> 32), 1);
+    check_int("64-bit BAR low",
+              (int)pci_bar_addr(0xf7c00004, 0x1), (int)0xf7c00000);
+    check_int("32-bit BAR ignores next BAR",
+              (int)(pci_bar_addr(0xf7c00000, 0xdeadbeef) >> 32), 0);
+    check_int("32-bit BAR value",
+              (int)pci_bar_addr(0xf7c00000, 0xdeadbeef), (int)0xf7c00000);
+    check_int("prefetchable 32-bit BAR",
+              (int)pci_bar_addr(0xf7c00008, 0xdeadbeef), (int)0xf7c00000);
+    check_int("I/O BAR unusable", (int)pci_bar_addr(0x0000c001, 0), 0);
+    check_int("unconfigured BAR", (int)pci_bar_addr(0, 0), 0);
+
     printf(fails ? "FAILURES: %d\n" : "all ok\n", fails);
     return fails ? 1 : 0;
 }

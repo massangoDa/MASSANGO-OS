@@ -1924,7 +1924,7 @@ static void aml_ec_reg(void)
 static int g_battery_percent = -1;      /* -1 unknown */
 static int g_battery_state;             /* _BST bits: 1 dischg 2 chg 4 crit */
 static int g_battery_rate;              /* mW or mA, as reported */
-static int g_battery_remaining;
+static int g_battery_remaining = -1;    /* -1 unknown (not 0 = empty) */
 static int g_battery_full;
 static int g_battery_voltage;
 static int g_ac_online = -1;
@@ -1940,6 +1940,18 @@ static int aml_pkg_int(aml_value *pkg, int index, u64 *out)
         return 0;
     *out = aml_to_int(&pkg->pkg[index]);
     return 1;
+}
+/* Charge percent from _BST remaining / full capacity (same unit,
+ * mWh or mAh). -1 when either side is unknown: an unknown remaining
+ * capacity must never display as 0%. Pure; host-tested. */
+static int battery_percent_calc(int remaining, int full)
+{
+    if (remaining < 0 || full <= 0)
+        return -1;
+    long long pct = (long long)remaining * 100 / full;
+    if (pct > 100)
+        pct = 100;
+    return (int)pct;
 }
 static void aml_run_ini(void);
 static void battery_poll(int force)
@@ -1964,9 +1976,11 @@ static void battery_poll(int force)
     aml_run_ini();
     char path[AML_PATH_LEN];
     aml_value v;
-    u64 state = 0, rate = 0, remaining = 0, voltage = 0;
+    u64 state = 0, rate = 0, remaining = 0xffffffffULL, voltage = 0;
+    int bst_ok = 0;
     aml_join_path(path, sizeof(path), g_battery_path, "_BST");
     if (aml_eval_path(path, NULL, 0, &v) && v.type == 4) {
+        bst_ok = 1;
         aml_pkg_int(&v, 0, &state);
         aml_pkg_int(&v, 1, &rate);
         aml_pkg_int(&v, 2, &remaining);
@@ -1974,26 +1988,26 @@ static void battery_poll(int force)
         g_battery_state = (int)state;
         g_battery_rate = rate == 0xffffffffULL ? 0 : (int)rate;
         g_battery_voltage = voltage == 0xffffffffULL ? 0 : (int)voltage;
-        if (remaining != 0xffffffffULL)
-            g_battery_remaining = (int)remaining;
+        /* 0xffffffff = remaining unknown: percent goes back to
+         * unknown instead of freezing (or starting) at a wrong 0%. */
+        g_battery_remaining = remaining == 0xffffffffULL
+                                  ? -1 : (int)remaining;
     }
     u64 full = 0;
     aml_join_path(path, sizeof(path), g_battery_path, "_BFC");
-    if (aml_eval_path(path, NULL, 0, &v) && v.type == 1)
+    if (aml_eval_path(path, NULL, 0, &v) && v.type == 1 &&
+        v.i != 0xffffffffULL)
         full = v.i;
-    if (!full) {
+    if (!full) {                /* _BFC absent/unknown: _BIF fallback */
         aml_join_path(path, sizeof(path), g_battery_path, "_BIF");
         if (aml_eval_path(path, NULL, 0, &v) && v.type == 4)
             aml_pkg_int(&v, 2, &full);
     }
-    if (full && full != 0xffffffffULL)
+    if (full && full != 0xffffffffULL && full <= 0x7fffffffULL)
         g_battery_full = (int)full;
-    if (g_battery_full > 0 && g_battery_remaining >= 0) {
-        int pct = g_battery_remaining * 100 / g_battery_full;
-        if (pct > 100) pct = 100;
-        if (pct < 0) pct = 0;
-        g_battery_percent = pct;
-    }
+    if (bst_ok || g_battery_remaining >= 0)
+        g_battery_percent = battery_percent_calc(g_battery_remaining,
+                                                 g_battery_full);
     if (!g_ac_path[0])
         aml_find_device("PNP0C09", g_ac_path, sizeof(g_ac_path));
     if (g_ac_path[0]) {
