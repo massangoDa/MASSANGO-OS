@@ -37,6 +37,28 @@ int main(void)
     check_int("third truncates", battery_percent_calc(1, 3), 33);
     check_int("large capacities no overflow",
               battery_percent_calc(2000000000, 2000000000), 100);
+    /* Diag stage classification: each failure is distinguishable. */
+    check_int("diag bst missing",
+              battery_diag_classify(0, -1, -1, 0xffffffffULL, 0), 2);
+    check_int("diag bst not pkg",
+              battery_diag_classify(1, 1, -1, 0xffffffffULL, 0), 3);
+    check_int("diag bst none type",
+              battery_diag_classify(1, 0, -1, 0xffffffffULL, 0), 3);
+    check_int("diag bst short",
+              battery_diag_classify(1, 4, 2, 0xffffffffULL, 0), 4);
+    check_int("diag remaining sentinel",
+              battery_diag_classify(1, 4, 4, 0xffffffffULL, 5000), 5);
+    check_int("diag remaining too large",
+              battery_diag_classify(1, 4, 4, 0x80000000ULL, 5000), 5);
+    check_int("diag full zero",
+              battery_diag_classify(1, 4, 4, 2500, 0), 6);
+    check_int("diag full sentinel",
+              battery_diag_classify(1, 4, 4, 2500, 0xffffffffULL), 6);
+    check_int("diag ok",
+              battery_diag_classify(1, 4, 4, 2500, 5000), 7);
+    check_int("diag ok empty battery",
+              battery_diag_classify(1, 4, 4, 0, 5000), 7);
+    check_int("diag initial stage", g_batt_diag_stage, 0);
     printf(fails ? "BATTERY TEST FAIL (%d)\n" : "BATTERY TEST PASS\n",
            fails);
     return fails ? 1 : 0;

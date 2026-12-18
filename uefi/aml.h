@@ -1933,6 +1933,51 @@ static char g_ac_path[AML_PATH_LEN];
 static char g_backlight_path[AML_PATH_LEN];
 static u64 g_battery_last_poll;
 static int g_battery_aml_tried;
+/* Diagnostics for the "?" percent: which stage failed, raw values,
+ * and the AML error snapshot taken right after each eval (later
+ * evals like _PSR used to overwrite g_aml_error, hiding the cause).
+ * stage: 0 not-polled 1 no-device 2 bst-missing 3 bst-not-pkg
+ * 4 bst-short 5 remaining-unknown 6 full-unknown 7 ok */
+static int g_batt_diag_stage;
+static int g_batt_diag_sta = -1;        /* _STA value, -1 unknown */
+static int g_batt_diag_bst_type = -1;   /* aml_value type, -1 missing */
+static int g_batt_diag_bst_len = -1;
+static int g_batt_diag_bst_err;
+static int g_batt_diag_full_err;
+static int g_batt_diag_full_src;        /* 0 none 1 _BFC 2 _BIF 3 _BIX */
+static u64 g_batt_diag_raw_rem;
+static u64 g_batt_diag_raw_full;
+static const char *battery_diag_stage_name(int stage)
+{
+    switch (stage) {
+    case 1: return "no-device";
+    case 2: return "bst-missing";
+    case 3: return "bst-not-pkg";
+    case 4: return "bst-short";
+    case 5: return "remaining-unknown";
+    case 6: return "full-unknown";
+    case 7: return "ok";
+    default: return "not-polled";
+    }
+}
+/* Pure stage classification (host-tested). remaining/full are the
+ * raw u64 values; 0xffffffff is the ACPI "unknown" sentinel and
+ * anything above INT_MAX cannot be stored in the int fields. */
+static int battery_diag_classify(int bst_found, int bst_type,
+                                 int bst_len, u64 remaining, u64 full)
+{
+    if (!bst_found)
+        return 2;
+    if (bst_type != 4)
+        return 3;
+    if (bst_len < 4)
+        return 4;
+    if (remaining == 0xffffffffULL || remaining > 0x7fffffffULL)
+        return 5;
+    if (full == 0 || full == 0xffffffffULL || full > 0x7fffffffULL)
+        return 6;
+    return 7;
+}
 
 /* Percent from remaining/full capacity; -1 when either is unknown
  * (remaining < 0 or full <= 0) so an unknown _BST never reads as 0%.
@@ -1969,6 +2014,7 @@ static void battery_poll(int force)
         if (!aml_find_device("PNP0C0A", g_battery_path,
                              sizeof(g_battery_path))) {
             g_battery_aml_tried = 1;
+            g_batt_diag_stage = 1;
             return;
         }
         aml_ec_reg();
@@ -1976,30 +2022,85 @@ static void battery_poll(int force)
     aml_run_ini();
     char path[AML_PATH_LEN];
     aml_value v;
-    u64 state = 0, rate = 0, remaining = 0, voltage = 0;
-    aml_join_path(path, sizeof(path), g_battery_path, "_BST");
-    if (aml_eval_path(path, NULL, 0, &v) && v.type == 4) {
-        aml_pkg_int(&v, 0, &state);
-        aml_pkg_int(&v, 1, &rate);
-        aml_pkg_int(&v, 2, &remaining);
-        aml_pkg_int(&v, 3, &voltage);
-        g_battery_state = (int)state;
-        g_battery_rate = rate == 0xffffffffULL ? 0 : (int)rate;
-        g_battery_voltage = voltage == 0xffffffffULL ? 0 : (int)voltage;
-        if (remaining != 0xffffffffULL)
-            g_battery_remaining = (int)remaining;
-    }
-    u64 full = 0;
-    aml_join_path(path, sizeof(path), g_battery_path, "_BFC");
+    /* _STA is diagnostic only (some firmware report odd values);
+     * never gate _BST on it. */
+    g_batt_diag_sta = -1;
+    aml_join_path(path, sizeof(path), g_battery_path, "_STA");
+    g_aml_error = 0;
     if (aml_eval_path(path, NULL, 0, &v) && v.type == 1)
-        full = v.i;
-    if (!full) {
-        aml_join_path(path, sizeof(path), g_battery_path, "_BIF");
-        if (aml_eval_path(path, NULL, 0, &v) && v.type == 4)
-            aml_pkg_int(&v, 2, &full);
+        g_batt_diag_sta = (int)v.i;
+    u64 state = 0, rate = 0, remaining = 0xffffffffULL, voltage = 0;
+    aml_join_path(path, sizeof(path), g_battery_path, "_BST");
+    int bst_found = aml_find_obj(path) >= 0;
+    g_batt_diag_bst_type = -1;
+    g_batt_diag_bst_len = -1;
+    g_batt_diag_bst_err = 0;
+    g_aml_error = 0;
+    g_aml_error_path[0] = 0;
+    if (bst_found && aml_eval_path(path, NULL, 0, &v)) {
+        g_batt_diag_bst_type = v.type;
+        g_batt_diag_bst_len = v.type == 4 ? v.pkg_len : -1;
+        if (v.type == 4) {
+            aml_pkg_int(&v, 0, &state);
+            aml_pkg_int(&v, 1, &rate);
+            aml_pkg_int(&v, 2, &remaining);
+            aml_pkg_int(&v, 3, &voltage);
+            g_battery_state = (int)state;
+            g_battery_rate = rate == 0xffffffffULL ? 0 : (int)rate;
+            g_battery_voltage = voltage == 0xffffffffULL ? 0
+                                                          : (int)voltage;
+            if (remaining != 0xffffffffULL &&
+                remaining <= 0x7fffffffULL)
+                g_battery_remaining = (int)remaining;
+        }
     }
-    if (full && full != 0xffffffffULL)
+    g_batt_diag_bst_err = g_aml_error;
+    g_batt_diag_raw_rem = remaining;
+    u64 full = 0;
+    g_batt_diag_full_src = 0;
+    g_batt_diag_full_err = 0;
+    aml_join_path(path, sizeof(path), g_battery_path, "_BFC");
+    g_aml_error = 0;
+    if (aml_eval_path(path, NULL, 0, &v) && v.type == 1 && v.i &&
+        v.i != 0xffffffffULL) {
+        full = v.i;
+        g_batt_diag_full_src = 1;
+    }
+    if (!full)
+        g_batt_diag_full_err = g_aml_error;
+    if (!full) {
+        /* _BIF: [unit, design, last-full, ...] index 2.
+         * _BIX: [rev, unit, design, last-full, ...] index 3;
+         * newer firmware may only provide _BIX. */
+        aml_join_path(path, sizeof(path), g_battery_path, "_BIF");
+        g_aml_error = 0;
+        if (aml_eval_path(path, NULL, 0, &v) && v.type == 4 &&
+            aml_pkg_int(&v, 2, &full) && full &&
+            full != 0xffffffffULL)
+            g_batt_diag_full_src = 2;
+        else {
+            full = 0;
+            if (g_aml_error)
+                g_batt_diag_full_err = g_aml_error;
+            aml_join_path(path, sizeof(path), g_battery_path, "_BIX");
+            g_aml_error = 0;
+            if (aml_eval_path(path, NULL, 0, &v) && v.type == 4 &&
+                aml_pkg_int(&v, 3, &full) && full &&
+                full != 0xffffffffULL)
+                g_batt_diag_full_src = 3;
+            else {
+                full = 0;
+                if (g_aml_error)
+                    g_batt_diag_full_err = g_aml_error;
+            }
+        }
+    }
+    g_batt_diag_raw_full = full;
+    if (full && full <= 0x7fffffffULL)
         g_battery_full = (int)full;
+    g_batt_diag_stage = battery_diag_classify(
+        bst_found, g_batt_diag_bst_type, g_batt_diag_bst_len,
+        remaining, full);
     if (g_battery_full > 0)
         g_battery_percent = battery_percent_calc(g_battery_remaining,
                                                  g_battery_full);
