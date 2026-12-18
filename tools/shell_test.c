@@ -121,6 +121,23 @@ int main(void)
     check_int("fullscreen 150% w", fw, 853);
     check_int("fullscreen 150% h", fh, 480);
 
+    /* Per-app Win+F toggle: on, off, switch app, launcher no-op. */
+    check_int("app fs on", app_fullscreen_toggle(APP_NONE, APP_EXPLORER),
+              APP_EXPLORER);
+    check_int("app fs off", app_fullscreen_toggle(APP_EXPLORER,
+              APP_EXPLORER), APP_NONE);
+    check_int("app fs switch", app_fullscreen_toggle(APP_EXPLORER,
+              APP_BROWSER), APP_BROWSER);
+    check_int("app fs launcher noop",
+              app_fullscreen_toggle(APP_BROWSER, APP_NONE), APP_BROWSER);
+    check_int("app fs bad app noop",
+              app_fullscreen_toggle(APP_NONE, APP_COUNT), APP_NONE);
+    g_app_fullscreen = APP_SETTINGS;
+    check_int("app_is_fullscreen hit", app_is_fullscreen(APP_SETTINGS), 1);
+    check_int("app_is_fullscreen miss", app_is_fullscreen(APP_BROWSER), 0);
+    check_int("app_is_fullscreen none", app_is_fullscreen(APP_NONE), 0);
+    g_app_fullscreen = APP_NONE;
+
     /* PgUp/PgDn scrollback paging with one line of overlap. */
     check_int("pgup from bottom", shell_scroll_page(0, 1, 20, 100), 19);
     check_int("pgup again", shell_scroll_page(19, 1, 20, 100), 38);

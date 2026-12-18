@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.66 - UEFI USB boot image
+MASSANGO OS v1.15.67 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -730,6 +730,22 @@ v1.15.61 notes:
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio. Known open: Win+F fullscreen redefinition
   and battery diagnostics are queued next.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.67 notes:
+- Per-app Win+F fullscreen: inside Explorer / Settings / Browser,
+  Win+F now makes that app cover the whole screen (no top bar,
+  desktop icons, or dock); Win+F again or the caption maximize
+  button restores the window. Clicks and wheel in the old taskbar
+  strip go to the app, taskbar tooltips and tray volume wheel are
+  off while fullscreen, and clock redraws cannot repaint the dock
+  over it. Launcher Win+F stays a no-op (overlay). Shell Win+F is
+  unchanged. tools/shell_test.c now 61 checks.
+- Please test: update, run `gpu` (stage2 lines still wanted) and
+  `battery`, photo both; Win+F inside Explorer/Browser on/off.
+- Still unverified on hardware: GPU stage2 breadcrumb, FS.DAT
+  persistence (`storage`, change a setting, reboot), GitHub
+  Releases `update`, usbmouse, battery %, audio.
 - Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.66 notes:
