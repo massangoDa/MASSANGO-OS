@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.55 - UEFI USB boot image
+MASSANGO OS v1.15.56 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -617,6 +617,22 @@ v1.15.55 notes:
 - Please test: open Calendar, check today is highlighted and the
   weekday columns line up, add a memo to a day, quit and reopen
   (after a reboot too = FS.DAT persistence check).
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.56 notes:
+- Vulkan path for Intel UHD Graphics 630, stage 1: the `gpu`
+  command now probes the Intel GPU in detail, read-only. It
+  prints the device/revision, subsystem, command bits, all BARs
+  (GTTMMADR / GMADR aperture bases), BDSM stolen-memory base,
+  GGC data/GTT stolen sizes, the RCS/VCS/VECS/BCS ring
+  tail/head/base/ctl registers, GDRST, and the first GGTT PTEs
+  firmware mapped. No register writes; display path unchanged.
+- Please test: run `gpu` and send a photo of the whole output.
+  That dump is what stage 2 (GTT + ring submission) is designed
+  against.
 - Still unverified on hardware: FS.DAT persistence (`storage`,
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio.

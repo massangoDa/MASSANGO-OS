@@ -57,6 +57,29 @@ int main(void)
     check_int("io not 64", pci_bar_is_mem64(0xe001u), 0);
     check_int("unused not 64", pci_bar_is_mem64(0), 0);
 
+
+    /* Intel Gen9 stage-1 probe helpers */
+    check_str("uhd630 9b41", intel_gpu_name(0x9b41),
+              "UHD Graphics 630 (Gen9)");
+    check_str("uhd630 3e92", intel_gpu_name(0x3e92),
+              "UHD Graphics 630 (Gen9)");
+    check_int("intel name unknown null", intel_gpu_name(0x1234) == 0, 1);
+    check_int("bar64 base lo flags masked",
+              pci_bar64_base(0xe000000cu, 0) == 0xe0000000ull, 1);
+    check_int("bar64 base hi",
+              pci_bar64_base(0x0000000cu, 0x2) == 0x200000000ull, 1);
+    check_int("bdsm base", intel_bdsm_base(0x9f000001u) == 0x9f000000u, 1);
+    check_int("bdsm zero", intel_bdsm_base(0) == 0, 1);
+    /* GGC: GMS=2 (64MB), GGMS=3 (8MB) */
+    check_int("gms mb", intel_gms_mb((2u << 8) | (3u << 6)), 64);
+    check_int("ggms mb 8", intel_ggms_mb((2u << 8) | (3u << 6)), 8);
+    check_int("ggms mb 2", intel_ggms_mb(1u << 6), 2);
+    check_int("ggms mb 0", intel_ggms_mb(0), 0);
+    check_int("gms zero", intel_gms_mb(0), 0);
+    check_int("pte present", intel_gtt_pte_present(0x12345001u), 1);
+    check_int("pte empty", intel_gtt_pte_present(0), 0);
+    check_int("pte no valid bit", intel_gtt_pte_present(0x12345000u), 0);
+
     printf(fails ? "%d FAILURES\n" : "all gpu checks passed\n", fails);
     return fails != 0;
 }
