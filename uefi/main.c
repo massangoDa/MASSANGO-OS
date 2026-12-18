@@ -4318,6 +4318,79 @@ static u32 intel_ring_offset(u32 v)
     return v & ~7u;
 }
 
+/* Stage 2 dry-run encoders (pure, host-tested; nothing here is
+ * submitted or written to MMIO until mass's real-hardware `gpu`
+ * dump arrives). GGTT PTE encode is the inverse of the decode
+ * above: present bit 0, rw bit 1, phys page in bits 51:12.
+ * Unaligned phys is masked down to its page, never rounded up
+ * into the next one. */
+static u64 intel_gtt_pte_encode(u64 phys, int rw)
+{
+    return (phys & 0x000ffffffffff000ull) | (rw ? 3ull : 1ull);
+}
+
+/* MI command opcodes live in bits 28:23 (i915 MI_INSTR). */
+static u32 intel_mi_noop(void)
+{
+    return 0u;
+}
+
+static u32 intel_mi_batch_end(void)
+{
+    return 0x0au << 23;                 /* MI_BATCH_BUFFER_END */
+}
+
+/* MI_STORE_DATA_IMM, Gen8+ 64-bit GGTT form: DW0 opcode 0x20,
+ * bit 22 = use GGTT (MI_MEM_VIRTUAL), length field = dwords-2;
+ * DW1/DW2 = GGTT address lo/hi, DW3 = data. This is the first
+ * stage-2 submission payload: store a magic dword to a scratch
+ * GGTT page and poll it from the CPU to prove the ring ran. */
+static int intel_mi_store_data_imm_ggtt(u32 *out, u64 ggtt_addr,
+                                        u32 data)
+{
+    out[0] = (0x20u << 23) | (1u << 22) | 2u;
+    out[1] = (u32)ggtt_addr;
+    out[2] = (u32)(ggtt_addr >> 32);
+    out[3] = data;
+    return 4;
+}
+
+/* Build that first batch in memory: STORE_DATA_IMM + BATCH_END,
+ * padded with MI_NOOP to an even dword count (ring tail must
+ * stay qword aligned). Returns dwords used, 0 if cap too small;
+ * on failure nothing is written. */
+static int intel_batch_build_store_magic(u32 *buf, int cap_dwords,
+                                         u64 ggtt_addr, u32 magic)
+{
+    if (cap_dwords < 6)
+        return 0;
+    int n = intel_mi_store_data_imm_ggtt(buf, ggtt_addr, magic);
+    buf[n++] = intel_mi_batch_end();
+    while (n & 1)
+        buf[n++] = intel_mi_noop();
+    return n;
+}
+
+/* Ring tail advance with wrap. size_bytes is a power of two
+ * (4KB pages from RING_CTL); a zero size means ring off, and
+ * the tail must not move. */
+static u32 intel_ring_advance(u32 tail, u32 bytes, u32 size_bytes)
+{
+    if (!size_bytes)
+        return tail;
+    return (tail + bytes) & (size_bytes - 1);
+}
+
+/* Free ring space keeping one qword empty so head == tail
+ * unambiguously means empty, never full. */
+static u32 intel_ring_free_bytes(u32 head, u32 tail, u32 size_bytes)
+{
+    if (!size_bytes)
+        return 0;
+    u32 used = (tail - head) & (size_bytes - 1);
+    return size_bytes - 8 - used;
+}
+
 /* GGTT scan summary: stage 2 must not hand out GTT slots the
  * firmware already mapped (GOP framebuffer lives there), so the
  * probe counts present entries and where they sit. Pure logic,
@@ -4558,6 +4631,37 @@ static int do_gpu_intel(void)
                         fmt_hex(line, LINE_LEN, (int)sc.last_phys, 8);
                         print_line(line);
                     }
+                }
+                /* Stage 2 dry-run: build the first submission
+                 * batch (store magic to a scratch GGTT page) in
+                 * memory only and show its encoding. Nothing is
+                 * written to MMIO/GTT or submitted; the scratch
+                 * address is a placeholder until the GGTT scan
+                 * above says which slots firmware owns. */
+                {
+                    u32 batch[8];
+                    int n = intel_batch_build_store_magic(
+                        batch, 8, 0x100000ull, 0x4d415353u);
+                    scopy(line, "gpu: stage2 dry-run batch ");
+                    fmt_num(line, LINE_LEN, n);
+                    sappend(line, " dwords store_hdr ");
+                    fmt_hex(line, LINE_LEN, (int)batch[0], 8);
+                    sappend(line, " end ");
+                    fmt_hex(line, LINE_LEN, (int)batch[4], 8);
+                    sappend(line, " pte_example ");
+                    fmt_hex(line, LINE_LEN,
+                            (int)intel_gtt_pte_encode(0x9f123456ull, 1),
+                            8);
+                    print_line(line);
+                    scopy(line, "gpu: dry-run ring64k tail 0->");
+                    fmt_num(line, LINE_LEN,
+                            (int)intel_ring_advance(0, (u32)n * 4,
+                                                    65536));
+                    sappend(line, " free ");
+                    fmt_num(line, LINE_LEN,
+                            (int)intel_ring_free_bytes(0, 0, 65536));
+                    sappend(line, "B, not submitted");
+                    print_line(line);
                 }
                 print_line("note: Vulkan stage1 probe (read-only); stage2 = GTT + ring submission");
                 return 1;
@@ -6115,7 +6219,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.59)\r\n"
+                   "MASSANGO-Browser/1.15.60)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22823,7 +22927,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.59"
+#define MASSANGO_VERSION "1.15.60"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -28099,7 +28203,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.59 x86_64 uefi");
+        print_line("MASSANGO 1.15.60 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28574,7 +28678,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.59 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.60 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -32715,7 +32819,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.59 - Powered by MASSANGO - built from scratch");
+                            "v1.15.60 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34551,7 +34655,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.59  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.60  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
