@@ -50,7 +50,7 @@ jobs:
           cp build/massango-uefi.img USB-UEFI-WINDOWS.txt README.md dist/
           (cd dist && zip -r "../massango-os-uefi-v$v.zip" .)
           cp build/BOOTX64.EFI .
-          python3 update-server/publish.py "$v" https://update.massango.jp
+          python3 update-server/publish.py "$v" "https://github.com/massangoDa/MASSANGO-OS/releases/download/v$v"
           cp update-server/public/manifest.txt .
 
       - name: Create release
@@ -62,4 +62,4 @@ jobs:
           gh release create "v$v" \
             "massango-os-uefi-v$v.zip" BOOTX64.EFI manifest.txt \
             --title "MASSANGO OS v$v" \
-            --notes "MASSANGO OS v$v — UEFI USB image (Rufus DD Image mode, Secure Boot off), or update in place from https://update.massango.jp. Powered by MASSANGO."
+            --notes "MASSANGO OS v$v — UEFI USB image (Rufus DD Image mode, Secure Boot off), or run `update` in MASSANGO OS (it fetches this release). Powered by MASSANGO."
