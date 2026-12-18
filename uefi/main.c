@@ -1808,12 +1808,6 @@ static void draw_app_icon(int cx, int cy, int s, int kind)
             if (i != 1)
                 rounded_rect(cx - s + (i + 1) * s / 2 - s / 6,
                              cy - s, s / 3, s * 6 / 5, 2, 0x11161f);
-    } else if (kind == 20) {            /* 2048 tiles */
-        static const u32 tc[4] = {0x3a4a5e, 0x2a7f8f, 0xe8c15a, 0xe5484d};
-        for (int i = 0; i < 4; i++)
-            rounded_rect(cx - s + (i % 2) * s + 1,
-                         cy - s + (i / 2) * s + 1,
-                         s - 2, s - 2, 3, tc[i]);
     } else {                            /* settings gear */
         for (int i = 0; i < 8; i++) {
             static const int dx8[8] = {0, 7, 10, 7, 0, -7, -10, -7};
@@ -3787,7 +3781,7 @@ static const char *const g_commands[] = {
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
     "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
-    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048",
+    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano",
     NULL
 };
 
@@ -4123,6 +4117,76 @@ static void do_lspci(void)
         print_line("lspci: no PCI devices found");
 }
 
+
+
+/* AMD RDNA 4 (Navi 48) first step: read-only PCI identification.
+ * RX 9070 / 9070 XT / 9070 GRE share PCI ID 1002:7550 and are told apart
+ * by revision (0xc3 / 0xc0 / 0xc2). This deliberately does not enable
+ * MMIO or bus mastering and does not touch BARs: real bring-up needs
+ * ExitBootServices, PSP/SMU firmware loading and command submission,
+ * staged in docs/amd-rdna4-driver.md. */
+static const char *amd_navi48_name(int rev)
+{
+    switch (rev) {
+    case 0xc0: return "Radeon RX 9070 XT";
+    case 0xc2: return "Radeon RX 9070 GRE";
+    case 0xc3: return "Radeon RX 9070";
+    default: return "Navi 48 (unknown revision)";
+    }
+}
+
+static int do_gpu_amd(void)
+{
+    for (int bus = 0; bus < 256; bus++)
+        for (int dev = 0; dev < 32; dev++)
+            for (int fn = 0; fn < 8; fn++) {
+                u32 id = pci_read32(bus, dev, fn, 0);
+                if ((id & 0xffff) != 0x1002)
+                    continue;
+                int device = (id >> 16) & 0xffff;
+                u32 cls = pci_read32(bus, dev, fn, 8);
+                if ((cls >> 16) != 0x0300)
+                    continue;
+                int rev = cls & 0xff;
+                char line[LINE_LEN];
+                scopy(line, "gpu: AMD ");
+                fmt_hex(line, LINE_LEN, device, 4);
+                sappend(line, " rev ");
+                fmt_hex(line, LINE_LEN, rev, 2);
+                sappend(line, " at ");
+                fmt_hex(line, LINE_LEN, bus, 2);
+                sappend(line, ":");
+                fmt_hex(line, LINE_LEN, dev, 2);
+                sappend(line, ".");
+                fmt_num(line, LINE_LEN, fn);
+                print_line(line);
+                if (device == 0x7550) {
+                    scopy(line, "gpu: ");
+                    sappend(line, amd_navi48_name(rev));
+                    sappend(line, " (Navi 48, RDNA 4, gfx1201)");
+                    print_line(line);
+                }
+                u32 sub = pci_read32(bus, dev, fn, 0x2c);
+                scopy(line, "gpu: subsystem ");
+                fmt_hex(line, LINE_LEN, sub & 0xffff, 4);
+                sappend(line, ":");
+                fmt_hex(line, LINE_LEN, sub >> 16, 4);
+                sappend(line, " cmd/status ");
+                fmt_hex(line, LINE_LEN, pci_read32(bus, dev, fn, 4), 8);
+                print_line(line);
+                for (int bar = 0; bar < 6; bar++) {
+                    scopy(line, "gpu: BAR");
+                    fmt_num(line, LINE_LEN, bar);
+                    sappend(line, " ");
+                    fmt_hex(line, LINE_LEN,
+                            pci_read32(bus, dev, fn, 0x10 + bar * 4), 8);
+                    print_line(line);
+                }
+                print_line("note: detection only; AMD driver bring-up is staged in docs/amd-rdna4-driver.md");
+                return 1;
+            }
+    return 0;
+}
 
 static void pci_write32(int bus, int dev, int fn, int off, u32 value)
 {
@@ -5617,7 +5681,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.49)\r\n"
+                   "MASSANGO-Browser/1.15.48)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22324,7 +22388,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.49"
+#define MASSANGO_VERSION "1.15.48"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -24803,358 +24867,6 @@ static void run_piano(void)
     redraw_shell_full();
 }
 
-/* --- 2048: slide-and-merge tile game --------------------------------
- * Rotation (c) games: third native game after Snake and Mines.
- * Arrows/WASD/hjkl slide all tiles; equal tiles merge once per
- * move (2 2 2 2 -> 4 4, never 8), a new 2 (90%) or 4 (10%)
- * spawns only after a move that changed the board, U undoes one
- * move (including out of game over), R restarts, Esc/q quits.
- * Reaching 2048 shows a banner but play continues. Pure core
- * (slide/merge, spawn, undo, game-over) is host-tested in
- * tools/g2048_test.c. */
-enum { G2048_UP = 0, G2048_DOWN, G2048_LEFT, G2048_RIGHT };
-typedef struct {
-    int cell[16];               /* row-major, 0 = empty */
-    int prev[16];               /* board before the last move */
-    int score, prev_score;
-    int moves, prev_moves;
-    int can_undo;
-    int over;                   /* no empty cell and no merge */
-    int won;                    /* a 2048 tile is on the board */
-    int last_spawn;             /* cell index, -1 = none */
-    int last_gain;              /* score gained by the last move */
-    u32 rng;
-} g2048_game;
-static int g_g2048_best;        /* session best score */
-
-static u32 g2048_rand(g2048_game *g)
-{
-    u32 v = g->rng ? g->rng : 0x9e3779b9u;
-    v ^= v << 13;
-    v ^= v >> 17;
-    v ^= v << 5;
-    g->rng = v;
-    return v;
-}
-/* Spawn a 2 (90%) or 4 (10%) on a uniformly chosen empty cell. */
-static int g2048_spawn(g2048_game *g)
-{
-    int empty = 0;
-    for (int i = 0; i < 16; i++)
-        if (!g->cell[i])
-            empty++;
-    if (!empty)
-        return 0;
-    int pick = (int)(g2048_rand(g) % (u32)empty);
-    for (int i = 0; i < 16; i++) {
-        if (g->cell[i])
-            continue;
-        if (pick-- == 0) {
-            g->cell[i] = g2048_rand(g) % 10 == 0 ? 4 : 2;
-            g->last_spawn = i;
-            return 1;
-        }
-    }
-    return 0;
-}
-static int g2048_max_tile(const g2048_game *g)
-{
-    int m = 0;
-    for (int i = 0; i < 16; i++)
-        if (g->cell[i] > m)
-            m = g->cell[i];
-    return m;
-}
-static int g2048_can_move(const g2048_game *g)
-{
-    for (int y = 0; y < 4; y++)
-        for (int x = 0; x < 4; x++) {
-            int v = g->cell[y * 4 + x];
-            if (!v)
-                return 1;
-            if (x < 3 && g->cell[y * 4 + x + 1] == v)
-                return 1;
-            if (y < 3 && g->cell[(y + 1) * 4 + x] == v)
-                return 1;
-        }
-    return 0;
-}
-static void g2048_init(g2048_game *g, u32 seed)
-{
-    for (int i = 0; i < 16; i++) {
-        g->cell[i] = 0;
-        g->prev[i] = 0;
-    }
-    g->score = 0;
-    g->prev_score = 0;
-    g->moves = 0;
-    g->prev_moves = 0;
-    g->can_undo = 0;
-    g->over = 0;
-    g->won = 0;
-    g->last_spawn = -1;
-    g->last_gain = 0;
-    g->rng = seed ? seed : 0x2545f491u;
-    g2048_spawn(g);
-    g2048_spawn(g);
-}
-/* Slide in dir. Returns 1 when the board changed (then a tile
- * spawns and undo is armed); a slide into a wall changes nothing
- * and spawns nothing. Merged value lands in g->last_gain. */
-static int g2048_move(g2048_game *g, int dir)
-{
-    if (g->over || dir < 0 || dir > 3)
-        return 0;
-    int next[16];
-    for (int i = 0; i < 16; i++)
-        next[i] = 0;
-    int gain = 0;
-    for (int line = 0; line < 4; line++) {
-        int idx[4], vals[4], n = 0;
-        for (int j = 0; j < 4; j++) {
-            if (dir == G2048_LEFT)
-                idx[j] = line * 4 + j;
-            else if (dir == G2048_RIGHT)
-                idx[j] = line * 4 + (3 - j);
-            else if (dir == G2048_UP)
-                idx[j] = j * 4 + line;
-            else
-                idx[j] = (3 - j) * 4 + line;
-            if (g->cell[idx[j]])
-                vals[n++] = g->cell[idx[j]];
-        }
-        int out = 0;
-        for (int j = 0; j < n; j++) {
-            if (j + 1 < n && vals[j] == vals[j + 1]) {
-                next[idx[out++]] = vals[j] * 2;
-                gain += vals[j] * 2;
-                j++;            /* merged tile cannot merge again */
-            } else {
-                next[idx[out++]] = vals[j];
-            }
-        }
-    }
-    int changed = 0;
-    for (int i = 0; i < 16; i++)
-        if (next[i] != g->cell[i])
-            changed = 1;
-    if (!changed)
-        return 0;
-    for (int i = 0; i < 16; i++) {
-        g->prev[i] = g->cell[i];
-        g->cell[i] = next[i];
-    }
-    g->prev_score = g->score;
-    g->prev_moves = g->moves;
-    g->can_undo = 1;
-    g->score += gain;
-    g->last_gain = gain;
-    g->moves++;
-    g2048_spawn(g);
-    g->won = g2048_max_tile(g) >= 2048;
-    g->over = !g2048_can_move(g);
-    if (g->score > g_g2048_best)
-        g_g2048_best = g->score;
-    return 1;
-}
-static int g2048_undo(g2048_game *g)
-{
-    if (!g->can_undo)
-        return 0;
-    for (int i = 0; i < 16; i++)
-        g->cell[i] = g->prev[i];
-    g->score = g->prev_score;
-    g->moves = g->prev_moves;
-    g->can_undo = 0;
-    g->over = 0;
-    g->won = g2048_max_tile(g) >= 2048;
-    g->last_spawn = -1;
-    g->last_gain = 0;
-    return 1;
-}
-/* Direction for a typing key, or -1. */
-static int g2048_dir_for_key(int key)
-{
-    if (key >= 'A' && key <= 'Z')
-        key = key - 'A' + 'a';
-    if (key == 'w' || key == 'k')
-        return G2048_UP;
-    if (key == 's' || key == 'j')
-        return G2048_DOWN;
-    if (key == 'a' || key == 'h')
-        return G2048_LEFT;
-    if (key == 'd' || key == 'l')
-        return G2048_RIGHT;
-    return -1;
-}
-static u32 g2048_tile_color(int v)
-{
-    switch (v) {
-    case 2:    return 0x3a4a5e;
-    case 4:    return 0x2f5d6e;
-    case 8:    return 0x2a7f8f;
-    case 16:   return 0x2f9e7a;
-    case 32:   return 0x46c26a;
-    case 64:   return 0x8fc24a;
-    case 128:  return 0xd9b84a;
-    case 256:  return 0xe8c15a;
-    case 512:  return 0xe8a34a;
-    case 1024: return 0xe87a4a;
-    case 2048: return 0xe5484d;
-    default:   return v > 2048 ? 0xb83a6e : 0x232f42;
-    }
-}
-
-static void g2048_draw(const g2048_game *g)
-{
-    /* Window clamps to the logical desktop (scale-safe, as Piano). */
-    int ww = g_design_w - 32 < 560 ? g_design_w - 32 : 560;
-    int wh = g_design_h - 110 < 620 ? g_design_h - 110 : 620;
-    int wx = (g_design_w - ww) / 2;
-    int wy = (g_design_h - wh) / 2;
-    if (wy < 52)
-        wy = 52;
-    mouse_hide();
-    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
-    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
-    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "2048");
-    char line[128];
-    scopy(line, "score ");
-    fmt_num(line, (int)sizeof(line), g->score);
-    if (g->last_gain) {
-        sappend(line, " (+");
-        fmt_num(line, (int)sizeof(line), g->last_gain);
-        sappend(line, ")");
-    }
-    sappend(line, "   best ");
-    fmt_num(line, (int)sizeof(line), g_g2048_best);
-    sappend(line, "   moves ");
-    fmt_num(line, (int)sizeof(line), g->moves);
-    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
-              COL_DIM, line);
-    const char *status = "Slide tiles, merge equals, reach 2048";
-    u32 status_col = COL_DIM;
-    if (g->over) {
-        status = "No moves left - U undo, R restart";
-        status_col = 0xe5484d;
-    } else if (g->won) {
-        status = "2048! Keep going for a bigger tile";
-        status_col = COL_GOLD;
-    }
-    draw_text(wx + 28, wy + 62, 1, 0, status_col, status);
-    int board = ww - 56;
-    if (board > wh - 150)
-        board = wh - 150;
-    if (board < 160)
-        board = 160;
-    int bx = wx + (ww - board) / 2;
-    int by = wy + 92;
-    int gap = 10;
-    int tile = (board - gap * 5) / 4;
-    rounded_rect(bx, by, board, board, 16, 0x0d141f);
-    for (int y = 0; y < 4; y++)
-        for (int x = 0; x < 4; x++) {
-            int i = y * 4 + x;
-            int v = g->cell[i];
-            int tx = bx + gap + x * (tile + gap);
-            int ty = by + gap + y * (tile + gap);
-            rounded_rect(tx, ty, tile, tile, 10,
-                         g2048_tile_color(v));
-            if (i == g->last_spawn)
-                rounded_frame_alpha(tx, ty, tile, tile, 10,
-                                    COL_ACCENT, 255);
-            if (!v)
-                continue;
-            char num[16];
-            num[0] = 0;
-            fmt_num(num, (int)sizeof(num), v);
-            int scale = text_width(2, 0, num) <= tile - 12 ? 2 : 1;
-            u32 col = v >= 128 && v <= 512 ? 0x1a2432 : COL_TEXT;
-            draw_text(tx + tile / 2 - text_width(scale, 0, num) / 2,
-                      ty + tile / 2 - 8 * scale, scale, 0, col, num);
-        }
-    const char *foot = "Arrows/WASD/hjkl slide   U undo   "
-                       "R restart   Esc quit";
-    if (text_width(1, 0, foot) > ww - 40)
-        foot = "Arrows slide  U undo  R restart  Esc quit";
-    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
-              wy + wh - 34, 1, 0, COL_FAINT, foot);
-    mouse_show();
-    present();
-}
-static void run_g2048(void)
-{
-    if (!g_graphics) {
-        print_line("2048: needs the graphical desktop");
-        return;
-    }
-    static g2048_game g;
-    g2048_init(&g, (u32)read_tsc() ^ (u32)(read_tsc() >> 32));
-    g2048_draw(&g);
-    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
-    for (;;) {
-        g_ime_context = 0;      /* WASD must stay WASD */
-        efi_input_key key;
-        int ps2 = ps2_keyboard_poll(&key);
-        int have_key = 0;
-        if (ps2 == 1)
-            have_key = 1;
-        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
-            have_key = 1;
-        if (have_key) {
-            u16 ch = key.unicode_char;
-            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
-                (key.scan_code == 14 && g_ps2_alt))
-                break;                  /* Esc / q / Alt+F4 */
-            int dir = -1;
-            if (key.scan_code == 1)
-                dir = G2048_UP;
-            else if (key.scan_code == 2)
-                dir = G2048_DOWN;
-            else if (key.scan_code == 3)
-                dir = G2048_RIGHT;
-            else if (key.scan_code == 4)
-                dir = G2048_LEFT;
-            else if (ch < 128)
-                dir = g2048_dir_for_key((int)ch);
-            if (dir >= 0) {
-                int was_won = g.won;
-                if (g2048_move(&g, dir)) {
-                    if (g.over)
-                        hda_beep(160, 260);
-                    else if (g.won && !was_won)
-                        hda_beep(1175, 220);
-                    else if (g.last_gain)
-                        hda_beep(520, 30);
-                    g2048_draw(&g);
-                }
-            } else if (ch == 'u' || ch == 'U') {
-                if (g2048_undo(&g))
-                    g2048_draw(&g);
-            } else if (ch == 'r' || ch == 'R' ||
-                       ((ch == '\r' || ch == '\n') && g.over)) {
-                g2048_init(&g, (u32)read_tsc() ^
-                               (u32)(read_tsc() >> 32));
-                g2048_draw(&g);
-            }
-        }
-        stall_ms(4);
-    }
-    char line[96];
-    scopy(line, "2048: ");
-    sappend(line, g.over ? "game over" : "quit");
-    sappend(line, "  score ");
-    fmt_num(line, (int)sizeof(line), g.score);
-    sappend(line, "  best tile ");
-    fmt_num(line, (int)sizeof(line), g2048_max_tile(&g));
-    if (g_g2048_best) {
-        sappend(line, "  best score ");
-        fmt_num(line, (int)sizeof(line), g_g2048_best);
-    }
-    print_line(line);
-    redraw_shell_full();
-}
-
 static void execute(const char *cmdline)
 {
     fs_init();
@@ -25190,7 +24902,6 @@ static void execute(const char *cmdline)
         print_line("apps: clock  (analog clock / stopwatch / timer, Tab modes, Esc quit)");
         print_line("apps: calc   (GUI calculator; calc 1+2*3 evaluates in shell)");
         print_line("apps: piano  (A-' play, Z/X octave, R record, Space play, M melody)");
-        print_line("games: 2048  (arrows/WASD/hjkl slide, U undo, R restart)");
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
@@ -25218,7 +24929,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.49 x86_64 uefi");
+        print_line("MASSANGO 1.15.48 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -25626,8 +25337,6 @@ static void execute(const char *cmdline)
         do_calc(arg);
     } else if (seq(cmd, "piano")) {
         run_piano();
-    } else if (seq(cmd, "2048")) {
-        run_g2048();
     } else if (seq(cmd, "uptime")) {
         char line[LINE_LEN];
         scopy(line, "up ");
@@ -25661,7 +25370,7 @@ static void execute(const char *cmdline)
     } else if (seq(cmd, "play")) {
         do_play(arg);
     } else if (seq(cmd, "gpu")) {
-        int found = 0;
+        int found = do_gpu_amd();
         for (int bus = 0; bus < 256 && !found; bus++)
             for (int dev = 0; dev < 32 && !found; dev++)
                 for (int fn = 0; fn < 8; fn++) {
@@ -25690,7 +25399,7 @@ static void execute(const char *cmdline)
                     }
                 }
         if (!found)
-            print_line("gpu: no Intel display device found");
+            print_line("gpu: no AMD or Intel display device found");
         char line[LINE_LEN];
         scopy(line, "present: ");
         sappend(line, g_blt_active ? "GOP Blt (firmware/UHD blitter)"
@@ -25700,9 +25409,9 @@ static void execute(const char *cmdline)
         sappend(line, "x");
         fmt_num(line, LINE_LEN, (int)g_fb_h);
         print_line(line);
-        print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
+        print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.49 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.48 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -25749,7 +25458,7 @@ static int command_opens_own_window(const char *cmd)
 {
     static const char *const names[] = {
         "explorer", "settings", "launcher", "lock", "browser",
-        "chrome", "google-chrome", "snake", "clock", "mines", "calc", "piano", "2048",
+        "chrome", "google-chrome", "snake", "clock", "mines", "calc", "piano",
     };
     for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
         const char *name = names[i];
@@ -28245,7 +27954,6 @@ static const launcher_app g_launcher_all[] = {
     {"Clock", "Clock / stopwatch / timer", "clock", 17, 0x1a2f3a, 0},
     {"Mines", "Minesweeper game", "mines", 18, 0x2a2438, 0},
     {"Piano", "Play / record / melody", "piano", 19, 0x2a2f3a, 0},
-    {"2048", "Slide and merge tiles", "2048", 20, 0x3a2f1a, 0},
     {"Help", "Command list", "help", 8, 0x2a3648, 1},
     {"IP address", "Network status", "ip", 9, 0x173a36, 1},
     {"DHCP", "Get an IP address", "dhcp", 9, 0x173a36, 1},
@@ -29826,7 +29534,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.49 - Powered by MASSANGO - built from scratch");
+                            "v1.15.48 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -31662,7 +31370,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.49  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.48  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
