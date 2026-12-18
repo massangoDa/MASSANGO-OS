@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.57 - UEFI USB boot image
+MASSANGO OS v1.15.58 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -650,6 +650,28 @@ v1.15.57 notes:
   display path unchanged.
 - Please test: run `gpu` and send a photo of the whole output,
   especially the GGTT[0..1023] summary line.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.58 notes:
+- Merged dev-muse bug-fix patrol 2feb708 (battery / PCI BAR /
+  audio). Battery: remaining capacity now starts unknown (-1),
+  so a battery whose _BST remaining is unknown no longer shows
+  0% once _BIF/_BFC gives a full capacity; percent calc is
+  64-bit and clamped (tools/battery_test.c).
+- PCI BARs are decoded by type everywhere (Wi-Fi, I219, xHCI,
+  HDA, Intel GPU): the next dword is the high half only for
+  mem64; for mem32 it is a different BAR and is no longer
+  folded into the MMIO base. IO/unused/reserved BARs give no
+  base.
+- HDA codec graph walk clamps node ranges to the 8-bit node id
+  field, so bogus start+count values cannot overflow into the
+  codec field of a verb.
+- Please test: run `gpu` and send a photo of the whole output
+  (stage 2 design data); check the battery indicator / `battery`
+  output.
 - Still unverified on hardware: FS.DAT persistence (`storage`,
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio.

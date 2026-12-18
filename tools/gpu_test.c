@@ -56,6 +56,16 @@ int main(void)
     check_int("mem32 not 64", pci_bar_is_mem64(0xf0000000u), 0);
     check_int("io not 64", pci_bar_is_mem64(0xe001u), 0);
     check_int("unused not 64", pci_bar_is_mem64(0), 0);
+    /* BAR base decoded by type: hi dword only counts for mem64 */
+    check_int("bar base mem64", pci_bar_mem_base(0xe000000cu, 0x2)
+              == 0x2e0000000ull, 1);
+    check_int("bar base mem32 ignores next bar",
+              pci_bar_mem_base(0xf0000000u, 0xdeadbeefu)
+              == 0xf0000000ull, 1);
+    check_int("bar base io none", pci_bar_mem_base(0xe001u, 0x2) == 0, 1);
+    check_int("bar base unused none", pci_bar_mem_base(0, 0x2) == 0, 1);
+    check_int("bar base reserved none",
+              pci_bar_mem_base(0xf0000002u, 0x2) == 0, 1);
 
 
     /* Intel Gen9 stage-1 probe helpers */
@@ -65,9 +75,9 @@ int main(void)
               "UHD Graphics 630 (Gen9)");
     check_int("intel name unknown null", intel_gpu_name(0x1234) == 0, 1);
     check_int("bar64 base lo flags masked",
-              pci_bar64_base(0xe000000cu, 0) == 0xe0000000ull, 1);
+              pci_bar_mem_base(0xe000000cu, 0) == 0xe0000000ull, 1);
     check_int("bar64 base hi",
-              pci_bar64_base(0x0000000cu, 0x2) == 0x200000000ull, 1);
+              pci_bar_mem_base(0x0000000cu, 0x2) == 0x200000000ull, 1);
     check_int("bdsm base", intel_bdsm_base(0x9f000001u) == 0x9f000000u, 1);
     check_int("bdsm zero", intel_bdsm_base(0) == 0, 1);
     /* GGC: GMS=2 (64MB), GGMS=3 (8MB) */
