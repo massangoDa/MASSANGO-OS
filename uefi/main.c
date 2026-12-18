@@ -4427,6 +4427,57 @@ static u32 intel_ring_free_bytes(u32 head, u32 tail, u32 size_bytes)
     return size_bytes - 8 - used;
 }
 
+/* Stage 2 first submission layout inside the cand16 free run
+ * (16 pages): 16KB RCS ring at +0, breadcrumb scratch page at
+ * +8 pages (same scratch offset the dry-run reported), the rest
+ * spare. One shot per boot; GOP/firmware PTEs never touched. */
+#define INTEL_S2_PAGES 16
+#define INTEL_S2_RING_BYTES 16384
+#define INTEL_S2_SCRATCH_PAGE 8
+#define INTEL_S2_MAGIC 0x4d415353u      /* "MASS" */
+
+/* RING_CTL encode: enable bit 0, size field bits 20:12 holds
+ * (size_bytes - 4096) >> 12. 0 for a size the field cannot
+ * express (not a 4KB multiple, or outside 4KB..2MB). */
+static u32 intel_ring_ctl_encode(u32 size_bytes)
+{
+    if (size_bytes < 4096 || size_bytes > 2048 * 1024 ||
+        (size_bytes & 4095))
+        return 0;
+    return ((size_bytes - 4096) & 0x1ff000u) | 1u;
+}
+
+/* Gate for the first real submission. Returns 0 = go, else a
+ * reason code the gpu output prints: 1 no free cand16 run,
+ * 2 memory decode/bus-master off, 3 RCS not fully off (someone
+ * already programmed it; do not fight them), 4 GFX_MODE has
+ * execlists enabled (legacy ring would be ignored). */
+static int intel_stage2_gate(u32 cmd, u32 tail, u32 head, u32 base,
+                             u32 ctl, u32 gfx_mode, int cand_start)
+{
+    if (cand_start < 0)
+        return 1;
+    if ((cmd & 6) != 6)
+        return 2;
+    if (tail || head || base || ctl)
+        return 3;
+    if (gfx_mode & (1u << 15))
+        return 4;
+    return 0;
+}
+
+/* Ring payload for the first submission, written straight into
+ * the ring (no batch yet): MI_STORE_DATA_IMM of the magic to
+ * the scratch GGTT page. Returns bytes used (qword aligned),
+ * 0 if cap too small (nothing written then). */
+static int intel_ring_build_store_magic(u32 *ring, int cap_dwords,
+                                        u64 scratch_ggtt, u32 magic)
+{
+    if (cap_dwords < 4)
+        return 0;
+    return intel_mi_store_data_imm_ggtt(ring, scratch_ggtt, magic) * 4;
+}
+
 /* GGTT scan summary: stage 2 must not hand out GTT slots the
  * firmware already mapped (GOP framebuffer lives there), so the
  * probe counts present entries and where they sit. Pure logic,
@@ -4518,8 +4569,140 @@ static void gpu_line_hex64(char *line, const char *label, u64 v)
     fmt_hex(line, LINE_LEN, (int)v, 8);
 }
 
+/* First-submission result, kept for the rest of the boot so a
+ * second `gpu` reports it instead of resubmitting. stage:
+ * 0 not tried, 1 gate refused (see gate), 2 alloc failed,
+ * 3 cand PTEs no longer free, 4 PTE readback mismatch,
+ * 5 ring ctl did not stick, 6 timeout, 7 breadcrumb seen. */
+static struct {
+    int stage;
+    int gate;
+    u64 cand;
+    u64 phys;
+    u32 head, tail, ctl, scratch;
+} g_intel_s2;
+
+static void intel_clflush_range(u64 addr, u64 bytes)
+{
+    for (u64 a = addr & ~63ull; a < addr + bytes; a += 64)
+        __asm__ volatile("clflush (%0)" ::"r"(a) : "memory");
+    __asm__ volatile("mfence" ::: "memory");
+}
+
+/* Stage 2 first real ring submission (mass go 2026-12-18 after
+ * the cand16 photo). Writes only: the 16 cand16 GGTT PTEs
+ * (re-verified free first), RCS HEAD/TAIL/BASE/CTL, and our own
+ * allocated pages. Bounded poll; a timeout leaves everything in
+ * place (engine may still run) and reports stage 6. */
+static void intel_stage2_submit(volatile u32 *mmio, u32 cmd,
+                                int cand_start)
+{
+    if (g_intel_s2.stage)
+        return;
+    u32 rcs = 0x2000;
+    u32 tail = mmio[(rcs + 0x30) / 4];
+    u32 head = mmio[(rcs + 0x34) / 4];
+    u32 base = mmio[(rcs + 0x38) / 4];
+    u32 ctl = mmio[(rcs + 0x3c) / 4];
+    u32 gfx_mode = mmio[0x229c / 4];
+    int gate = intel_stage2_gate(cmd, tail, head, base, ctl,
+                                 gfx_mode, cand_start);
+    g_intel_s2.gate = gate;
+    g_intel_s2.cand = cand_start >= 0 ? (u64)cand_start << 12 : 0;
+    if (gate) {
+        g_intel_s2.stage = 1;
+        return;
+    }
+    typedef efi_status (EFIAPI *alloc_pages_fn)(int, int, u64, u64 *);
+    alloc_pages_fn alloc = BS_FN(g_st, 40, alloc_pages_fn);
+    u64 phys = 0;
+    if (!g_st || alloc(0, 2, INTEL_S2_PAGES, &phys) != 0 || !phys ||
+        (phys & 4095)) {
+        g_intel_s2.stage = 2;
+        return;
+    }
+    g_intel_s2.phys = phys;
+    /* Re-verify the whole cand16 run is still free right before
+     * writing any PTE; bail without writes if not. */
+    for (int i = 0; i < INTEL_S2_PAGES; i++) {
+        u32 lo = mmio[(0x800000 + (cand_start + i) * 8) / 4];
+        if (intel_gtt_pte_present(lo)) {
+            g_intel_s2.stage = 3;
+            return;
+        }
+    }
+    u32 *pages = (u32 *)(u64)phys;
+    for (int i = 0; i < INTEL_S2_PAGES * 1024; i++)
+        pages[i] = 0;
+    u64 scratch_ggtt = g_intel_s2.cand +
+                       (u64)INTEL_S2_SCRATCH_PAGE * 4096;
+    int used = intel_ring_build_store_magic(
+        pages, INTEL_S2_RING_BYTES / 4, scratch_ggtt, INTEL_S2_MAGIC);
+    /* Stage 3 prep in a spare page: the same store as a batch
+     * (not submitted yet; ring payload above is this step). */
+    intel_batch_build_store_magic(pages + 12 * 1024, 1024,
+                                  scratch_ggtt, INTEL_S2_MAGIC);
+    if (!used || intel_ring_free_bytes(0, 0, INTEL_S2_RING_BYTES) <
+                     (u32)used) {
+        g_intel_s2.stage = 2;
+        return;
+    }
+    /* PTEs are encoded uncacheable (present|rw only), so flush
+     * CPU writes to memory before the GPU can read them. */
+    intel_clflush_range(phys, INTEL_S2_PAGES * 4096ull);
+    for (int i = 0; i < INTEL_S2_PAGES; i++) {
+        u64 pte = intel_gtt_pte_encode(phys + (u64)i * 4096, 1);
+        mmio[(0x800000 + (cand_start + i) * 8 + 4) / 4] =
+            (u32)(pte >> 32);
+        mmio[(0x800000 + (cand_start + i) * 8) / 4] = (u32)pte;
+    }
+    __asm__ volatile("mfence" ::: "memory");
+    for (int i = 0; i < INTEL_S2_PAGES; i++) {
+        u32 lo = mmio[(0x800000 + (cand_start + i) * 8) / 4];
+        u32 hi = mmio[(0x800000 + (cand_start + i) * 8 + 4) / 4];
+        if (intel_gtt_pte_phys(lo, hi) != phys + (u64)i * 4096 ||
+            !intel_gtt_pte_rw(lo)) {
+            g_intel_s2.stage = 4;
+            return;
+        }
+    }
+    /* Legacy ring bring-up: head/tail 0, base = GGTT address,
+     * then ctl size|enable; read ctl back before advancing
+     * tail so a dead power well reports instead of hanging. */
+    mmio[(rcs + 0x34) / 4] = 0;
+    mmio[(rcs + 0x30) / 4] = 0;
+    mmio[(rcs + 0x38) / 4] = (u32)g_intel_s2.cand;
+    mmio[(rcs + 0x3c) / 4] = intel_ring_ctl_encode(INTEL_S2_RING_BYTES);
+    __asm__ volatile("mfence" ::: "memory");
+    g_intel_s2.ctl = mmio[(rcs + 0x3c) / 4];
+    if (!intel_ring_ctl_enabled(g_intel_s2.ctl)) {
+        g_intel_s2.stage = 5;
+        g_intel_s2.head = mmio[(rcs + 0x34) / 4];
+        g_intel_s2.tail = mmio[(rcs + 0x30) / 4];
+        return;
+    }
+    mmio[(rcs + 0x30) / 4] =
+        intel_ring_advance(0, (u32)used, INTEL_S2_RING_BYTES);
+    __asm__ volatile("mfence" ::: "memory");
+    volatile u32 *scratch =
+        (volatile u32 *)(u64)(phys + INTEL_S2_SCRATCH_PAGE * 4096ull);
+    g_intel_s2.stage = 6;
+    for (int ms = 0; ms < 500; ms++) {
+        intel_clflush_range((u64)scratch, 64);
+        g_intel_s2.scratch = *scratch;
+        g_intel_s2.head = mmio[(rcs + 0x34) / 4];
+        g_intel_s2.tail = mmio[(rcs + 0x30) / 4];
+        g_intel_s2.ctl = mmio[(rcs + 0x3c) / 4];
+        if (g_intel_s2.scratch == INTEL_S2_MAGIC) {
+            g_intel_s2.stage = 7;
+            break;
+        }
+        stall_ms(1);
+    }
+}
+
 /* Print the first Intel display device in detail; returns 1 if
- * found. Read-only (see stage-1 note above). */
+ * found. Stage 2 submits once per boot (see above). */
 static int do_gpu_intel(void)
 {
     for (int bus = 0; bus < 256; bus++)
@@ -4726,43 +4909,36 @@ static int do_gpu_intel(void)
                     }
                     print_line(line);
                 }
-                /* Stage 2 dry-run: build the first submission
-                 * batch (store magic to a scratch GGTT page) in
-                 * memory only and show its encoding. Nothing is
-                 * written to MMIO/GTT or submitted. The scratch
-                 * address is the scan's candidate slot + 8 pages
-                 * (past the future ring), or a placeholder when
-                 * no free run was found. */
+                /* Stage 2 first submission at cand16 (one shot
+                 * per boot) + compact result: one photo must
+                 * tell success or the exact failure stage. */
+                intel_stage2_submit(mmio, cmd, sc.cand_start);
                 {
-                    u64 cand = intel_ggtt_candidate_addr(&sc);
-                    u64 scratch = cand == ~0ull ? 0x100000ull
-                                                : cand + 0x8000ull;
-                    u32 batch[8];
-                    int n = intel_batch_build_store_magic(
-                        batch, 8, scratch, 0x4d415353u);
-                    scopy(line, "gpu: stage2 dry-run batch ");
-                    fmt_num(line, LINE_LEN, n);
-                    sappend(line, " dwords store_hdr ");
-                    fmt_hex(line, LINE_LEN, (int)batch[0], 8);
-                    sappend(line, " end ");
-                    fmt_hex(line, LINE_LEN, (int)batch[4], 8);
+                    static const char *stage_name[8] = {
+                        "not-tried", "gate-refused", "alloc-fail",
+                        "cand-busy", "pte-readback-fail",
+                        "ctl-not-stuck", "timeout", "OK breadcrumb",
+                    };
+                    scopy(line, "gpu: stage2 submit ");
+                    sappend(line, stage_name[g_intel_s2.stage]);
+                    sappend(line, " gate ");
+                    fmt_num(line, LINE_LEN, g_intel_s2.gate);
+                    sappend(line, " cand ");
+                    fmt_hex(line, LINE_LEN, (int)g_intel_s2.cand, 8);
+                    sappend(line, " phys ");
+                    fmt_hex(line, LINE_LEN, (int)g_intel_s2.phys, 8);
+                    print_line(line);
+                    scopy(line, "gpu: stage2 rcs head ");
+                    fmt_hex(line, LINE_LEN, (int)g_intel_s2.head, 8);
+                    sappend(line, " tail ");
+                    fmt_hex(line, LINE_LEN, (int)g_intel_s2.tail, 8);
+                    sappend(line, " ctl ");
+                    fmt_hex(line, LINE_LEN, (int)g_intel_s2.ctl, 8);
                     sappend(line, " scratch ");
-                    fmt_hex(line, LINE_LEN, (int)scratch, 8);
-                    sappend(line, " pte_example ");
-                    fmt_hex(line, LINE_LEN,
-                            (int)intel_gtt_pte_encode(0x9f123456ull, 1),
-                            8);
-                    sappend(line, " ring64k tail 0->");
-                    fmt_num(line, LINE_LEN,
-                            (int)intel_ring_advance(0, (u32)n * 4,
-                                                    65536));
-                    sappend(line, " free ");
-                    fmt_num(line, LINE_LEN,
-                            (int)intel_ring_free_bytes(0, 0, 65536));
-                    sappend(line, "B, not submitted");
+                    fmt_hex(line, LINE_LEN, (int)g_intel_s2.scratch, 8);
                     print_line(line);
                 }
-                print_line("note: Vulkan stage2 prep (read-only); next = first ring submission at cand16");
+                print_line("note: Vulkan stage2 first submission; photo stage2 lines please");
                 return 1;
             }
     return 0;
@@ -6318,7 +6494,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.63)\r\n"
+                   "MASSANGO-Browser/1.15.64)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -23026,7 +23202,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.63"
+#define MASSANGO_VERSION "1.15.64"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -28302,7 +28478,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.63 x86_64 uefi");
+        print_line("MASSANGO 1.15.64 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28793,7 +28969,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.63 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.64 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -32937,7 +33113,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.63 - Powered by MASSANGO - built from scratch");
+                            "v1.15.64 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34773,7 +34949,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.63  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.64  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
