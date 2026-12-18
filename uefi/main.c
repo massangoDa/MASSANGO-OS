@@ -5617,7 +5617,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.49)\r\n"
+                   "MASSANGO-Browser/1.15.50)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22324,7 +22324,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.49"
+#define MASSANGO_VERSION "1.15.50"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -25155,6 +25155,389 @@ static void run_g2048(void)
     redraw_shell_full();
 }
 
+/* --- Paint: keyboard-first pixel canvas ------------------------------
+ * Rotation (a) GUI apps: a 64x36 (16:9) canvas with a 16-color
+ * palette. Arrows/hjkl move the cursor, Space toggles the pen
+ * (moving with the pen down draws a stroke), Enter stamps once,
+ * Tab / 1-9,0 pick a color, E is the eraser (paper color),
+ * B cycles brush size 1-3, F flood-fills, C clears (twice to
+ * confirm), U undoes the last stroke/fill/clear, S saves to
+ * ~/paint.txt in the mutable FS (hex-digit rows, so it survives
+ * via FS.DAT like notes.txt) and the saved picture is loaded
+ * again on the next launch. Quitting with unsaved changes asks
+ * for a second Esc/q. Pure core (stamp, fill, undo, encode /
+ * decode) is host-tested in tools/paint_test.c. */
+#define PAINT_W 64
+#define PAINT_H 36
+#define PAINT_COLORS 16
+static const u32 g_paint_palette[PAINT_COLORS] = {
+    0xf2efe6, 0x1a2432, 0xe5484d, 0xe87a4a,
+    0xe8c15a, 0x46c26a, 0x2a7f8f, 0x2f6fed,
+    0x8b5cf6, 0xff7eb6, 0x8a5a3b, 0x8b98a5,
+    0x9fd8ff, 0x7ee0b8, 0xf5d7a1, 0xffffff,
+};
+static const char *const g_paint_names[PAINT_COLORS] = {
+    "paper", "ink", "red", "orange", "gold", "green", "teal",
+    "blue", "purple", "pink", "brown", "gray", "sky", "mint",
+    "cream", "white",
+};
+typedef struct {
+    u8 cell[PAINT_W * PAINT_H];
+    u8 prev[PAINT_W * PAINT_H]; /* canvas before last stroke/op */
+    int can_undo;
+    int cx, cy;                 /* cursor */
+    int color;                  /* palette index */
+    int brush;                  /* 1..3 */
+    int pen_down;
+    int dirty;                  /* unsaved changes */
+} paint_state;
+
+static void paint_init(paint_state *st)
+{
+    for (int i = 0; i < PAINT_W * PAINT_H; i++) {
+        st->cell[i] = 0;
+        st->prev[i] = 0;
+    }
+    st->can_undo = 0;
+    st->cx = PAINT_W / 2;
+    st->cy = PAINT_H / 2;
+    st->color = 1;              /* ink */
+    st->brush = 1;
+    st->pen_down = 0;
+    st->dirty = 0;
+}
+static void paint_snapshot(paint_state *st)
+{
+    for (int i = 0; i < PAINT_W * PAINT_H; i++)
+        st->prev[i] = st->cell[i];
+    st->can_undo = 1;
+}
+/* Stamp the brush at the cursor. Returns cells changed. */
+static int paint_stamp(paint_state *st)
+{
+    int changed = 0;
+    int off = (st->brush - 1) / 2;
+    for (int y = 0; y < st->brush; y++)
+        for (int x = 0; x < st->brush; x++) {
+            int px = st->cx - off + x;
+            int py = st->cy - off + y;
+            if (px < 0 || px >= PAINT_W || py < 0 || py >= PAINT_H)
+                continue;
+            if (st->cell[py * PAINT_W + px] != (u8)st->color) {
+                st->cell[py * PAINT_W + px] = (u8)st->color;
+                changed++;
+            }
+        }
+    if (changed)
+        st->dirty = 1;
+    return changed;
+}
+/* Move the cursor (clamped); draws along the way with pen down. */
+static int paint_move(paint_state *st, int dx, int dy)
+{
+    int nx = st->cx + dx, ny = st->cy + dy;
+    if (nx < 0) nx = 0;
+    if (nx >= PAINT_W) nx = PAINT_W - 1;
+    if (ny < 0) ny = 0;
+    if (ny >= PAINT_H) ny = PAINT_H - 1;
+    if (nx == st->cx && ny == st->cy)
+        return 0;
+    st->cx = nx;
+    st->cy = ny;
+    if (st->pen_down)
+        paint_stamp(st);
+    return 1;
+}
+/* Pen down starts a stroke: snapshot once for undo, then stamp. */
+static void paint_set_pen(paint_state *st, int down)
+{
+    if (down && !st->pen_down) {
+        paint_snapshot(st);
+        st->pen_down = 1;
+        paint_stamp(st);
+    } else if (!down) {
+        st->pen_down = 0;
+    }
+}
+/* Flood fill the region under the cursor. Returns cells changed;
+ * filling with the region's own color is a no-op (no snapshot). */
+static int paint_fill(paint_state *st)
+{
+    int start = st->cy * PAINT_W + st->cx;
+    u8 target = st->cell[start];
+    if (target == (u8)st->color)
+        return 0;
+    paint_snapshot(st);
+    static int stack[PAINT_W * PAINT_H];
+    int sp = 0, changed = 0;
+    stack[sp++] = start;
+    st->cell[start] = (u8)st->color;
+    while (sp > 0) {
+        int i = stack[--sp];
+        changed++;
+        int x = i % PAINT_W, y = i / PAINT_W;
+        const int dx[4] = {1, -1, 0, 0};
+        const int dy[4] = {0, 0, 1, -1};
+        for (int d = 0; d < 4; d++) {
+            int px = x + dx[d], py = y + dy[d];
+            if (px < 0 || px >= PAINT_W || py < 0 || py >= PAINT_H)
+                continue;
+            int j = py * PAINT_W + px;
+            if (st->cell[j] == target) {
+                st->cell[j] = (u8)st->color;
+                stack[sp++] = j;
+            }
+        }
+    }
+    st->dirty = 1;
+    return changed;
+}
+static void paint_clear(paint_state *st)
+{
+    paint_snapshot(st);
+    for (int i = 0; i < PAINT_W * PAINT_H; i++)
+        st->cell[i] = 0;
+    st->pen_down = 0;
+    st->dirty = 1;
+}
+static int paint_undo(paint_state *st)
+{
+    if (!st->can_undo)
+        return 0;
+    for (int i = 0; i < PAINT_W * PAINT_H; i++)
+        st->cell[i] = st->prev[i];
+    st->can_undo = 0;
+    st->pen_down = 0;
+    st->dirty = 1;
+    return 1;
+}
+/* Serialize as a header line plus hex-digit rows (fits the 8 KiB
+ * FS node content). Returns length, or 0 if cap is too small. */
+static int paint_encode(const paint_state *st, char *out, int cap)
+{
+    static const char hexd[] = "0123456789abcdef";
+    const char *hdr = "MASSANGO PAINT 64 36\n";
+    int need = slen(hdr) + PAINT_H * (PAINT_W + 1) + 1;
+    if (cap < need)
+        return 0;
+    int pos = 0;
+    for (int i = 0; hdr[i]; i++)
+        out[pos++] = hdr[i];
+    for (int y = 0; y < PAINT_H; y++) {
+        for (int x = 0; x < PAINT_W; x++)
+            out[pos++] = hexd[st->cell[y * PAINT_W + x] & 15];
+        out[pos++] = '\n';
+    }
+    out[pos] = 0;
+    return pos;
+}
+/* Parse paint_encode output (header optional, whitespace ignored,
+ * truncated files keep the cells that were present). */
+static int paint_decode(paint_state *st, const char *text)
+{
+    if (!text)
+        return 0;
+    const char *p = text;
+    if (p[0] == 'M') {          /* skip header line */
+        while (*p && *p != '\n')
+            p++;
+        if (*p == '\n')
+            p++;
+    }
+    int idx = 0;
+    for (; *p && idx < PAINT_W * PAINT_H; p++) {
+        int v = -1;
+        if (*p >= '0' && *p <= '9')
+            v = *p - '0';
+        else if (*p >= 'a' && *p <= 'f')
+            v = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'F')
+            v = *p - 'A' + 10;
+        if (v >= 0)
+            st->cell[idx++] = (u8)v;
+    }
+    if (idx > 0) {
+        st->can_undo = 0;
+        st->pen_down = 0;
+        st->dirty = 0;
+    }
+    return idx > 0;
+}
+
+static void paint_draw(const paint_state *st, const char *status)
+{
+    int ww = g_design_w - 32 < 860 ? g_design_w - 32 : 860;
+    int wh = g_design_h - 110 < 620 ? g_design_h - 110 : 620;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Paint");
+    char line[128];
+    scopy(line, g_paint_names[st->color]);
+    sappend(line, "  brush ");
+    fmt_num(line, (int)sizeof(line), st->brush);
+    sappend(line, st->pen_down ? "  pen DOWN" : "  pen up");
+    if (st->dirty)
+        sappend(line, "  *unsaved");
+    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
+              st->dirty ? COL_GOLD : COL_DIM, line);
+    if (status && status[0])
+        draw_text(wx + 28, wy + 54, 1, 0, COL_ACCENT, status);
+    int cell = (ww - 56) / PAINT_W;
+    int cell_h = (wh - 190) / PAINT_H;
+    if (cell_h < cell)
+        cell = cell_h;
+    if (cell < 4)
+        cell = 4;
+    int cw = cell * PAINT_W, chh = cell * PAINT_H;
+    int bx = wx + (ww - cw) / 2;
+    int by = wy + 80;
+    rounded_rect(bx - 6, by - 6, cw + 12, chh + 12, 10, 0x0d141f);
+    for (int y = 0; y < PAINT_H; y++)
+        for (int x = 0; x < PAINT_W; x++)
+            rect(bx + x * cell, by + y * cell, cell, cell,
+                 g_paint_palette[st->cell[y * PAINT_W + x] & 15]);
+    /* Cursor: accent frame over the brush footprint. */
+    int off = (st->brush - 1) / 2;
+    int cur_x = bx + (st->cx - off) * cell;
+    int cur_y = by + (st->cy - off) * cell;
+    int cur_w = st->brush * cell;
+    u32 cur_col = st->pen_down ? 0xe5484d : COL_ACCENT;
+    rect(cur_x - 2, cur_y - 2, cur_w + 4, 2, cur_col);
+    rect(cur_x - 2, cur_y + cur_w, cur_w + 4, 2, cur_col);
+    rect(cur_x - 2, cur_y - 2, 2, cur_w + 4, cur_col);
+    rect(cur_x + cur_w, cur_y - 2, 2, cur_w + 4, cur_col);
+    /* Palette row. */
+    int sw = (ww - 56 - (PAINT_COLORS - 1) * 6) / PAINT_COLORS;
+    if (sw > 34)
+        sw = 34;
+    int pal_w = PAINT_COLORS * sw + (PAINT_COLORS - 1) * 6;
+    int pal_x = wx + (ww - pal_w) / 2;
+    int pal_y = by + chh + 22;
+    for (int i = 0; i < PAINT_COLORS; i++) {
+        int sx = pal_x + i * (sw + 6);
+        rounded_rect(sx, pal_y, sw, 24, 6, g_paint_palette[i]);
+        if (i == st->color)
+            rounded_frame_alpha(sx - 3, pal_y - 3, sw + 6, 30, 8,
+                                COL_ACCENT, 255);
+    }
+    const char *foot = "Arrows/hjkl move  Space pen  Enter stamp  "
+                       "Tab color  B brush  F fill  U undo  "
+                       "S save  C clear  Esc quit";
+    if (text_width(1, 0, foot) > ww - 40)
+        foot = "Space pen  Tab color  B brush  F fill  "
+               "U undo  S save  Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+static void run_paint(void)
+{
+    if (!g_graphics) {
+        print_line("paint: needs the graphical desktop");
+        return;
+    }
+    static paint_state st;
+    paint_init(&st);
+    const char *status = "Space puts the pen down; S saves";
+    int node = fs_resolve("~/paint.txt");
+    if (node >= 0 && !g_nodes[node].is_dir &&
+        paint_decode(&st, g_nodes[node].content))
+        status = "Loaded ~/paint.txt";
+    paint_draw(&st, status);
+    int confirm_clear = 0, confirm_quit = 0;
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* hjkl must stay hjkl */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt)) {
+                if (st.dirty && !confirm_quit) {
+                    confirm_quit = 1;
+                    paint_draw(&st, "Unsaved changes - Esc again "
+                                    "to quit, S to save");
+                    continue;
+                }
+                break;
+            }
+            int dx = 0, dy = 0;
+            if (key.scan_code == 1 || ch == 'k') dy = -1;
+            else if (key.scan_code == 2 || ch == 'j') dy = 1;
+            else if (key.scan_code == 3 || ch == 'l') dx = 1;
+            else if (key.scan_code == 4 || ch == 'h') dx = -1;
+            const char *msg = "";
+            if (dx || dy) {
+                paint_move(&st, dx, dy);
+            } else if (ch == ' ') {
+                paint_set_pen(&st, !st.pen_down);
+                msg = st.pen_down ? "Pen down - move to draw"
+                                  : "Pen up";
+            } else if (ch == '\r' || ch == '\n') {
+                paint_snapshot(&st);
+                paint_stamp(&st);
+            } else if (ch == '\t') {
+                st.color = (st.color + 1) % PAINT_COLORS;
+            } else if (ch >= '1' && ch <= '9') {
+                st.color = ch - '0';
+            } else if (ch == '0') {
+                st.color = 10;
+            } else if (ch == 'e' || ch == 'E') {
+                st.color = 0;   /* eraser = paper */
+                msg = "Eraser";
+            } else if (ch == 'b' || ch == 'B') {
+                st.brush = st.brush % 3 + 1;
+            } else if (ch == 'f' || ch == 'F') {
+                msg = paint_fill(&st) ? "Filled"
+                                       : "Already that color";
+            } else if (ch == 'u' || ch == 'U') {
+                msg = paint_undo(&st) ? "Undone"
+                                       : "Nothing to undo";
+            } else if (ch == 'c' || ch == 'C') {
+                if (!confirm_clear) {
+                    confirm_clear = 1;
+                    paint_draw(&st, "Press C again to clear "
+                                    "the canvas");
+                    continue;
+                }
+                paint_clear(&st);
+                msg = "Cleared (U undo)";
+            } else if (ch == 's' || ch == 'S') {
+                static char buf[2600];
+                int len = paint_encode(&st, buf, (int)sizeof(buf));
+                if (len && fs_write_file("~/paint.txt", buf)) {
+                    fs_save_if_changed();
+                    st.dirty = 0;
+                    msg = "Saved to ~/paint.txt";
+                } else {
+                    msg = "Save failed";
+                }
+            } else {
+                continue;       /* ignore other keys */
+            }
+            confirm_clear = 0;
+            confirm_quit = 0;
+            paint_draw(&st, msg);
+        }
+        stall_ms(4);
+    }
+    print_line(st.dirty ? "paint: quit (unsaved changes lost)"
+                        : "paint: quit (saved in ~/paint.txt)");
+    redraw_shell_full();
+}
+
 static void execute(const char *cmdline)
 {
     fs_init();
@@ -25191,6 +25574,7 @@ static void execute(const char *cmdline)
         print_line("apps: calc   (GUI calculator; calc 1+2*3 evaluates in shell)");
         print_line("apps: piano  (A-' play, Z/X octave, R record, Space play, M melody)");
         print_line("games: 2048  (arrows/WASD/hjkl slide, U undo, R restart)");
+        print_line("apps: paint  (Space pen, Tab color, F fill, S save ~/paint.txt)");
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
@@ -25218,7 +25602,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.49 x86_64 uefi");
+        print_line("MASSANGO 1.15.50 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -25628,6 +26012,8 @@ static void execute(const char *cmdline)
         run_piano();
     } else if (seq(cmd, "2048")) {
         run_g2048();
+    } else if (seq(cmd, "paint")) {
+        run_paint();
     } else if (seq(cmd, "uptime")) {
         char line[LINE_LEN];
         scopy(line, "up ");
@@ -25702,7 +26088,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.49 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.50 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -25749,7 +26135,7 @@ static int command_opens_own_window(const char *cmd)
 {
     static const char *const names[] = {
         "explorer", "settings", "launcher", "lock", "browser",
-        "chrome", "google-chrome", "snake", "clock", "mines", "calc", "piano", "2048",
+        "chrome", "google-chrome", "snake", "clock", "mines", "calc", "piano", "2048", "paint", "paint",
     };
     for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
         const char *name = names[i];
@@ -28246,6 +28632,7 @@ static const launcher_app g_launcher_all[] = {
     {"Mines", "Minesweeper game", "mines", 18, 0x2a2438, 0},
     {"Piano", "Play / record / melody", "piano", 19, 0x2a2f3a, 0},
     {"2048", "Slide and merge tiles", "2048", 20, 0x3a2f1a, 0},
+    {"Paint", "Draw and save a picture", "paint", 14, 0x2a2438, 0},
     {"Help", "Command list", "help", 8, 0x2a3648, 1},
     {"IP address", "Network status", "ip", 9, 0x173a36, 1},
     {"DHCP", "Get an IP address", "dhcp", 9, 0x173a36, 1},
@@ -29826,7 +30213,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.49 - Powered by MASSANGO - built from scratch");
+                            "v1.15.50 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -31662,7 +32049,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.49  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.50  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
