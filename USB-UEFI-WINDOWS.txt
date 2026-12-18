@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.57 - UEFI USB boot image
+MASSANGO OS v1.15.60 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -650,6 +650,63 @@ v1.15.57 notes:
   display path unchanged.
 - Please test: run `gpu` and send a photo of the whole output,
   especially the GGTT[0..1023] summary line.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.58 notes:
+- Merged dev-muse bug-fix patrol 2feb708 (battery / PCI BAR /
+  audio). Battery: remaining capacity now starts unknown (-1),
+  so a battery whose _BST remaining is unknown no longer shows
+  0% once _BIF/_BFC gives a full capacity; percent calc is
+  64-bit and clamped (tools/battery_test.c).
+- PCI BARs are decoded by type everywhere (Wi-Fi, I219, xHCI,
+  HDA, Intel GPU): the next dword is the high half only for
+  mem64; for mem32 it is a different BAR and is no longer
+  folded into the MMIO base. IO/unused/reserved BARs give no
+  base.
+- HDA codec graph walk clamps node ranges to the 8-bit node id
+  field, so bogus start+count values cannot overflow into the
+  codec field of a verb.
+- Please test: run `gpu` and send a photo of the whole output
+  (stage 2 design data); check the battery indicator / `battery`
+  output.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.59 notes:
+- Merged dev-muse bug-fix patrol 0fea5c8 (32-entry buffers guarded
+  by 128). grep/head/tail collected into lines_buf[32], so any file
+  over 32 lines wrote past it; now shell_pick_lines() picks
+  head/tail/grep into a 128-line buffer (tail of a 100-line file
+  really shows lines 91-100). Tab completion cand/suffix grew
+  32 -> 128 (empty prefix matches every command). Explorer
+  back/forward history pushes now drop the oldest entry at 32
+  instead of overflowing. py_new_list caps at PY_MAX_LISTS (32),
+  matching g_py_lists. Regression test: tools/shell_test.c
+  (ASan/UBSan, 22 checks).
+- Please test: run `gpu` and send a photo of the whole output
+  (stage 2 design data); try `tail` on a long file.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.60 notes:
+- Vulkan/UHD 630 stage 2 dry-run encoders (host-tested, nothing
+  submitted): GGTT PTE encode (inverse of the probe decode),
+  MI_NOOP / MI_BATCH_BUFFER_END / MI_STORE_DATA_IMM (Gen8+ 64-bit
+  GGTT form) encoding, first-batch builder (store magic dword +
+  batch end + NOOP qword pad), ring tail advance/wrap and free
+  space arithmetic. `gpu` now prints the dry-run batch encoding
+  and ring math; still read-only, no MMIO/GTT writes until the
+  real-hardware `gpu` dump shows which GGTT slots firmware owns.
+  tools/gpu_test.c now 89 checks.
+- Please test: run `gpu` and send a photo of the whole output
+  (stage 2 design data, incl. the new dry-run lines).
 - Still unverified on hardware: FS.DAT persistence (`storage`,
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio.

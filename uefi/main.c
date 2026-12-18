@@ -3188,6 +3188,8 @@ static int fs_deserialize(const u8 *buf, int len)
     } else {
         pos++;                                  /* v1 reserved */
     }
+    if (pos + 8 > len)                  /* payload len + checksum */
+        return 0;
     int payload_len = (int)get_u32(buf, &pos);
     u32 checksum = get_u32(buf, &pos);
     if (count < 3 || count > MAX_NODES || cwd < 0 || cwd >= count ||
@@ -3195,6 +3197,7 @@ static int fs_deserialize(const u8 *buf, int len)
         pos + payload_len > len ||
         fs_checksum(buf + pos, payload_len) != checksum)
         return 0;
+    int payload_end = pos + payload_len;
     static fs_node tmp[MAX_NODES];
     for (int i = 0; i < MAX_NODES; i++) {
         tmp[i].used = 0;
@@ -3204,7 +3207,7 @@ static int fs_deserialize(const u8 *buf, int len)
         tmp[i].is_dir = 0;
     }
     for (int i = 0; i < count; i++) {
-        if (pos + 5 > len)
+        if (pos + 5 > payload_end)
             return 0;
         tmp[i].used = buf[pos++] ? 1 : 0;
         tmp[i].is_dir = buf[pos++] ? 1 : 0;
@@ -3214,7 +3217,8 @@ static int fs_deserialize(const u8 *buf, int len)
             parent -= 0x10000;
         tmp[i].parent = parent;
         int name_len = buf[pos++];
-        if (name_len >= NODE_NAME_LEN || pos + name_len + 2 > len ||
+        if (name_len >= NODE_NAME_LEN ||
+            pos + name_len + 2 > payload_end ||
             (i > 0 && (parent < 0 || parent >= count)) ||
             (i == 0 && parent != -1))
             return 0;
@@ -3223,15 +3227,34 @@ static int fs_deserialize(const u8 *buf, int len)
         tmp[i].name[name_len] = 0;
         int content_len = buf[pos] | (buf[pos + 1] << 8);
         pos += 2;
-        if (content_len >= NODE_CONTENT_LEN || pos + content_len > len)
+        if (content_len >= NODE_CONTENT_LEN ||
+            pos + content_len > payload_end)
             return 0;
         for (int j = 0; j < content_len; j++)
             tmp[i].content[j] = (char)buf[pos++];
         tmp[i].content[content_len] = 0;
     }
-    if (pos > len || !tmp[0].used || !tmp[0].is_dir ||
-        !tmp[home].used || !tmp[cwd].used)
+    if (pos != payload_end || !tmp[0].used || !tmp[0].is_dir ||
+        !tmp[home].used || !tmp[home].is_dir ||
+        !tmp[cwd].used || !tmp[cwd].is_dir)
         return 0;
+    /* Every used node's parent chain must reach the root through
+     * used directories. A cycle (e.g. saved by an old `mv` bug)
+     * would hang find/tree forever and persist across boots. */
+    for (int i = 1; i < count; i++) {
+        if (!tmp[i].used)
+            continue;
+        int cur = tmp[i].parent;
+        int steps = 0;
+        while (cur > 0 && steps < count) {
+            if (!tmp[cur].used || !tmp[cur].is_dir)
+                return 0;
+            cur = tmp[cur].parent;
+            steps++;
+        }
+        if (cur != 0)
+            return 0;
+    }
     for (int i = 0; i < MAX_NODES; i++)
         g_nodes[i] = tmp[i];
     g_node_count = count;
@@ -3520,6 +3543,18 @@ static int fs_resolve_parent(const char *path, char *name, int name_cap)
     for (int i = 0; i < plen; i++) parent_path[i] = path[i];
     parent_path[plen] = 0;
     return fs_resolve(parent_path);
+}
+
+/* 1 when `node` is `ancestor` itself or inside its subtree.
+ * Bounded so a pre-existing corrupt chain cannot hang the walk. */
+static int fs_is_within(int node, int ancestor)
+{
+    for (int steps = 0; node >= 0 && steps < MAX_NODES; steps++) {
+        if (node == ancestor)
+            return 1;
+        node = g_nodes[node].parent;
+    }
+    return 0;
 }
 
 static void fs_node_path(int node, char *out, int cap)
@@ -4169,21 +4204,6 @@ static u32 pci_read32(int bus, int dev, int fn, int off)
     return inl(0xcfc);
 }
 
-/* Decode a memory BAR (BARn + BARn+1) to an MMIO address, 0 if
- * unusable. The next BAR is the high half only for a 64-bit memory
- * BAR (type bits 2:1 == 2); on a 32-bit BAR it is a separate
- * register whose value must not be shifted into the address, and
- * an I/O-space BAR is not MMIO at all. Pure; host-tested. */
-static u64 pci_bar_addr(u32 bar_lo, u32 bar_hi)
-{
-    if (bar_lo & 0x1)
-        return 0;               /* I/O space, not MMIO */
-    u64 addr = bar_lo & ~0xfu;
-    if ((bar_lo & 0x6) == 0x4)  /* 64-bit memory BAR */
-        addr |= (u64)bar_hi << 32;
-    return addr;
-}
-
 static const char *pci_vendor_name(int vendor)
 {
     switch (vendor) {
@@ -4244,6 +4264,20 @@ static const char *pci_bar_kind(u32 bar)
 static int pci_bar_is_mem64(u32 bar)
 {
     return bar && !(bar & 1) && (((bar >> 1) & 3) == 2);
+}
+
+/* Memory base of a BAR decoded by type: the next dword is the high
+ * half only for mem64; for mem32 it is a different BAR and must not
+ * be folded in. IO/unused/reserved BARs have no MMIO base (0). */
+static u64 pci_bar_mem_base(u32 lo, u32 hi)
+{
+    if (!lo || (lo & 1))
+        return 0;
+    if (((lo >> 1) & 3) == 2)
+        return ((u64)hi << 32) | (u64)(lo & ~0xfu);
+    if (((lo >> 1) & 3) == 0)
+        return (u64)(lo & ~0xfu);
+    return 0;                   /* reserved type */
 }
 
 /* Print every AMD display device found; returns how many. Read-only:
@@ -4333,12 +4367,6 @@ static const char *intel_gpu_name(int device)
     }
 }
 
-/* Combine a 64-bit memory BAR pair, flag bits masked off. */
-static u64 pci_bar64_base(u32 lo, u32 hi)
-{
-    return ((u64)hi << 32) | (u64)(lo & ~0xfu);
-}
-
 /* BDSM (config 0x5c): base of data stolen memory, 1MB aligned. */
 static u32 intel_bdsm_base(u32 v)
 {
@@ -4396,6 +4424,79 @@ static int intel_ring_ctl_size_kb(u32 ctl)
 static u32 intel_ring_offset(u32 v)
 {
     return v & ~7u;
+}
+
+/* Stage 2 dry-run encoders (pure, host-tested; nothing here is
+ * submitted or written to MMIO until mass's real-hardware `gpu`
+ * dump arrives). GGTT PTE encode is the inverse of the decode
+ * above: present bit 0, rw bit 1, phys page in bits 51:12.
+ * Unaligned phys is masked down to its page, never rounded up
+ * into the next one. */
+static u64 intel_gtt_pte_encode(u64 phys, int rw)
+{
+    return (phys & 0x000ffffffffff000ull) | (rw ? 3ull : 1ull);
+}
+
+/* MI command opcodes live in bits 28:23 (i915 MI_INSTR). */
+static u32 intel_mi_noop(void)
+{
+    return 0u;
+}
+
+static u32 intel_mi_batch_end(void)
+{
+    return 0x0au << 23;                 /* MI_BATCH_BUFFER_END */
+}
+
+/* MI_STORE_DATA_IMM, Gen8+ 64-bit GGTT form: DW0 opcode 0x20,
+ * bit 22 = use GGTT (MI_MEM_VIRTUAL), length field = dwords-2;
+ * DW1/DW2 = GGTT address lo/hi, DW3 = data. This is the first
+ * stage-2 submission payload: store a magic dword to a scratch
+ * GGTT page and poll it from the CPU to prove the ring ran. */
+static int intel_mi_store_data_imm_ggtt(u32 *out, u64 ggtt_addr,
+                                        u32 data)
+{
+    out[0] = (0x20u << 23) | (1u << 22) | 2u;
+    out[1] = (u32)ggtt_addr;
+    out[2] = (u32)(ggtt_addr >> 32);
+    out[3] = data;
+    return 4;
+}
+
+/* Build that first batch in memory: STORE_DATA_IMM + BATCH_END,
+ * padded with MI_NOOP to an even dword count (ring tail must
+ * stay qword aligned). Returns dwords used, 0 if cap too small;
+ * on failure nothing is written. */
+static int intel_batch_build_store_magic(u32 *buf, int cap_dwords,
+                                         u64 ggtt_addr, u32 magic)
+{
+    if (cap_dwords < 6)
+        return 0;
+    int n = intel_mi_store_data_imm_ggtt(buf, ggtt_addr, magic);
+    buf[n++] = intel_mi_batch_end();
+    while (n & 1)
+        buf[n++] = intel_mi_noop();
+    return n;
+}
+
+/* Ring tail advance with wrap. size_bytes is a power of two
+ * (4KB pages from RING_CTL); a zero size means ring off, and
+ * the tail must not move. */
+static u32 intel_ring_advance(u32 tail, u32 bytes, u32 size_bytes)
+{
+    if (!size_bytes)
+        return tail;
+    return (tail + bytes) & (size_bytes - 1);
+}
+
+/* Free ring space keeping one qword empty so head == tail
+ * unambiguously means empty, never full. */
+static u32 intel_ring_free_bytes(u32 head, u32 tail, u32 size_bytes)
+{
+    if (!size_bytes)
+        return 0;
+    u32 used = (tail - head) & (size_bytes - 1);
+    return size_bytes - 8 - used;
 }
 
 /* GGTT scan summary: stage 2 must not hand out GTT slots the
@@ -4511,10 +4612,10 @@ static int do_gpu_intel(void)
                     print_line(line);
                     bar_high = !bar_high && pci_bar_is_mem64(v);
                 }
-                bar0 = pci_bar64_base(pci_read32(bus, dev, fn, 0x10),
-                                      pci_read32(bus, dev, fn, 0x14));
-                bar2 = pci_bar64_base(pci_read32(bus, dev, fn, 0x18),
-                                      pci_read32(bus, dev, fn, 0x1c));
+                bar0 = pci_bar_mem_base(pci_read32(bus, dev, fn, 0x10),
+                                        pci_read32(bus, dev, fn, 0x14));
+                bar2 = pci_bar_mem_base(pci_read32(bus, dev, fn, 0x18),
+                                        pci_read32(bus, dev, fn, 0x1c));
                 gpu_line_hex64(line, "gpu: GTTMMADR base ", bar0);
                 sappend(line, " aperture base ");
                 fmt_hex(line, LINE_LEN, (int)(bar2 >> 32), 8);
@@ -4639,6 +4740,37 @@ static int do_gpu_intel(void)
                         print_line(line);
                     }
                 }
+                /* Stage 2 dry-run: build the first submission
+                 * batch (store magic to a scratch GGTT page) in
+                 * memory only and show its encoding. Nothing is
+                 * written to MMIO/GTT or submitted; the scratch
+                 * address is a placeholder until the GGTT scan
+                 * above says which slots firmware owns. */
+                {
+                    u32 batch[8];
+                    int n = intel_batch_build_store_magic(
+                        batch, 8, 0x100000ull, 0x4d415353u);
+                    scopy(line, "gpu: stage2 dry-run batch ");
+                    fmt_num(line, LINE_LEN, n);
+                    sappend(line, " dwords store_hdr ");
+                    fmt_hex(line, LINE_LEN, (int)batch[0], 8);
+                    sappend(line, " end ");
+                    fmt_hex(line, LINE_LEN, (int)batch[4], 8);
+                    sappend(line, " pte_example ");
+                    fmt_hex(line, LINE_LEN,
+                            (int)intel_gtt_pte_encode(0x9f123456ull, 1),
+                            8);
+                    print_line(line);
+                    scopy(line, "gpu: dry-run ring64k tail 0->");
+                    fmt_num(line, LINE_LEN,
+                            (int)intel_ring_advance(0, (u32)n * 4,
+                                                    65536));
+                    sappend(line, " free ");
+                    fmt_num(line, LINE_LEN,
+                            (int)intel_ring_free_bytes(0, 0, 65536));
+                    sappend(line, "B, not submitted");
+                    print_line(line);
+                }
                 print_line("note: Vulkan stage1 probe (read-only); stage2 = GTT + ring submission");
                 return 1;
             }
@@ -4724,7 +4856,7 @@ static void do_wifi_probe(void)
             u32 sub = pci_read32(bus, dev, 0, 0x2c);
             u32 bar0_lo = pci_read32(bus, dev, 0, 0x10);
             u32 bar0_hi = pci_read32(bus, dev, 0, 0x14);
-            u64 bar = ((u64)bar0_hi << 32) | (bar0_lo & ~0xfu);
+            u64 bar = pci_bar_mem_base(bar0_lo, bar0_hi);
             u32 command = pci_read32(bus, dev, 0, 4);
             pci_write32(bus, dev, 0, 4, command | 0x06); /* MEM + bus master */
 
@@ -4806,7 +4938,7 @@ static int i219_init(void)
                     continue;
                 u32 bar_lo = pci_read32(bus, dev, fn, 0x10);
                 u32 bar_hi = pci_read32(bus, dev, fn, 0x14);
-                u64 bar = pci_bar_addr(bar_lo, bar_hi);
+                u64 bar = pci_bar_mem_base(bar_lo, bar_hi);
                 if (!bar)
                     continue;   /* unconfigured: try next controller */
                 u32 command = pci_read32(bus, dev, fn, 4);
@@ -6195,7 +6327,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.57)\r\n"
+                   "MASSANGO-Browser/1.15.60)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -19676,8 +19808,6 @@ static void py_set(const char *name, py_val val)
 }
 static int py_new_list(void)
 {
-    /* Cap at the array size: the old >= 128 guard let the 33rd
-     * list write past g_py_lists[32]. */
     if (g_py_list_count >= PY_MAX_LISTS)
         return 0;
     int id = g_py_list_count++;
@@ -21336,7 +21466,7 @@ static int xhci_init(void)
                     continue;
                 u32 bar_lo = pci_read32(bus, dev, fn, 0x10);
                 u32 bar_hi = pci_read32(bus, dev, fn, 0x14);
-                u64 bar = pci_bar_addr(bar_lo, bar_hi);
+                u64 bar = pci_bar_mem_base(bar_lo, bar_hi);
                 if (!bar)
                     continue;   /* unconfigured: try next controller */
                 u32 command = pci_read32(bus, dev, fn, 4);
@@ -22009,9 +22139,7 @@ static int usb_mouse_init(void)
                     continue;
                 u32 bar_lo = pci_read32(bus, dev, fn, 0x10);
                 u32 bar_hi = pci_read32(bus, dev, fn, 0x14);
-                bar = pci_bar_addr(bar_lo, bar_hi);
-                if (!bar)
-                    continue;   /* unconfigured: try next controller */
+                bar = pci_bar_mem_base(bar_lo, bar_hi);
                 u32 command = pci_read32(bus, dev, fn, 4);
                 pci_write32(bus, dev, fn, 4, command | 0x06);
                 break;
@@ -22208,7 +22336,7 @@ static int hda_init(void)
                     continue;
                 u32 bar_lo = pci_read32(bus, dev, fn, 0x10);
                 u32 bar_hi = pci_read32(bus, dev, fn, 0x14);
-                u64 bar = pci_bar_addr(bar_lo, bar_hi);
+                u64 bar = pci_bar_mem_base(bar_lo, bar_hi);
                 if (!bar)
                     continue;   /* unconfigured: try next controller */
                 u32 command = pci_read32(bus, dev, fn, 4);
@@ -22361,7 +22489,7 @@ static int hda_find_dac(int codec, int node, int depth, int *path,
         for (int e = 0; e < entries && i + e < count; e++) {
             int src = long_form ? (int)((resp >> (e * 16)) & 0xffff)
                                 : (int)((resp >> (e * 8)) & 0xff);
-            if (src == 0 || src == node)
+            if (src == 0 || src > 255 || src == node)
                 continue;
             /* avoid cycles */
             int seen = 0;
@@ -22416,7 +22544,7 @@ static int hda_setup_output(void)
         u32 sub = hda_param(codec, 0, 0x04);
         int fg_start = (int)((sub >> 16) & 0xff);
         int fg_count = (int)(sub & 0xff);
-        for (int fg = fg_start; fg < fg_start + fg_count; fg++) {
+        for (int fg = fg_start; fg < fg_start + fg_count && fg <= 255; fg++) {
             u32 fg_type = hda_param(codec, fg, 0x05);
             if ((fg_type & 0x7f) != 0x01)
                 continue;       /* not an audio function group */
@@ -22424,7 +22552,7 @@ static int hda_setup_output(void)
             u32 widgets = hda_param(codec, fg, 0x04);
             int w_start = (int)((widgets >> 16) & 0xff);
             int w_count = (int)(widgets & 0xff);
-            for (int w = w_start; w < w_start + w_count; w++) {
+            for (int w = w_start; w < w_start + w_count && w <= 255; w++) {
                 u32 wcaps = hda_param(codec, w, 0x09);
                 if (((wcaps >> 20) & 0xf) != 4)
                     continue;   /* pin complex only */
@@ -22517,7 +22645,7 @@ static int hda_setup_output(void)
         u32 widgets = hda_param(codec, best_fg, 0x04);
         int w_start = (int)((widgets >> 16) & 0xff);
         int w_count = (int)(widgets & 0xff);
-        for (int w = w_start; w < w_start + w_count; w++) {
+        for (int w = w_start; w < w_start + w_count && w <= 255; w++) {
             u32 wcaps = hda_param(codec, w, 0x09);
             if (((wcaps >> 20) & 0xf) != 4)
                 continue;
@@ -22907,7 +23035,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.57"
+#define MASSANGO_VERSION "1.15.60"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -28127,7 +28255,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.57 x86_64 uefi");
+        print_line("MASSANGO 1.15.60 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28208,7 +28336,11 @@ static void execute(const char *cmdline)
                 parent = fs_resolve_parent(dst, name, sizeof(name));
             }
             if (parent < 0 || !g_nodes[parent].is_dir ||
-                fs_find_child(parent, name, slen(name)) >= 0) {
+                fs_find_child(parent, name, slen(name)) >= 0 ||
+                (!is_cp && fs_is_within(parent, node))) {
+                /* Moving a directory into itself or a descendant
+                 * would cycle the parent chain (find/tree hang,
+                 * and the cycle persists in FS.DAT). */
                 print_error(cmd, dst, "Cannot create destination");
             } else if (is_cp) {
                 fs_add(parent, name, 0, g_nodes[node].content);
@@ -28274,8 +28406,8 @@ static void execute(const char *cmdline)
         } else {
             static char lines_buf[128][LINE_LEN];
             int mode = seq(cmd, "head") ? SHELL_PICK_HEAD
-                       : seq(cmd, "tail") ? SHELL_PICK_TAIL
-                                          : SHELL_PICK_GREP;
+                     : seq(cmd, "tail") ? SHELL_PICK_TAIL
+                                        : SHELL_PICK_GREP;
             int count = shell_pick_lines(g_nodes[node].content, mode,
                                          pattern, lines_buf, 128);
             for (int i = 0; i < count; i++)
@@ -28602,7 +28734,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.57 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.60 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -30293,8 +30425,6 @@ static void complete_input(void)
     char prefix[80];
     copy_bounded(prefix, sizeof(prefix), g_input + start);
 
-    /* Sized to the count < 128 guards below: an empty prefix
-     * matches every command, far more than the old 32 slots. */
     static char cand[128][80];
     static char suffix[128];
     int count = 0;
@@ -31585,9 +31715,8 @@ static int g_explorer_menu, g_explorer_menu_x, g_explorer_menu_y;
 #define EXPLORER_HIST_MAX 32
 static int g_explorer_back[EXPLORER_HIST_MAX], g_explorer_back_count;
 static int g_explorer_fwd[EXPLORER_HIST_MAX], g_explorer_fwd_count;
-/* Push onto a back/forward stack, dropping the oldest entry when
- * full. The old guards allowed count < 128 into 32-entry arrays,
- * so navigating through 33+ folders wrote past the stack. */
+/* Push onto a bounded history stack, dropping the oldest entry
+ * when full (host-tested, tools/shell_test.c). */
 static void explorer_hist_push(int *stack, int *count, int node)
 {
     if (*count >= EXPLORER_HIST_MAX) {
@@ -32750,7 +32879,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.57 - Powered by MASSANGO - built from scratch");
+                            "v1.15.60 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34586,7 +34715,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.57  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.60  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent

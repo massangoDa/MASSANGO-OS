@@ -1924,7 +1924,7 @@ static void aml_ec_reg(void)
 static int g_battery_percent = -1;      /* -1 unknown */
 static int g_battery_state;             /* _BST bits: 1 dischg 2 chg 4 crit */
 static int g_battery_rate;              /* mW or mA, as reported */
-static int g_battery_remaining = -1;    /* -1 unknown (not 0 = empty) */
+static int g_battery_remaining = -1;    /* -1 unknown (not empty) */
 static int g_battery_full;
 static int g_battery_voltage;
 static int g_ac_online = -1;
@@ -1934,16 +1934,9 @@ static char g_backlight_path[AML_PATH_LEN];
 static u64 g_battery_last_poll;
 static int g_battery_aml_tried;
 
-static int aml_pkg_int(aml_value *pkg, int index, u64 *out)
-{
-    if (pkg->type != 4 || index >= pkg->pkg_len)
-        return 0;
-    *out = aml_to_int(&pkg->pkg[index]);
-    return 1;
-}
-/* Charge percent from _BST remaining / full capacity (same unit,
- * mWh or mAh). -1 when either side is unknown: an unknown remaining
- * capacity must never display as 0%. Pure; host-tested. */
+/* Percent from remaining/full capacity; -1 when either is unknown
+ * (remaining < 0 or full <= 0) so an unknown _BST never reads as 0%.
+ * 64-bit math: capacities can be near 2^31. */
 static int battery_percent_calc(int remaining, int full)
 {
     if (remaining < 0 || full <= 0)
@@ -1952,6 +1945,13 @@ static int battery_percent_calc(int remaining, int full)
     if (pct > 100)
         pct = 100;
     return (int)pct;
+}
+static int aml_pkg_int(aml_value *pkg, int index, u64 *out)
+{
+    if (pkg->type != 4 || index >= pkg->pkg_len)
+        return 0;
+    *out = aml_to_int(&pkg->pkg[index]);
+    return 1;
 }
 static void aml_run_ini(void);
 static void battery_poll(int force)
@@ -1977,10 +1977,8 @@ static void battery_poll(int force)
     char path[AML_PATH_LEN];
     aml_value v;
     u64 state = 0, rate = 0, remaining = 0xffffffffULL, voltage = 0;
-    int bst_ok = 0;
     aml_join_path(path, sizeof(path), g_battery_path, "_BST");
     if (aml_eval_path(path, NULL, 0, &v) && v.type == 4) {
-        bst_ok = 1;
         aml_pkg_int(&v, 0, &state);
         aml_pkg_int(&v, 1, &rate);
         aml_pkg_int(&v, 2, &remaining);
@@ -2005,7 +2003,7 @@ static void battery_poll(int force)
     }
     if (full && full != 0xffffffffULL && full <= 0x7fffffffULL)
         g_battery_full = (int)full;
-    if (bst_ok || g_battery_remaining >= 0)
+    if (g_battery_full > 0)
         g_battery_percent = battery_percent_calc(g_battery_remaining,
                                                  g_battery_full);
     if (!g_ac_path[0])
