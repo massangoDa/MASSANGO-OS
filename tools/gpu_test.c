@@ -148,6 +148,72 @@ int main(void)
         check_int("scan none last", sc.last, -1);
     }
 
+    /* Stage 2 dry-run encoders: PTE encode/decode round-trip */
+    check_int("pte encode rw",
+              intel_gtt_pte_encode(0x9f123000ull, 1) == 0x9f123003ull, 1);
+    check_int("pte encode ro",
+              intel_gtt_pte_encode(0x9f123000ull, 0) == 0x9f123001ull, 1);
+    check_int("pte encode unaligned masked down",
+              intel_gtt_pte_encode(0x9f123456ull, 1) == 0x9f123003ull, 1);
+    check_int("pte encode hi phys",
+              intel_gtt_pte_encode(0x200001000ull, 1)
+                  == 0x200001003ull, 1);
+    {
+        u64 pte = intel_gtt_pte_encode(0x123456789000ull, 1);
+        check_int("pte roundtrip phys",
+                  intel_gtt_pte_phys((u32)pte, (u32)(pte >> 32))
+                      == 0x123456789000ull, 1);
+        check_int("pte roundtrip rw", intel_gtt_pte_rw((u32)pte), 1);
+        check_int("pte roundtrip present",
+                  intel_gtt_pte_present((u32)pte), 1);
+    }
+
+    /* MI encodings */
+    check_int("mi noop", intel_mi_noop() == 0, 1);
+    check_int("mi batch end", intel_mi_batch_end() == 0x05000000u, 1);
+    {
+        u32 cmd[4];
+        int n = intel_mi_store_data_imm_ggtt(cmd, 0x100000ull,
+                                             0x4d415353u);
+        check_int("store imm dwords", n, 4);
+        check_int("store imm hdr", cmd[0] == 0x10400002u, 1);
+        check_int("store imm addr lo", cmd[1] == 0x100000u, 1);
+        check_int("store imm addr hi", cmd[2] == 0, 1);
+        check_int("store imm data", cmd[3] == 0x4d415353u, 1);
+        intel_mi_store_data_imm_ggtt(cmd, 0x100000000ull, 7);
+        check_int("store imm addr hi 1", cmd[2] == 1, 1);
+    }
+    {
+        u32 batch[8];
+        for (int i = 0; i < 8; i++)
+            batch[i] = 0xdeadbeefu;
+        int n = intel_batch_build_store_magic(batch, 8, 0x200000ull,
+                                              0x4d415353u);
+        check_int("batch dwords even", n, 6);
+        check_int("batch store hdr", batch[0] == 0x10400002u, 1);
+        check_int("batch end at 4", batch[4] == 0x05000000u, 1);
+        check_int("batch noop pad", batch[5] == 0, 1);
+        check_int("batch beyond untouched", batch[6] == 0xdeadbeefu, 1);
+        check_int("batch cap too small",
+                  intel_batch_build_store_magic(batch, 5, 0, 0), 0);
+        check_int("batch cap fail untouched",
+                  batch[0] == 0x10400002u, 1);
+    }
+
+    /* Ring advance/free arithmetic */
+    check_int("ring advance", intel_ring_advance(0, 24, 65536) == 24, 1);
+    check_int("ring advance wrap",
+              intel_ring_advance(65528, 24, 65536) == 16, 1);
+    check_int("ring advance off",
+              intel_ring_advance(123, 24, 0) == 123, 1);
+    check_int("ring free empty",
+              intel_ring_free_bytes(0, 0, 65536) == 65528, 1);
+    check_int("ring free used",
+              intel_ring_free_bytes(0, 24, 65536) == 65504, 1);
+    check_int("ring free wrapped",
+              intel_ring_free_bytes(65528, 16, 65536) == 65504, 1);
+    check_int("ring free off", intel_ring_free_bytes(0, 0, 0) == 0, 1);
+
     printf(fails ? "%d FAILURES\n" : "all gpu checks passed\n", fails);
     return fails != 0;
 }

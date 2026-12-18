@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.59 - UEFI USB boot image
+MASSANGO OS v1.15.60 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -690,6 +690,23 @@ v1.15.59 notes:
   (ASan/UBSan, 22 checks).
 - Please test: run `gpu` and send a photo of the whole output
   (stage 2 design data); try `tail` on a long file.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.60 notes:
+- Vulkan/UHD 630 stage 2 dry-run encoders (host-tested, nothing
+  submitted): GGTT PTE encode (inverse of the probe decode),
+  MI_NOOP / MI_BATCH_BUFFER_END / MI_STORE_DATA_IMM (Gen8+ 64-bit
+  GGTT form) encoding, first-batch builder (store magic dword +
+  batch end + NOOP qword pad), ring tail advance/wrap and free
+  space arithmetic. `gpu` now prints the dry-run batch encoding
+  and ring math; still read-only, no MMIO/GTT writes until the
+  real-hardware `gpu` dump shows which GGTT slots firmware owns.
+  tools/gpu_test.c now 89 checks.
+- Please test: run `gpu` and send a photo of the whole output
+  (stage 2 design data, incl. the new dry-run lines).
 - Still unverified on hardware: FS.DAT persistence (`storage`,
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio.
