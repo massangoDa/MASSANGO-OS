@@ -4319,8 +4319,9 @@ static u32 intel_ring_offset(u32 v)
 }
 
 /* Stage 2 dry-run encoders (pure, host-tested; nothing here is
- * submitted or written to MMIO until mass's real-hardware `gpu`
- * dump arrives). GGTT PTE encode is the inverse of the decode
+ * submitted or written to MMIO yet. mass's 2026-12-18 `gpu`
+ * photo opened stage 2: engines off, GGTT[0..1023] = firmware
+ * framebuffer, so submission goes in a free run past that). GGTT PTE encode is the inverse of the decode
  * above: present bit 0, rw bit 1, phys page in bits 51:12.
  * Unaligned phys is masked down to its page, never rounded up
  * into the next one. */
@@ -4403,6 +4404,13 @@ typedef struct {
     int prev;       /* previous entry was present */
     u64 first_phys;
     u64 last_phys;
+    int total;          /* entries fed */
+    int free_count;
+    int free_run_start; /* current free run */
+    int free_run_len;
+    int best_free_start; /* largest free run, -1 = none */
+    int best_free_len;
+    int cand_start;      /* first free run of >=16, -1 = none */
 } intel_ggtt_scan;
 
 static void intel_ggtt_scan_init(intel_ggtt_scan *sc)
@@ -4414,15 +4422,37 @@ static void intel_ggtt_scan_init(intel_ggtt_scan *sc)
     sc->prev = 0;
     sc->first_phys = 0;
     sc->last_phys = 0;
+    sc->total = 0;
+    sc->free_count = 0;
+    sc->free_run_start = -1;
+    sc->free_run_len = 0;
+    sc->best_free_start = -1;
+    sc->best_free_len = 0;
+    sc->cand_start = -1;
 }
 
 static void intel_ggtt_scan_feed(intel_ggtt_scan *sc, int idx,
                                  u32 lo, u32 hi)
 {
+    sc->total++;
     if (!intel_gtt_pte_present(lo)) {
         sc->prev = 0;
+        sc->free_count++;
+        if (!sc->free_run_len)
+            sc->free_run_start = idx;
+        sc->free_run_len++;
+        if (sc->free_run_len > sc->best_free_len) {
+            sc->best_free_len = sc->free_run_len;
+            sc->best_free_start = sc->free_run_start;
+        }
+        /* 16 entries = 64KB of GTT space: ring + batch +
+         * breadcrumb with room to spare for stage 2. */
+        if (sc->cand_start < 0 && sc->free_run_len >= 16)
+            sc->cand_start = sc->free_run_start;
         return;
     }
+    sc->free_run_len = 0;
+    sc->free_run_start = -1;
     if (!sc->prev)
         sc->runs++;
     sc->prev = 1;
@@ -4433,6 +4463,16 @@ static void intel_ggtt_scan_feed(intel_ggtt_scan *sc, int idx,
     }
     sc->last = idx;
     sc->last_phys = intel_gtt_pte_phys(lo, hi);
+}
+
+/* GGTT byte address of the stage-2 candidate slot, or ~0 when
+ * the scan found no free run big enough. Reporting only: no PTE
+ * is written until the first-submission step. */
+static u64 intel_ggtt_candidate_addr(const intel_ggtt_scan *sc)
+{
+    if (sc->cand_start < 0)
+        return ~0ull;
+    return (u64)sc->cand_start << 12;
 }
 
 static void gpu_line_hex64(char *line, const char *label, u64 v)
@@ -4473,14 +4513,13 @@ static int do_gpu_intel(void)
                     sappend(line, " ");
                     sappend(line, name);
                 }
-                print_line(line);
                 u32 cmd = pci_read32(bus, dev, fn, 4);
                 u32 sub = pci_read32(bus, dev, fn, 0x2c);
-                scopy(line, "gpu: subsystem ");
+                sappend(line, " sub ");
                 fmt_hex(line, LINE_LEN, (int)(sub & 0xffff), 4);
                 sappend(line, ":");
                 fmt_hex(line, LINE_LEN, (int)(sub >> 16), 4);
-                sappend(line, " cmd/status ");
+                sappend(line, " cmd ");
                 fmt_hex(line, LINE_LEN, (int)cmd, 8);
                 sappend(line, (cmd & 1) ? " io" : "");
                 sappend(line, (cmd & 2) ? " mem" : "");
@@ -4490,18 +4529,21 @@ static int do_gpu_intel(void)
                 int bar_high = 0;
                 for (int bar = 0; bar < 6; bar++) {
                     u32 v = pci_read32(bus, dev, fn, 0x10 + bar * 4);
-                    scopy(line, "gpu: BAR");
+                    if (!(bar & 1))
+                        scopy(line, "gpu:");
+                    sappend(line, " BAR");
                     fmt_num(line, LINE_LEN, bar);
                     sappend(line, " ");
                     fmt_hex(line, LINE_LEN, (int)v, 8);
                     sappend(line, " ");
-                    sappend(line, bar_high ? "(high dword)"
+                    sappend(line, bar_high ? "(high)"
                                            : pci_bar_kind(v));
                     if (bar == 0 && pci_bar_is_mem64(v))
                         sappend(line, " GTTMMADR");
                     if (bar == 2 && pci_bar_is_mem64(v))
-                        sappend(line, " GMADR aperture");
-                    print_line(line);
+                        sappend(line, " GMADR");
+                    if (bar & 1)
+                        print_line(line);
                     bar_high = !bar_high && pci_bar_is_mem64(v);
                 }
                 bar0 = pci_bar_mem_base(pci_read32(bus, dev, fn, 0x10),
@@ -4558,16 +4600,13 @@ static int do_gpu_intel(void)
                             (int)mmio[(eng[e].base + 0x38) / 4], 8);
                     sappend(line, " ctl ");
                     fmt_hex(line, LINE_LEN, (int)ctl, 8);
-                    print_line(line);
-                    scopy(line, "gpu: ");
-                    sappend(line, eng[e].n);
                     sappend(line, intel_ring_ctl_enabled(ctl)
-                                      ? " ring on " : " ring off");
+                                      ? " on " : " off ");
                     fmt_num(line, LINE_LEN, intel_ring_ctl_size_kb(ctl));
-                    sappend(line, "KB head_off ");
+                    sappend(line, "KB off h");
                     fmt_hex(line, LINE_LEN,
                             (int)intel_ring_offset(head), 6);
-                    sappend(line, " tail_off ");
+                    sappend(line, "/t");
                     fmt_hex(line, LINE_LEN,
                             (int)intel_ring_offset(tail), 6);
                     print_line(line);
@@ -4576,43 +4615,49 @@ static int do_gpu_intel(void)
                 fmt_hex(line, LINE_LEN, (int)mmio[0x941c / 4], 8);
                 sappend(line, " (reset status, read-only)");
                 print_line(line);
-                /* First GGTT PTEs via the +8MB window: shows what
-                 * firmware mapped (usually the GOP framebuffer). */
-                for (int i = 0; i < 4; i++) {
-                    u32 lo = mmio[(0x800000 + i * 8) / 4];
-                    u32 hi = mmio[(0x800000 + i * 8 + 4) / 4];
-                    scopy(line, "gpu: GGTT PTE[");
-                    fmt_num(line, LINE_LEN, i);
-                    sappend(line, "] ");
-                    fmt_hex(line, LINE_LEN, (int)hi, 8);
+                /* First/last of the first GGTT PTEs via the +8MB
+                 * window: what firmware mapped (GOP framebuffer).
+                 * One line: long output scrolls off screen. */
+                {
+                    u32 lo0 = mmio[0x800000 / 4];
+                    u32 hi0 = mmio[(0x800000 + 4) / 4];
+                    u32 lo3 = mmio[(0x800000 + 3 * 8) / 4];
+                    u32 hi3 = mmio[(0x800000 + 3 * 8 + 4) / 4];
+                    scopy(line, "gpu: GGTT PTE0 ");
+                    fmt_hex(line, LINE_LEN, (int)hi0, 8);
                     sappend(line, "_");
-                    fmt_hex(line, LINE_LEN, (int)lo, 8);
-                    sappend(line, intel_gtt_pte_present(lo)
-                                      ? " present" : " empty");
-                    if (intel_gtt_pte_present(lo)) {
-                        sappend(line, intel_gtt_pte_rw(lo)
+                    fmt_hex(line, LINE_LEN, (int)lo0, 8);
+                    if (intel_gtt_pte_present(lo0)) {
+                        sappend(line, intel_gtt_pte_rw(lo0)
                                           ? " rw phys " : " ro phys ");
                         fmt_hex(line, LINE_LEN,
-                                (int)(intel_gtt_pte_phys(lo, hi) >> 32), 8);
-                        sappend(line, "_");
-                        fmt_hex(line, LINE_LEN,
-                                (int)intel_gtt_pte_phys(lo, hi), 8);
+                                (int)intel_gtt_pte_phys(lo0, hi0), 8);
+                        if (intel_gtt_pte_present(lo3)) {
+                            sappend(line, "..PTE3 phys ");
+                            fmt_hex(line, LINE_LEN,
+                                    (int)intel_gtt_pte_phys(lo3, hi3), 8);
+                        }
+                    } else {
+                        sappend(line, " empty");
                     }
                     print_line(line);
                 }
-                /* Scan the first 1024 GGTT entries (4MB of GTT
-                 * address space) read-only: stage 2's allocator
-                 * needs to know which slots firmware already owns
-                 * before it ever writes a PTE of its own. */
+                /* Scan the first 65536 GGTT entries (256MB of GTT
+                 * address space, 512KB of the +8MB PTE window)
+                 * read-only. Real hardware (2026-12-18 photo):
+                 * entries 0..1023 present ro = firmware GOP
+                 * framebuffer in stolen memory, engines never
+                 * started. Stage 2 must place ring/batch in a
+                 * free run past those, never touch firmware PTEs. */
+                intel_ggtt_scan sc;
                 {
-                    intel_ggtt_scan sc;
                     intel_ggtt_scan_init(&sc);
-                    for (int i = 0; i < 1024; i++) {
+                    for (int i = 0; i < 65536; i++) {
                         u32 lo = mmio[(0x800000 + i * 8) / 4];
                         u32 hi = mmio[(0x800000 + i * 8 + 4) / 4];
                         intel_ggtt_scan_feed(&sc, i, lo, hi);
                     }
-                    scopy(line, "gpu: GGTT[0..1023] present ");
+                    scopy(line, "gpu: GGTT[0..65535] present ");
                     fmt_num(line, LINE_LEN, sc.present);
                     sappend(line, " runs ");
                     fmt_num(line, LINE_LEN, sc.runs);
@@ -4631,29 +4676,48 @@ static int do_gpu_intel(void)
                         fmt_hex(line, LINE_LEN, (int)sc.last_phys, 8);
                         print_line(line);
                     }
+                    scopy(line, "gpu: GGTT free ");
+                    fmt_num(line, LINE_LEN, sc.free_count);
+                    sappend(line, " largest @");
+                    fmt_num(line, LINE_LEN, sc.best_free_start);
+                    sappend(line, " len ");
+                    fmt_num(line, LINE_LEN, sc.best_free_len);
+                    sappend(line, " cand16 @");
+                    fmt_num(line, LINE_LEN, sc.cand_start);
+                    if (sc.cand_start >= 0) {
+                        sappend(line, " addr ");
+                        fmt_hex(line, LINE_LEN,
+                                (int)intel_ggtt_candidate_addr(&sc), 8);
+                    }
+                    print_line(line);
                 }
                 /* Stage 2 dry-run: build the first submission
                  * batch (store magic to a scratch GGTT page) in
                  * memory only and show its encoding. Nothing is
-                 * written to MMIO/GTT or submitted; the scratch
-                 * address is a placeholder until the GGTT scan
-                 * above says which slots firmware owns. */
+                 * written to MMIO/GTT or submitted. The scratch
+                 * address is the scan's candidate slot + 8 pages
+                 * (past the future ring), or a placeholder when
+                 * no free run was found. */
                 {
+                    u64 cand = intel_ggtt_candidate_addr(&sc);
+                    u64 scratch = cand == ~0ull ? 0x100000ull
+                                                : cand + 0x8000ull;
                     u32 batch[8];
                     int n = intel_batch_build_store_magic(
-                        batch, 8, 0x100000ull, 0x4d415353u);
+                        batch, 8, scratch, 0x4d415353u);
                     scopy(line, "gpu: stage2 dry-run batch ");
                     fmt_num(line, LINE_LEN, n);
                     sappend(line, " dwords store_hdr ");
                     fmt_hex(line, LINE_LEN, (int)batch[0], 8);
                     sappend(line, " end ");
                     fmt_hex(line, LINE_LEN, (int)batch[4], 8);
+                    sappend(line, " scratch ");
+                    fmt_hex(line, LINE_LEN, (int)scratch, 8);
                     sappend(line, " pte_example ");
                     fmt_hex(line, LINE_LEN,
                             (int)intel_gtt_pte_encode(0x9f123456ull, 1),
                             8);
-                    print_line(line);
-                    scopy(line, "gpu: dry-run ring64k tail 0->");
+                    sappend(line, " ring64k tail 0->");
                     fmt_num(line, LINE_LEN,
                             (int)intel_ring_advance(0, (u32)n * 4,
                                                     65536));
@@ -4663,7 +4727,7 @@ static int do_gpu_intel(void)
                     sappend(line, "B, not submitted");
                     print_line(line);
                 }
-                print_line("note: Vulkan stage1 probe (read-only); stage2 = GTT + ring submission");
+                print_line("note: Vulkan stage2 prep (read-only); next = first ring submission at cand16");
                 return 1;
             }
     return 0;
@@ -6219,7 +6283,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.60)\r\n"
+                   "MASSANGO-Browser/1.15.61)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22927,7 +22991,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.60"
+#define MASSANGO_VERSION "1.15.61"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -28203,7 +28267,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.60 x86_64 uefi");
+        print_line("MASSANGO 1.15.61 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28678,7 +28742,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.60 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.61 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -32819,7 +32883,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.60 - Powered by MASSANGO - built from scratch");
+                            "v1.15.61 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34655,7 +34719,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.60  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.61  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
