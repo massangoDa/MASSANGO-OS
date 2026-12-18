@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.52 - UEFI USB boot image
+MASSANGO OS v1.15.53 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -564,6 +564,24 @@ v1.15.52 notes:
 - Please test: open Monitor from the launcher and check the
   memory total looks like your PC's RAM; also run `free`.
   A photo of the Monitor window helps if anything looks off.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.53 notes:
+- New Music app (launcher / `music` command): built-in track
+  player over the HD Audio output. Five tracks (MASSANGO Theme
+  and two arpeggios are originals; Ode to Joy and Mary Had a
+  Little Lamb are public domain). Up/Down or j/k select,
+  Space/Enter plays, Space/Esc stops between notes, N/P skip
+  tracks, L loops the current track, A toggles auto-advance
+  to the next track, +/- changes volume. Now-playing panel
+  shows the current note, a visualizer, and progress with
+  elapsed/total time.
+- Please test: open Music, press Space, and check the theme
+  actually sounds; try N to skip and +/- for volume. If it is
+  silent, send a photo of the Music window / `audio` output.
 - Still unverified on hardware: FS.DAT persistence (`storage`,
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio.
