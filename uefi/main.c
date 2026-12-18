@@ -1793,6 +1793,13 @@ static void draw_app_icon(int cx, int cy, int s, int kind)
             circle_aa(cx + i * s / 8, cy + i * s / 16, 2,
                       COL_TEXT, 255);
         circle_aa(cx, cy, 3, COL_GOLD, 255);
+    } else if (kind == 18) {            /* mines game */
+        rect(cx - s, cy - 2, s * 2, 4, 0x0d141f);
+        rect(cx - 2, cy - s, 4, s * 2, 0x0d141f);
+        circle_aa(cx, cy, s * 2 / 3, 0x0d141f, 255);
+        circle_aa(cx - s / 4, cy - s / 4, 3, 0xe8edf2, 255);
+        rounded_rect(cx + s / 3, cy - s, s * 2 / 3, s / 2, 2,
+                     0xe5484d);
     } else {                            /* settings gear */
         for (int i = 0; i < 8; i++) {
             static const int dx8[8] = {0, 7, 10, 7, 0, -7, -10, -7};
@@ -3766,7 +3773,7 @@ static const char *const g_commands[] = {
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
     "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
-    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock",
+    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines",
     NULL
 };
 
@@ -5596,7 +5603,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.44)\r\n"
+                   "MASSANGO-Browser/1.15.45)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22200,7 +22207,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.44"
+#define MASSANGO_VERSION "1.15.45"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -23025,6 +23032,398 @@ static void run_snake(void)
     redraw_shell_full();
 }
 
+/* --- Mines: second MASSANGO-native game (Minesweeper) --------------
+ * Pure core (placement, adjacency, flood reveal, flags, chording,
+ * win/lose) is host-tested in tools/mines_test.c; the GUI loop is
+ * keyboard-first like Snake. Mines are placed on the first reveal
+ * with a guaranteed-safe 3x3 around it, so the first move always
+ * opens an area instead of being a coin flip. */
+#define MINES_W 16
+#define MINES_H 12
+#define MINES_COUNT 28
+#define MINES_CELLS (MINES_W * MINES_H)
+typedef struct {
+    unsigned char mine[MINES_CELLS];
+    unsigned char open[MINES_CELLS];
+    unsigned char flag[MINES_CELLS];
+    int started;        /* mines placed (first reveal done) */
+    int over;
+    int won;
+    int opened;         /* revealed safe cells */
+    int flags;
+    int cx, cy;         /* cursor */
+    int exploded;       /* cell index of the mine hit, -1 none */
+    u32 rng;
+} mines_game;
+static int g_mines_best;        /* best clear time, seconds; 0 none */
+
+static u32 mines_rand(mines_game *g)
+{
+    u32 v = g->rng ? g->rng : 0x85ebca6bu;
+    v ^= v << 13;
+    v ^= v >> 17;
+    v ^= v << 5;
+    g->rng = v;
+    return v;
+}
+static void mines_init(mines_game *g, u32 seed)
+{
+    for (int i = 0; i < MINES_CELLS; i++)
+        g->mine[i] = g->open[i] = g->flag[i] = 0;
+    g->started = 0;
+    g->over = 0;
+    g->won = 0;
+    g->opened = 0;
+    g->flags = 0;
+    g->cx = MINES_W / 2;
+    g->cy = MINES_H / 2;
+    g->exploded = -1;
+    g->rng = seed ? seed : 0xc2b2ae35u;
+}
+/* Place MINES_COUNT mines uniformly outside the 3x3 around (sx,sy). */
+static void mines_place(mines_game *g, int sx, int sy)
+{
+    int eligible = 0;
+    for (int y = 0; y < MINES_H; y++)
+        for (int x = 0; x < MINES_W; x++)
+            if (x < sx - 1 || x > sx + 1 || y < sy - 1 || y > sy + 1)
+                eligible++;
+    for (int n = 0; n < MINES_COUNT && eligible > 0; n++) {
+        int pick = (int)(mines_rand(g) % (u32)eligible);
+        for (int y = 0; y < MINES_H; y++)
+            for (int x = 0; x < MINES_W; x++) {
+                int i = y * MINES_W + x;
+                if (g->mine[i] ||
+                    (x >= sx - 1 && x <= sx + 1 &&
+                     y >= sy - 1 && y <= sy + 1))
+                    continue;
+                if (pick-- == 0) {
+                    g->mine[i] = 1;
+                    eligible--;
+                    y = MINES_H;        /* break both loops */
+                    break;
+                }
+            }
+    }
+    g->started = 1;
+}
+static int mines_adj(const mines_game *g, int x, int y)
+{
+    int n = 0;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            int nx = x + dx, ny = y + dy;
+            if ((dx || dy) && nx >= 0 && ny >= 0 &&
+                nx < MINES_W && ny < MINES_H &&
+                g->mine[ny * MINES_W + nx])
+                n++;
+        }
+    return n;
+}
+/* Reveal one unopened, unflagged cell, flood-filling zero areas.
+ * Returns 1 opened, 2 mine hit, 3 board cleared. */
+static int mines_reveal_cell(mines_game *g, int x, int y)
+{
+    int stack[MINES_CELLS];
+    unsigned char queued[MINES_CELLS];
+    for (int i = 0; i < MINES_CELLS; i++)
+        queued[i] = 0;
+    int sp = 0;
+    stack[sp++] = y * MINES_W + x;
+    queued[y * MINES_W + x] = 1;
+    while (sp > 0) {
+        int i = stack[--sp];
+        if (g->open[i] || g->flag[i])
+            continue;
+        if (g->mine[i]) {
+            g->open[i] = 1;
+            g->exploded = i;
+            g->over = 1;
+            return 2;
+        }
+        g->open[i] = 1;
+        g->opened++;
+        int cx = i % MINES_W, cy = i / MINES_W;
+        if (mines_adj(g, cx, cy) != 0)
+            continue;
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++) {
+                int nx = cx + dx, ny = cy + dy;
+                if ((dx || dy) && nx >= 0 && ny >= 0 &&
+                    nx < MINES_W && ny < MINES_H &&
+                    !queued[ny * MINES_W + nx]) {
+                    /* Each cell is queued once, so the stack can
+                     * never overflow and drop cells (duplicates
+                     * used to crowd it out on big zero areas). */
+                    queued[ny * MINES_W + nx] = 1;
+                    stack[sp++] = ny * MINES_W + nx;
+                }
+            }
+    }
+    if (g->opened >= MINES_CELLS - MINES_COUNT) {
+        g->over = 1;
+        g->won = 1;
+        return 3;
+    }
+    return 1;
+}
+/* Reveal (x,y). On an already-open number whose neighbouring flag
+ * count matches, chords: reveals every other neighbour (a wrong
+ * flag therefore still explodes). Returns 0 nothing, 1 opened,
+ * 2 mine hit, 3 cleared. */
+static int mines_reveal(mines_game *g, int x, int y)
+{
+    if (g->over || x < 0 || y < 0 || x >= MINES_W || y >= MINES_H)
+        return 0;
+    int i = y * MINES_W + x;
+    if (g->flag[i])
+        return 0;
+    if (!g->started)
+        mines_place(g, x, y);
+    if (!g->open[i])
+        return mines_reveal_cell(g, x, y);
+    int adj = mines_adj(g, x, y);
+    if (adj == 0)
+        return 0;
+    int flags = 0;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            int nx = x + dx, ny = y + dy;
+            if ((dx || dy) && nx >= 0 && ny >= 0 &&
+                nx < MINES_W && ny < MINES_H &&
+                g->flag[ny * MINES_W + nx])
+                flags++;
+        }
+    if (flags != adj)
+        return 0;
+    int result = 0;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            int nx = x + dx, ny = y + dy;
+            if (!(dx || dy) || nx < 0 || ny < 0 ||
+                nx >= MINES_W || ny >= MINES_H)
+                continue;
+            int j = ny * MINES_W + nx;
+            if (g->open[j] || g->flag[j])
+                continue;
+            int ev = mines_reveal_cell(g, nx, ny);
+            if (ev == 2)
+                return 2;
+            if (ev == 3)
+                result = 3;
+            else if (!result)
+                result = 1;
+        }
+    return result;
+}
+/* Toggle a flag. Returns 1 if the board changed. */
+static int mines_toggle_flag(mines_game *g, int x, int y)
+{
+    if (g->over || x < 0 || y < 0 || x >= MINES_W || y >= MINES_H)
+        return 0;
+    int i = y * MINES_W + x;
+    if (g->open[i])
+        return 0;
+    g->flag[i] = g->flag[i] ? 0 : 1;
+    g->flags += g->flag[i] ? 1 : -1;
+    return 1;
+}
+static void mines_move(mines_game *g, int dx, int dy)
+{
+    g->cx += dx;
+    g->cy += dy;
+    if (g->cx < 0) g->cx = 0;
+    if (g->cy < 0) g->cy = 0;
+    if (g->cx >= MINES_W) g->cx = MINES_W - 1;
+    if (g->cy >= MINES_H) g->cy = MINES_H - 1;
+}
+
+#define MINES_CELL 34
+#define MINES_BX 368
+#define MINES_BY 140
+static void mines_draw(const mines_game *g, int seconds)
+{
+    static const u32 num_col[9] = {
+        0, 0x4cc2ff, 0x46c26a, 0xe5484d, 0x8b7bff,
+        0xe8a33d, 0x2ad4c4, 0xe8edf2, 0x9fb0c0
+    };
+    mouse_hide();
+    int wx = 240, wy = 70, ww = 800, wh = 560;
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Mines");
+    char line[96];
+    scopy(line, "mines ");
+    fmt_num(line, (int)sizeof(line), MINES_COUNT - g->flags);
+    sappend(line, "    time ");
+    fmt_num(line, (int)sizeof(line), seconds);
+    sappend(line, "s");
+    if (g_mines_best) {
+        sappend(line, "    best ");
+        fmt_num(line, (int)sizeof(line), g_mines_best);
+        sappend(line, "s");
+    }
+    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
+              COL_DIM, line);
+    rounded_rect(MINES_BX - 6, MINES_BY - 6,
+                 MINES_W * MINES_CELL + 12,
+                 MINES_H * MINES_CELL + 12, 12, 0x0d141f);
+    for (int y = 0; y < MINES_H; y++)
+        for (int x = 0; x < MINES_W; x++) {
+            int i = y * MINES_W + x;
+            int px = MINES_BX + x * MINES_CELL;
+            int py = MINES_BY + y * MINES_CELL;
+            int show_mine = g->mine[i] &&
+                            ((g->over && !g->won) || i == g->exploded);
+            if (g->open[i] && !g->mine[i]) {
+                rounded_rect(px + 1, py + 1, MINES_CELL - 2,
+                             MINES_CELL - 2, 6, 0x111a26);
+                int adj = mines_adj(g, x, y);
+                if (adj > 0) {
+                    char num[2] = {(char)('0' + adj), 0};
+                    draw_text(px + MINES_CELL / 2 -
+                              text_width(1, 0, num) / 2,
+                              py + 9, 1, 0, num_col[adj], num);
+                }
+            } else {
+                u32 col = ((x + y) & 1) ? 0x24344a : 0x2a3d57;
+                if (i == g->exploded)
+                    col = 0x7a2430;
+                rounded_rect(px + 1, py + 1, MINES_CELL - 2,
+                             MINES_CELL - 2, 6, col);
+                if (show_mine) {
+                    int ccx = px + MINES_CELL / 2;
+                    int ccy = py + MINES_CELL / 2;
+                    rect(ccx - 9, ccy - 1, 18, 3, 0x0d141f);
+                    rect(ccx - 1, ccy - 9, 3, 18, 0x0d141f);
+                    circle_aa(ccx, ccy, 7, 0x0d141f, 255);
+                    circle_aa(ccx - 2, ccy - 2, 2, 0xe8edf2, 255);
+                    if (g->flag[i])     /* correctly flagged mine */
+                        circle_aa(ccx, ccy, 3, 0x46c26a, 255);
+                } else if (g->flag[i]) {
+                    int ccx = px + MINES_CELL / 2;
+                    int ccy = py + MINES_CELL / 2;
+                    rect(ccx - 1, ccy - 9, 3, 18, 0xe8edf2);
+                    rounded_rect(ccx + 2, ccy - 9, 10, 8, 2,
+                                 0xe5484d);
+                    rect(ccx - 7, ccy + 8, 15, 3, 0xe8edf2);
+                }
+            }
+            if (x == g->cx && y == g->cy && !g->over) {
+                rounded_frame_alpha(px, py, MINES_CELL, MINES_CELL,
+                                    7, COL_ACCENT, 255);
+                rounded_frame_alpha(px + 2, py + 2, MINES_CELL - 4,
+                                    MINES_CELL - 4, 5, COL_ACCENT,
+                                    160);
+            }
+        }
+    const char *foot = g->over
+        ? "Enter / R to play again    Esc quit"
+        : "Arrows/WASD/hjkl move   Enter open/chord   F flag"
+          "   R restart   Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2, wy + wh - 36,
+              1, 0, COL_FAINT, foot);
+    if (g->over) {
+        /* Result in the header so the whole board (and every mine)
+         * stays visible for review. */
+        const char *big = g->won ? "Cleared!" : "Boom!";
+        draw_text(wx + ww / 2 - text_width(2, 0, big) / 2, wy + 22,
+                  2, 0, g->won ? 0x46c26a : 0xe5484d, big);
+    }
+    mouse_show();
+    present();
+}
+
+static void run_mines(void)
+{
+    if (!g_graphics) {
+        print_line("mines: needs the graphical desktop");
+        return;
+    }
+    static mines_game g;
+    mines_init(&g, (u32)read_tsc() ^ (u32)(read_tsc() >> 32));
+    u64 start_tsc = 0;
+    int shown_sec = -1;
+    mines_draw(&g, 0);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* WASD must stay WASD */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        int seconds = 0;
+        if (start_tsc && g_tsc_per_ms)
+            seconds = (int)((read_tsc() - start_tsc) /
+                            (g_tsc_per_ms * 1000));
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (ch >= 'A' && ch <= 'Z')
+                ch = (u16)(ch - 'A' + 'a');
+            if (key.scan_code == 0x17 || ch == 'q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            else if (key.scan_code == 1 || ch == 'w' || ch == 'k')
+                mines_move(&g, 0, -1);
+            else if (key.scan_code == 2 || ch == 's' || ch == 'j')
+                mines_move(&g, 0, 1);
+            else if (key.scan_code == 3 || ch == 'd' || ch == 'l')
+                mines_move(&g, 1, 0);
+            else if (key.scan_code == 4 || ch == 'a' || ch == 'h')
+                mines_move(&g, -1, 0);
+            else if (ch == 'f') {
+                if (mines_toggle_flag(&g, g.cx, g.cy))
+                    hda_beep(740, 30);
+            } else if (ch == 'r' || ((ch == '\r' || ch == '\n') &&
+                                     g.over)) {
+                mines_init(&g, (u32)read_tsc() ^
+                               (u32)(read_tsc() >> 32));
+                start_tsc = 0;
+                seconds = 0;
+            } else if (ch == '\r' || ch == '\n' || ch == ' ') {
+                int was_started = g.started;
+                int ev = mines_reveal(&g, g.cx, g.cy);
+                if (ev && !was_started)
+                    start_tsc = read_tsc();
+                if (ev == 1)
+                    hda_beep(520, 30);
+                else if (ev == 2)
+                    hda_beep(160, 260);
+                else if (ev == 3) {
+                    hda_beep(1175, 220);
+                    if (seconds > 0 &&
+                        (!g_mines_best || seconds < g_mines_best))
+                        g_mines_best = seconds;
+                }
+            } else
+                continue;
+            shown_sec = seconds;
+            mines_draw(&g, seconds);
+        } else if (start_tsc && !g.over && seconds != shown_sec) {
+            shown_sec = seconds;
+            mines_draw(&g, seconds);
+        }
+        stall_ms(4);
+    }
+    char line[96];
+    scopy(line, "mines: ");
+    sappend(line, g.won ? "cleared" : g.over ? "boom" : "quit");
+    sappend(line, "  opened ");
+    fmt_num(line, (int)sizeof(line), g.opened);
+    sappend(line, "/");
+    fmt_num(line, (int)sizeof(line), MINES_CELLS - MINES_COUNT);
+    if (g_mines_best) {
+        sappend(line, "  best ");
+        fmt_num(line, (int)sizeof(line), g_mines_best);
+        sappend(line, "s");
+    }
+    print_line(line);
+    redraw_shell_full();
+}
+
 static void run_explorer(void);
 static void switch_workspace(int target);
 static void open_terminal(void);
@@ -23610,6 +24009,7 @@ static void execute(const char *cmdline)
         print_line("misc:  neofetch pacman df free ps dmesg man which sudo date history reboot poweroff");
         print_line("apps:  terminal explorer launcher settings lock battery theme calc uptime sync version");
         print_line("games: snake  (arrows/WASD/hjkl, P pause, R restart, Esc quit)");
+        print_line("games: mines  (Minesweeper; Enter open/chord, F flag, R restart)");
         print_line("apps: clock  (analog clock / stopwatch / timer, Tab modes, Esc quit)");
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
@@ -23638,7 +24038,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.44 x86_64 uefi");
+        print_line("MASSANGO 1.15.45 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -24040,6 +24440,8 @@ static void execute(const char *cmdline)
         run_snake();
     } else if (seq(cmd, "clock")) {
         run_clock();
+    } else if (seq(cmd, "mines")) {
+        run_mines();
     } else if (seq(cmd, "calc")) {
         do_calc(arg);
     } else if (seq(cmd, "uptime")) {
@@ -24116,7 +24518,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.44 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.45 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -24163,7 +24565,7 @@ static int command_opens_own_window(const char *cmd)
 {
     static const char *const names[] = {
         "explorer", "settings", "launcher", "lock", "browser",
-        "chrome", "google-chrome", "snake", "clock",
+        "chrome", "google-chrome", "snake", "clock", "mines",
     };
     for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
         const char *name = names[i];
@@ -26657,6 +27059,7 @@ static const launcher_app g_launcher_all[] = {
     {"Snake", "Native game", "snake", 16, 0x173a2a, 0},
     {"Neofetch", "System info", "neofetch", 8, 0x173a36, 1},
     {"Clock", "Clock / stopwatch / timer", "clock", 17, 0x1a2f3a, 0},
+    {"Mines", "Minesweeper game", "mines", 18, 0x2a2438, 0},
     {"Help", "Command list", "help", 8, 0x2a3648, 1},
     {"IP address", "Network status", "ip", 9, 0x173a36, 1},
     {"DHCP", "Get an IP address", "dhcp", 9, 0x173a36, 1},
@@ -28237,7 +28640,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.44 - Powered by MASSANGO - built from scratch");
+                            "v1.15.45 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -30073,7 +30476,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.44  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.45  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
