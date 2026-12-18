@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.60 - UEFI USB boot image
+MASSANGO OS v1.15.61 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -710,4 +710,24 @@ v1.15.60 notes:
 - Still unverified on hardware: FS.DAT persistence (`storage`,
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.61 notes:
+- Real-hardware `gpu` photo received: engines never started by
+  firmware, GGTT[0..1023] present ro = firmware GOP framebuffer
+  (stolen ba800000..). Stage 2 is open. `gpu` now scans
+  GGTT[0..65535] read-only and reports free slots: free count,
+  largest free run, and cand16 = first free run of >=16 entries
+  (64KB GTT space for ring+batch+breadcrumb) with its GGTT
+  address; the dry-run batch now targets cand16+8 pages.
+  Still no MMIO/GTT writes; first submission is the next step.
+- `gpu` output compacted (~29 -> ~18 lines: BARs/engines/PTE
+  summary merged) so the top no longer scrolls off screen.
+  tools/gpu_test.c now 105 checks.
+- Please test: run `gpu`, photo of the whole output (esp.
+  GGTT free / cand16 lines = first-submission placement).
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio. Known open: Win+F fullscreen redefinition
+  and battery diagnostics are queued next.
 - Update: run `update` in MASSANGO OS (no reboot, no reflash).

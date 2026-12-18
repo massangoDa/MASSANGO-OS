@@ -148,6 +148,54 @@ int main(void)
         check_int("scan none last", sc.last, -1);
     }
 
+    /* Free-run tracking: small pattern + real-hardware shape
+     * (2026-12-18 photo: GGTT[0..1023] present ro, rest free) */
+    {
+        intel_ggtt_scan sc;
+        intel_ggtt_scan_init(&sc);
+        check_int("scan cand none yet", sc.cand_start, -1);
+        check_int("scan cand addr none",
+                  intel_ggtt_candidate_addr(&sc) == ~0ull, 1);
+        for (int i = 0; i < 40; i++) {
+            u32 lo = (i < 4 || (i >= 20 && i < 24))
+                         ? (0xba800000u + (u32)i * 0x1000u) | 1u : 0;
+            intel_ggtt_scan_feed(&sc, i, lo, 0);
+        }
+        check_int("scan total", sc.total, 40);
+        check_int("scan free count", sc.free_count, 32);
+        check_int("scan best free start", sc.best_free_start, 4);
+        check_int("scan best free len", sc.best_free_len, 16);
+        check_int("scan cand16 at 4", sc.cand_start, 4);
+        check_int("scan cand addr", intel_ggtt_candidate_addr(&sc)
+                  == 0x4000ull, 1);
+    }
+    {
+        intel_ggtt_scan sc;
+        intel_ggtt_scan_init(&sc);
+        for (int i = 0; i < 65536; i++) {
+            u32 lo = i < 1024
+                         ? (0xba800000u + (u32)i * 0x1000u) | 1u : 0;
+            intel_ggtt_scan_feed(&sc, i, lo, 0);
+        }
+        check_int("hw scan present", sc.present, 1024);
+        check_int("hw scan last", sc.last, 1023);
+        check_int("hw scan cand past firmware", sc.cand_start, 1024);
+        check_int("hw scan cand addr 4MB",
+                  intel_ggtt_candidate_addr(&sc) == 0x400000ull, 1);
+        check_int("hw scan best free len", sc.best_free_len,
+                  65536 - 1024);
+    }
+    {
+        /* free run shorter than 16 never becomes candidate */
+        intel_ggtt_scan sc;
+        intel_ggtt_scan_init(&sc);
+        for (int i = 0; i < 15; i++)
+            intel_ggtt_scan_feed(&sc, i, 0, 0);
+        check_int("scan short free no cand", sc.cand_start, -1);
+        intel_ggtt_scan_feed(&sc, 15, 0, 0);
+        check_int("scan 16th free cand", sc.cand_start, 0);
+    }
+
     /* Stage 2 dry-run encoders: PTE encode/decode round-trip */
     check_int("pte encode rw",
               intel_gtt_pte_encode(0x9f123000ull, 1) == 0x9f123003ull, 1);
