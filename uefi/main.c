@@ -2223,9 +2223,11 @@ static void boot_stage(const char *stage)
 }
 
 /* --- shell -------------------------------------------------------------- */
-#define MAX_LINES 64
+#define MAX_LINES 128
 #define VISIBLE_LINES 21
-#define LINE_LEN 110
+/* 110 truncated long diagnostic lines (gpu dry-run) before the
+ * renderer could wrap them; 256 keeps them whole. */
+#define LINE_LEN 256
 #define MAX_HISTORY 32
 static char g_lines[MAX_LINES][LINE_LEN];
 static int g_line_count;
@@ -3612,6 +3614,52 @@ static int shell_cols(void)
     if (cols > LINE_LEN - 1) cols = LINE_LEN - 1;
     return cols;
 }
+/* Display cells of one codepoint at scale 1 (9px cell): ASCII and
+ * halfwidth kana 1, other glyphs 2. Pure, host-tested. */
+static int shell_cp_cells(int cp)
+{
+    if (cp >= 0xff61 && cp <= 0xff9f)
+        return 1;
+    return cp < 128 ? 1 : 2;
+}
+/* Bytes of the next wrap chunk of s fitting cols cells. Never splits
+ * a UTF-8 sequence (the old byte chunking garbled Japanese lines and
+ * undercounted their width); always makes progress. */
+static int shell_wrap_chunk(const char *s, int cols)
+{
+    int bytes = 0, cells = 0;
+    while (s[bytes]) {
+        int cp;
+        int n = utf8_decode(s + bytes, &cp);
+        int c = shell_cp_cells(cp);
+        if (bytes > 0 && cells + c > cols)
+            break;
+        cells += c;
+        bytes += n;
+    }
+    return bytes;
+}
+/* Byte offset where the visible tail of s starts so its width fits
+ * cols cells (prompt line: keep what is being typed visible). */
+static int shell_tail_start(const char *s, int cols)
+{
+    int total = 0, i = 0;
+    while (s[i]) {
+        int cp;
+        i += utf8_decode(s + i, &cp);
+        total += shell_cp_cells(cp);
+    }
+    if (total <= cols)
+        return 0;
+    int skip = total - cols, start = 0, cells = 0;
+    while (s[start] && cells < skip) {
+        int cp;
+        int n = utf8_decode(s + start, &cp);
+        cells += shell_cp_cells(cp);
+        start += n;
+    }
+    return start;
+}
 static int shell_rows(void)
 {
     /* history rows that fit above the prompt line */
@@ -3623,8 +3671,12 @@ static int shell_wrapped_rows(int cols)
 {
     int total = 0;
     for (int i = 0; i < g_line_count; i++) {
-        int len = slen(g_lines[i]);
-        total += len > 0 ? (len + cols - 1) / cols : 1;
+        const char *p = g_lines[i];
+        if (!*p) { total++; continue; }
+        while (*p) {
+            p += shell_wrap_chunk(p, cols);
+            total++;
+        }
     }
     return total;
 }
@@ -3689,13 +3741,13 @@ static void draw_prompt_tail(int x, int y, int cols, const char *input)
 {
     char prompt[LINE_LEN];
     make_prompt(prompt, input);
-    int len = slen(prompt);
     const char *show = prompt;
     char tail[LINE_LEN];
-    if (len > cols) {
+    int start = shell_tail_start(prompt, cols > 1 ? cols - 1 : 1);
+    if (start > 0) {
         /* keep the tail (what is being typed) visible */
-        copy_bounded(tail, sizeof(tail), prompt + (len - cols + 1));
         tail[0] = '<';
+        copy_bounded(tail + 1, sizeof(tail) - 1, prompt + start);
         show = tail;
     }
     draw_text(x, y, 1, 0, COL_TEXT, show);
@@ -3726,21 +3778,25 @@ static void render_shell_content(const char *input)
     int row_idx = 0;
     int shown = 0;
     for (int i = 0; i < g_line_count && shown < rows; i++) {
-        int len = slen(g_lines[i]);
-        int chunks = len > 0 ? (len + cols - 1) / cols : 1;
         u32 col = starts(g_lines[i], "mass@") ? COL_DIM : COL_TEXT;
-        for (int c = 0; c < chunks && shown < rows; c++, row_idx++) {
-            if (row_idx < start_row)
-                continue;
-            char chunk[LINE_LEN];
-            int n = 0;
-            for (int k = c * cols; k < len && n < cols; k++)
-                chunk[n++] = g_lines[i][k];
-            chunk[n] = 0;
-            draw_text(g_win_x + 24, y, 1, 0, col, chunk);
-            y += 22;
-            shown++;
-        }
+        const char *p = g_lines[i];
+        do {
+            int n = shell_wrap_chunk(p, cols);
+            if (row_idx >= start_row) {
+                char chunk[LINE_LEN];
+                int k = 0;
+                while (k < n && k < LINE_LEN - 1) {
+                    chunk[k] = p[k];
+                    k++;
+                }
+                chunk[k] = 0;
+                draw_text(g_win_x + 24, y, 1, 0, col, chunk);
+                y += 22;
+                shown++;
+            }
+            row_idx++;
+            p += n;
+        } while (*p && shown < rows);
     }
     if (y > g_win_y + g_win_h - 30)
         y = g_win_y + g_win_h - 30;
@@ -3824,12 +3880,35 @@ static void print_line(const char *s)
         con_print(s);
         return;
     }
-    if (g_line_count >= MAX_LINES) {
-        for (int i = 1; i < MAX_LINES; i++)
-            scopy(g_lines[i - 1], g_lines[i]);
-        g_line_count = MAX_LINES - 1;
+    /* Split input longer than one stored line into continuation
+     * entries at UTF-8 boundaries instead of truncating it. */
+    for (;;) {
+        if (g_line_count >= MAX_LINES) {
+            for (int i = 1; i < MAX_LINES; i++)
+                scopy(g_lines[i - 1], g_lines[i]);
+            g_line_count = MAX_LINES - 1;
+        }
+        if (slen(s) <= LINE_LEN - 1) {
+            scopy(g_lines[g_line_count++], s);
+            break;
+        }
+        int n = 0;
+        while (s[n]) {
+            int cp;
+            int step = utf8_decode(s + n, &cp);
+            if (n + step > LINE_LEN - 1)
+                break;
+            n += step;
+        }
+        if (n == 0)
+            n = LINE_LEN - 1;
+        char *dst = g_lines[g_line_count++];
+        int k;
+        for (k = 0; k < n; k++)
+            dst[k] = s[k];
+        dst[k] = 0;
+        s += n;
     }
-    scopy(g_lines[g_line_count++], s);
     g_scroll_up = 0;
 }
 
@@ -6494,7 +6573,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.65)\r\n"
+                   "MASSANGO-Browser/1.15.66)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -23202,7 +23281,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.65"
+#define MASSANGO_VERSION "1.15.66"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -28478,7 +28557,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.65 x86_64 uefi");
+        print_line("MASSANGO 1.15.66 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28996,7 +29075,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.65 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.66 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -33140,7 +33219,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.65 - Powered by MASSANGO - built from scratch");
+                            "v1.15.66 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34976,7 +35055,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.65  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.66  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
