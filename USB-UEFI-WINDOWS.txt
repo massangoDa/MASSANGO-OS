@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.65 - UEFI USB boot image
+MASSANGO OS v1.15.66 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -730,6 +730,24 @@ v1.15.61 notes:
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio. Known open: Win+F fullscreen redefinition
   and battery diagnostics are queued next.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.66 notes:
+- Shell long lines no longer cut at the right edge: stored line
+  length 110 -> 256 (long diagnostics like the gpu dry-run line
+  were truncated before wrapping), scrollback 64 -> 128 lines,
+  wrapping is now display-width aware (Japanese glyphs count 2
+  cells, UTF-8 sequences are never split; the old byte chunking
+  garbled Japanese), print_line splits overlong input into
+  continuation lines instead of truncating, and the prompt tail
+  keeps the typed end visible without splitting glyphs.
+  tools/shell_test.c now 53 checks.
+- Please test: update, run `gpu` (stage2 lines still wanted)
+  and `battery`, photo both outputs; long lines should wrap.
+- Still unverified on hardware: GPU stage2 breadcrumb, FS.DAT
+  persistence (`storage`, change a setting, reboot), GitHub
+  Releases `update`, usbmouse, battery %, audio. Known open:
+  per-app Win+F fullscreen.
 - Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.65 notes:

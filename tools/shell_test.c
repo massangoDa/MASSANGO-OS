@@ -70,12 +70,12 @@ int main(void)
     check_int("head short file", n, 2);
 
     /* Long line splits into LINE_LEN-1 chunks, as cat prints. */
-    static char big[512];
-    memset(big, 'a', 250);
-    big[250] = '\n';
-    big[251] = 0;
+    static char big[1024];
+    memset(big, 'a', 600);
+    big[600] = '\n';
+    big[601] = 0;
     n = shell_pick_lines(big, SHELL_PICK_HEAD, "", out, 128);
-    check_int("long line chunks", n, 3);
+    check_int("long line chunks", n, (600 + LINE_LEN - 2) / (LINE_LEN - 1));
     check_int("chunk length", slen(out[0]), LINE_LEN - 1);
 
     /* Grep output respects the caller's cap. */
@@ -130,6 +130,52 @@ int main(void)
     check_int("no scroll when fits", shell_scroll_page(0, 1, 20, 20), 0);
     check_int("no scroll when short", shell_scroll_page(0, 1, 20, 3), 0);
     check_int("single row page", shell_scroll_page(0, 1, 1, 10), 1);
+
+    /* Width-aware wrapping: ASCII 1 cell, Japanese 2, no UTF-8 split. */
+    check_int("wrap ascii exact", shell_wrap_chunk("abcdef", 3), 3);
+    check_int("wrap ascii rest", shell_wrap_chunk("def", 3), 3);
+    check_int("wrap empty", shell_wrap_chunk("", 10), 0);
+    /* U+3042 x3 = 9 bytes, 6 cells: cols 4 fits 2 glyphs (6 bytes). */
+    check_int("wrap jp 2 glyphs", shell_wrap_chunk("\xe3\x81\x82\xe3\x81\x82\xe3\x81\x82", 4), 6);
+    check_int("wrap jp odd cols", shell_wrap_chunk("\xe3\x81\x82\xe3\x81\x82", 3), 3);
+    check_int("wrap jp progress cols1", shell_wrap_chunk("\xe3\x81\x82x", 1), 3);
+    check_int("wrap mixed", shell_wrap_chunk("a\xe3\x81\x82" "b", 3), 4);
+    /* Halfwidth kana U+FF76 = 1 cell. */
+    check_int("wrap halfwidth kana", shell_wrap_chunk("\xef\xbd\xb6\xef\xbd\xb6", 1), 3);
+    check_int("tail fits", shell_tail_start("abc", 10), 0);
+    check_int("tail ascii", shell_tail_start("abcdefghij", 4), 6);
+    check_int("tail jp boundary", shell_tail_start("\xe3\x81\x82\xe3\x81\x82\xe3\x81\x82", 4), 3);
+    check_int("tail jp exact", shell_tail_start("\xe3\x81\x82\xe3\x81\x82", 4), 0);
+
+    /* print_line splits overlong input instead of truncating. */
+    g_graphics = 1;
+    g_line_count = 0;
+    static char huge[700];
+    memset(huge, 'b', 600);
+    huge[600] = 0;
+    print_line(huge);
+    check_int("print_line split count", g_line_count,
+              (600 + LINE_LEN - 2) / (LINE_LEN - 1));
+    int joined = 0;
+    for (int i = 0; i < g_line_count; i++)
+        joined += slen(g_lines[i]);
+    check_int("print_line split keeps all", joined, 600);
+    /* Japanese overlong: no split inside a UTF-8 sequence. */
+    g_line_count = 0;
+    static char jphuge[1024];
+    jphuge[0] = 0;
+    for (int i = 0; i < 200; i++)
+        strcat(jphuge, "\xe3\x81\x82");
+    print_line(jphuge);
+    joined = 0;
+    int valid = 1;
+    for (int i = 0; i < g_line_count; i++) {
+        joined += slen(g_lines[i]);
+        if (slen(g_lines[i]) % 3 != 0)
+            valid = 0;
+    }
+    check_int("print_line jp keeps all", joined, 600);
+    check_int("print_line jp utf8 boundaries", valid, 1);
 
     printf(fails ? "SHELL TEST FAIL (%d)\n" : "SHELL TEST PASS\n", fails);
     return fails ? 1 : 0;
