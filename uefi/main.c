@@ -4158,6 +4158,20 @@ static int pci_bar_is_mem64(u32 bar)
     return bar && !(bar & 1) && (((bar >> 1) & 3) == 2);
 }
 
+/* Memory base of a BAR decoded by type: the next dword is the high
+ * half only for mem64; for mem32 it is a different BAR and must not
+ * be folded in. IO/unused/reserved BARs have no MMIO base (0). */
+static u64 pci_bar_mem_base(u32 lo, u32 hi)
+{
+    if (!lo || (lo & 1))
+        return 0;
+    if (((lo >> 1) & 3) == 2)
+        return ((u64)hi << 32) | (u64)(lo & ~0xfu);
+    if (((lo >> 1) & 3) == 0)
+        return (u64)(lo & ~0xfu);
+    return 0;                   /* reserved type */
+}
+
 /* Print every AMD display device found; returns how many. Read-only:
  * config reads only, no MMIO enable, no bus mastering, no BAR sizing. */
 static int do_gpu_amd(void)
@@ -4243,12 +4257,6 @@ static const char *intel_gpu_name(int device)
     case 0x3e9b: return "UHD Graphics 630 (Gen9)";
     default: return 0;
     }
-}
-
-/* Combine a 64-bit memory BAR pair, flag bits masked off. */
-static u64 pci_bar64_base(u32 lo, u32 hi)
-{
-    return ((u64)hi << 32) | (u64)(lo & ~0xfu);
 }
 
 /* BDSM (config 0x5c): base of data stolen memory, 1MB aligned. */
@@ -4423,10 +4431,10 @@ static int do_gpu_intel(void)
                     print_line(line);
                     bar_high = !bar_high && pci_bar_is_mem64(v);
                 }
-                bar0 = pci_bar64_base(pci_read32(bus, dev, fn, 0x10),
-                                      pci_read32(bus, dev, fn, 0x14));
-                bar2 = pci_bar64_base(pci_read32(bus, dev, fn, 0x18),
-                                      pci_read32(bus, dev, fn, 0x1c));
+                bar0 = pci_bar_mem_base(pci_read32(bus, dev, fn, 0x10),
+                                        pci_read32(bus, dev, fn, 0x14));
+                bar2 = pci_bar_mem_base(pci_read32(bus, dev, fn, 0x18),
+                                        pci_read32(bus, dev, fn, 0x1c));
                 gpu_line_hex64(line, "gpu: GTTMMADR base ", bar0);
                 sappend(line, " aperture base ");
                 fmt_hex(line, LINE_LEN, (int)(bar2 >> 32), 8);
@@ -4636,7 +4644,7 @@ static void do_wifi_probe(void)
             u32 sub = pci_read32(bus, dev, 0, 0x2c);
             u32 bar0_lo = pci_read32(bus, dev, 0, 0x10);
             u32 bar0_hi = pci_read32(bus, dev, 0, 0x14);
-            u64 bar = ((u64)bar0_hi << 32) | (bar0_lo & ~0xfu);
+            u64 bar = pci_bar_mem_base(bar0_lo, bar0_hi);
             u32 command = pci_read32(bus, dev, 0, 4);
             pci_write32(bus, dev, 0, 4, command | 0x06); /* MEM + bus master */
 
@@ -4718,7 +4726,7 @@ static int i219_init(void)
                     continue;
                 u32 bar_lo = pci_read32(bus, dev, fn, 0x10);
                 u32 bar_hi = pci_read32(bus, dev, fn, 0x14);
-                u64 bar = ((u64)bar_hi << 32) | (bar_lo & ~0xfu);
+                u64 bar = pci_bar_mem_base(bar_lo, bar_hi);
                 if (!bar)
                     return 0;
                 u32 command = pci_read32(bus, dev, fn, 4);
@@ -6107,7 +6115,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.57)\r\n"
+                   "MASSANGO-Browser/1.15.58)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -21245,7 +21253,7 @@ static int xhci_init(void)
                     continue;
                 u32 bar_lo = pci_read32(bus, dev, fn, 0x10);
                 u32 bar_hi = pci_read32(bus, dev, fn, 0x14);
-                u64 bar = ((u64)bar_hi << 32) | (bar_lo & ~0xfu);
+                u64 bar = pci_bar_mem_base(bar_lo, bar_hi);
                 if (!bar)
                     return 0;
                 u32 command = pci_read32(bus, dev, fn, 4);
@@ -21918,7 +21926,7 @@ static int usb_mouse_init(void)
                     continue;
                 u32 bar_lo = pci_read32(bus, dev, fn, 0x10);
                 u32 bar_hi = pci_read32(bus, dev, fn, 0x14);
-                bar = ((u64)bar_hi << 32) | (bar_lo & ~0xfu);
+                bar = pci_bar_mem_base(bar_lo, bar_hi);
                 u32 command = pci_read32(bus, dev, fn, 4);
                 pci_write32(bus, dev, fn, 4, command | 0x06);
                 break;
@@ -22115,7 +22123,7 @@ static int hda_init(void)
                     continue;
                 u32 bar_lo = pci_read32(bus, dev, fn, 0x10);
                 u32 bar_hi = pci_read32(bus, dev, fn, 0x14);
-                u64 bar = ((u64)bar_hi << 32) | (bar_lo & ~0xfu);
+                u64 bar = pci_bar_mem_base(bar_lo, bar_hi);
                 if (!bar)
                     return 0;
                 u32 command = pci_read32(bus, dev, fn, 4);
@@ -22268,7 +22276,7 @@ static int hda_find_dac(int codec, int node, int depth, int *path,
         for (int e = 0; e < entries && i + e < count; e++) {
             int src = long_form ? (int)((resp >> (e * 16)) & 0xffff)
                                 : (int)((resp >> (e * 8)) & 0xff);
-            if (src == 0 || src == node)
+            if (src == 0 || src > 255 || src == node)
                 continue;
             /* avoid cycles */
             int seen = 0;
@@ -22323,7 +22331,7 @@ static int hda_setup_output(void)
         u32 sub = hda_param(codec, 0, 0x04);
         int fg_start = (int)((sub >> 16) & 0xff);
         int fg_count = (int)(sub & 0xff);
-        for (int fg = fg_start; fg < fg_start + fg_count; fg++) {
+        for (int fg = fg_start; fg < fg_start + fg_count && fg <= 255; fg++) {
             u32 fg_type = hda_param(codec, fg, 0x05);
             if ((fg_type & 0x7f) != 0x01)
                 continue;       /* not an audio function group */
@@ -22331,7 +22339,7 @@ static int hda_setup_output(void)
             u32 widgets = hda_param(codec, fg, 0x04);
             int w_start = (int)((widgets >> 16) & 0xff);
             int w_count = (int)(widgets & 0xff);
-            for (int w = w_start; w < w_start + w_count; w++) {
+            for (int w = w_start; w < w_start + w_count && w <= 255; w++) {
                 u32 wcaps = hda_param(codec, w, 0x09);
                 if (((wcaps >> 20) & 0xf) != 4)
                     continue;   /* pin complex only */
@@ -22424,7 +22432,7 @@ static int hda_setup_output(void)
         u32 widgets = hda_param(codec, best_fg, 0x04);
         int w_start = (int)((widgets >> 16) & 0xff);
         int w_count = (int)(widgets & 0xff);
-        for (int w = w_start; w < w_start + w_count; w++) {
+        for (int w = w_start; w < w_start + w_count && w <= 255; w++) {
             u32 wcaps = hda_param(codec, w, 0x09);
             if (((wcaps >> 20) & 0xf) != 4)
                 continue;
@@ -22814,7 +22822,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.57"
+#define MASSANGO_VERSION "1.15.58"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -28028,7 +28036,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.57 x86_64 uefi");
+        print_line("MASSANGO 1.15.58 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28518,7 +28526,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.57 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.58 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -32647,7 +32655,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.57 - Powered by MASSANGO - built from scratch");
+                            "v1.15.58 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34483,7 +34491,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.57  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.58  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
