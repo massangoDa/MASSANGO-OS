@@ -4271,10 +4271,87 @@ static int intel_ggms_mb(u32 ggc)
     return ggms ? (1 << ggms) : 0;
 }
 
-/* Gen8+ GGTT PTE: bit 0 = present/valid. */
+/* Gen8+ GGTT PTE: bit 0 = present/valid, bit 1 = read/write,
+ * page physical address in bits 51:12. */
 static int intel_gtt_pte_present(u32 pte_lo)
 {
     return (pte_lo & 1) != 0;
+}
+
+static int intel_gtt_pte_rw(u32 pte_lo)
+{
+    return (pte_lo & 2) != 0;
+}
+
+static u64 intel_gtt_pte_phys(u32 lo, u32 hi)
+{
+    return ((u64)(hi & 0xfffffu) << 32) | (u64)(lo & ~0xfffu);
+}
+
+/* RING_CTL: bit 0 = ring enable, bits 20:12 = (ring size in
+ * 4KB pages) - 1. A disabled ring reports size 0 here so the
+ * dump never invents a size firmware did not program. */
+static int intel_ring_ctl_enabled(u32 ctl)
+{
+    return (ctl & 1) != 0;
+}
+
+static int intel_ring_ctl_size_kb(u32 ctl)
+{
+    if (!intel_ring_ctl_enabled(ctl))
+        return 0;
+    return (int)(((ctl >> 12) & 0x1ff) + 1) * 4;
+}
+
+/* RING_HEAD/RING_TAIL hold a byte offset into the ring; the low
+ * 3 bits are flags/wrap state, not part of the offset. */
+static u32 intel_ring_offset(u32 v)
+{
+    return v & ~7u;
+}
+
+/* GGTT scan summary: stage 2 must not hand out GTT slots the
+ * firmware already mapped (GOP framebuffer lives there), so the
+ * probe counts present entries and where they sit. Pure logic,
+ * fed one PTE at a time; reads only, never writes a PTE. */
+typedef struct {
+    int present;
+    int first;      /* first present index, -1 = none */
+    int last;       /* last present index, -1 = none */
+    int runs;       /* contiguous present runs */
+    int prev;       /* previous entry was present */
+    u64 first_phys;
+    u64 last_phys;
+} intel_ggtt_scan;
+
+static void intel_ggtt_scan_init(intel_ggtt_scan *sc)
+{
+    sc->present = 0;
+    sc->first = -1;
+    sc->last = -1;
+    sc->runs = 0;
+    sc->prev = 0;
+    sc->first_phys = 0;
+    sc->last_phys = 0;
+}
+
+static void intel_ggtt_scan_feed(intel_ggtt_scan *sc, int idx,
+                                 u32 lo, u32 hi)
+{
+    if (!intel_gtt_pte_present(lo)) {
+        sc->prev = 0;
+        return;
+    }
+    if (!sc->prev)
+        sc->runs++;
+    sc->prev = 1;
+    sc->present++;
+    if (sc->first < 0) {
+        sc->first = idx;
+        sc->first_phys = intel_gtt_pte_phys(lo, hi);
+    }
+    sc->last = idx;
+    sc->last_phys = intel_gtt_pte_phys(lo, hi);
 }
 
 static void gpu_line_hex64(char *line, const char *label, u64 v)
@@ -4386,20 +4463,32 @@ static int do_gpu_intel(void)
                     { "VECS", 0x1a000 }, { "BCS ", 0x22000 },
                 };
                 for (int e = 0; e < 4; e++) {
+                    u32 tail = mmio[(eng[e].base + 0x30) / 4];
+                    u32 head = mmio[(eng[e].base + 0x34) / 4];
+                    u32 ctl = mmio[(eng[e].base + 0x3c) / 4];
                     scopy(line, "gpu: ");
                     sappend(line, eng[e].n);
                     sappend(line, " tail ");
-                    fmt_hex(line, LINE_LEN,
-                            (int)mmio[(eng[e].base + 0x30) / 4], 8);
+                    fmt_hex(line, LINE_LEN, (int)tail, 8);
                     sappend(line, " head ");
-                    fmt_hex(line, LINE_LEN,
-                            (int)mmio[(eng[e].base + 0x34) / 4], 8);
+                    fmt_hex(line, LINE_LEN, (int)head, 8);
                     sappend(line, " base ");
                     fmt_hex(line, LINE_LEN,
                             (int)mmio[(eng[e].base + 0x38) / 4], 8);
                     sappend(line, " ctl ");
+                    fmt_hex(line, LINE_LEN, (int)ctl, 8);
+                    print_line(line);
+                    scopy(line, "gpu: ");
+                    sappend(line, eng[e].n);
+                    sappend(line, intel_ring_ctl_enabled(ctl)
+                                      ? " ring on " : " ring off");
+                    fmt_num(line, LINE_LEN, intel_ring_ctl_size_kb(ctl));
+                    sappend(line, "KB head_off ");
                     fmt_hex(line, LINE_LEN,
-                            (int)mmio[(eng[e].base + 0x3c) / 4], 8);
+                            (int)intel_ring_offset(head), 6);
+                    sappend(line, " tail_off ");
+                    fmt_hex(line, LINE_LEN,
+                            (int)intel_ring_offset(tail), 6);
                     print_line(line);
                 }
                 scopy(line, "gpu: GDRST ");
@@ -4419,7 +4508,48 @@ static int do_gpu_intel(void)
                     fmt_hex(line, LINE_LEN, (int)lo, 8);
                     sappend(line, intel_gtt_pte_present(lo)
                                       ? " present" : " empty");
+                    if (intel_gtt_pte_present(lo)) {
+                        sappend(line, intel_gtt_pte_rw(lo)
+                                          ? " rw phys " : " ro phys ");
+                        fmt_hex(line, LINE_LEN,
+                                (int)(intel_gtt_pte_phys(lo, hi) >> 32), 8);
+                        sappend(line, "_");
+                        fmt_hex(line, LINE_LEN,
+                                (int)intel_gtt_pte_phys(lo, hi), 8);
+                    }
                     print_line(line);
+                }
+                /* Scan the first 1024 GGTT entries (4MB of GTT
+                 * address space) read-only: stage 2's allocator
+                 * needs to know which slots firmware already owns
+                 * before it ever writes a PTE of its own. */
+                {
+                    intel_ggtt_scan sc;
+                    intel_ggtt_scan_init(&sc);
+                    for (int i = 0; i < 1024; i++) {
+                        u32 lo = mmio[(0x800000 + i * 8) / 4];
+                        u32 hi = mmio[(0x800000 + i * 8 + 4) / 4];
+                        intel_ggtt_scan_feed(&sc, i, lo, hi);
+                    }
+                    scopy(line, "gpu: GGTT[0..1023] present ");
+                    fmt_num(line, LINE_LEN, sc.present);
+                    sappend(line, " runs ");
+                    fmt_num(line, LINE_LEN, sc.runs);
+                    sappend(line, " first ");
+                    fmt_num(line, LINE_LEN, sc.first);
+                    sappend(line, " last ");
+                    fmt_num(line, LINE_LEN, sc.last);
+                    print_line(line);
+                    if (sc.present > 0) {
+                        gpu_line_hex64(line, "gpu: GGTT first phys ",
+                                       sc.first_phys);
+                        sappend(line, " last phys ");
+                        fmt_hex(line, LINE_LEN,
+                                (int)(sc.last_phys >> 32), 8);
+                        sappend(line, "_");
+                        fmt_hex(line, LINE_LEN, (int)sc.last_phys, 8);
+                        print_line(line);
+                    }
                 }
                 print_line("note: Vulkan stage1 probe (read-only); stage2 = GTT + ring submission");
                 return 1;
@@ -5977,7 +6107,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.56)\r\n"
+                   "MASSANGO-Browser/1.15.57)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22684,7 +22814,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.56"
+#define MASSANGO_VERSION "1.15.57"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -27898,7 +28028,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.56 x86_64 uefi");
+        print_line("MASSANGO 1.15.57 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28388,7 +28518,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.56 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.57 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -32517,7 +32647,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.56 - Powered by MASSANGO - built from scratch");
+                            "v1.15.57 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34353,7 +34483,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.56  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.57  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
