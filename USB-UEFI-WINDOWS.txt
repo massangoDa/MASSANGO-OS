@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.48 - UEFI USB boot image
+MASSANGO OS v1.15.49 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -549,6 +549,21 @@ v1.15.37 notes:
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.49 notes:
+- New native game: 2048, the third game after Snake and Mines.
+  Launch from the launcher (search "2048") or the `2048` shell
+  command. Arrows/WASD/hjkl slide all tiles; equal tiles merge
+  once per move, a new 2 (sometimes 4) appears after each real
+  move, U undoes one move (even out of game over), R restarts,
+  Esc quits. Score, session best and move count are shown;
+  reaching 2048 shows a banner and play continues.
+- Please test: open 2048, slide with arrows/WASD, merge a pair,
+  press U to undo, R to restart.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.48 notes:
 - New GUI app: Piano. Launch from the launcher (search "piano")
