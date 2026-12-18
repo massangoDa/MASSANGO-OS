@@ -655,22 +655,44 @@ static int static_ip_valid(const u8 ip[4], const u8 mask[4],
 }
 static int g_brightness = 80;   /* 0..100, applied via ACPI _BCM */
 static int g_tiling;
+static int g_fullscreen;        /* Win+F: shell covers whole design area */
 static int g_shell_open;
-static int g_split_permille = 620;
 static int g_win_x = 160, g_win_y = 64, g_win_w = 1056, g_win_h = 560;
 static int g_free_x, g_free_y, g_free_w, g_free_h, g_free_valid;
 static int g_win_max;
 static int g_popup;             /* 1 calendar, 2 quick settings, 3 context menu */
 static int g_popup_x, g_popup_y;
 static int g_lock_open;
+/* Fullscreen rect = whole logical desktop (no top bar / dock /
+ * status pane). Pure, host-tested in tools/shell_test.c. */
+static void fullscreen_rect(int dw, int dh, int *x, int *y, int *w, int *h)
+{
+    *x = 0; *y = 0;
+    *w = dw > 0 ? dw : 1;
+    *h = dh > 0 ? dh : 1;
+}
+/* PgUp/PgDn scrollback page step: dir > 0 = older, dir < 0 = newer.
+ * Moves by rows-1 (one line of overlap), clamped to [0, max]. */
+static int shell_scroll_page(int cur, int dir, int rows, int total)
+{
+    int max_scroll = total > rows ? total - rows : 0;
+    int step = rows > 1 ? rows - 1 : 1;
+    cur += dir > 0 ? step : -step;
+    if (cur < 0) cur = 0;
+    if (cur > max_scroll) cur = max_scroll;
+    return cur;
+}
 static void apply_layout(void)
 {
-    if (g_tiling) {
-        if (g_split_permille < 340) g_split_permille = 340;
-        if (g_split_permille > 780) g_split_permille = 780;
+    if (g_fullscreen) {
+        fullscreen_rect(g_design_w, g_design_h,
+                        &g_win_x, &g_win_y, &g_win_w, &g_win_h);
+    } else if (g_tiling) {
+        /* Legacy tiling is now full-width: the right-side status
+         * pane is gone (mass request 2026-12-18). */
         g_win_x = 16;
         g_win_y = 54;
-        g_win_w = (g_design_w - 32) * g_split_permille / 1000;
+        g_win_w = g_design_w - 32;
         g_win_h = g_design_h - 120;
     }
 }
@@ -699,7 +721,7 @@ static void clamp_shell_geometry(void)
 {
     if (g_free_valid)
         clamp_one_geometry(&g_free_x, &g_free_y, &g_free_w, &g_free_h);
-    if (g_tiling) {
+    if (g_fullscreen || g_tiling) {
         apply_layout();
         return;
     }
@@ -3032,6 +3054,123 @@ static void do_storage(void)
     print_line(line);
 }
 
+
+/* --- disks: BlockIO enumeration (read-only) -----------------------------
+ * First step toward using the internal drive: list every BlockIO
+ * handle the firmware exposes (whole disks and their partitions),
+ * with size and flags. Nothing is read or written here; GPT parsing
+ * and a writable partition come next. EFI_BLOCK_IO_MEDIA layout:
+ * MediaId u32 @0, RemovableMedia/MediaPresent/LogicalPartition/
+ * ReadOnly/WriteCaching u8 @4..8, BlockSize u32 @12, IoAlign u32
+ * @16, LastBlock u64 @24. The protocol's Media pointer is @8. */
+static void fmt_u64(char *out, int cap, u64 value)
+{
+    char tmp[24];
+    int n = 0;
+    if (!value)
+        tmp[n++] = '0';
+    while (value) {
+        tmp[n++] = (char)('0' + (int)(value % 10));
+        value /= 10;
+    }
+    while (n > 0) {
+        char one[2] = {tmp[--n], 0};
+        append_bounded(out, cap, one);
+    }
+}
+
+static void fmt_disk_size(char *out, int cap, u64 bytes)
+{
+    if (bytes >= (1ULL << 30)) {
+        u64 tenth = bytes * 10 / (1ULL << 30);
+        fmt_u64(out, cap, tenth / 10);
+        append_bounded(out, cap, ".");
+        fmt_u64(out, cap, tenth % 10);
+        append_bounded(out, cap, " GiB");
+    } else if (bytes >= (1ULL << 20)) {
+        u64 tenth = bytes * 10 / (1ULL << 20);
+        fmt_u64(out, cap, tenth / 10);
+        append_bounded(out, cap, ".");
+        fmt_u64(out, cap, tenth % 10);
+        append_bounded(out, cap, " MiB");
+    } else {
+        fmt_u64(out, cap, bytes);
+        append_bounded(out, cap, " B");
+    }
+}
+
+static void do_disks(void)
+{
+    char line[LINE_LEN];
+    if (!g_st) {
+        print_line("disks: no UEFI boot services");
+        return;
+    }
+    efi_locate_handle_buffer locate_handles =
+        BS_FN(g_st, 312, efi_locate_handle_buffer);
+    efi_handle_protocol handle_protocol =
+        BS_FN(g_st, 152, efi_handle_protocol);
+    efi_free_pool free_pool = BS_FN(g_st, 72, efi_free_pool);
+    u64 count = 0;
+    efi_handle *handles = NULL;
+    efi_status st = locate_handles(2 /* ByProtocol */, &block_io_guid,
+                                   NULL, &count, &handles);
+    if (st != 0 || !handles || count == 0) {
+        scopy(line, "disks: no BlockIO devices (err=");
+        fmt_hex(line, LINE_LEN, (int)st, 8);
+        sappend(line, ")");
+        print_line(line);
+        if (handles)
+            free_pool(handles);
+        return;
+    }
+    efi_handle boot = stor_boot_device();
+    scopy(line, "disks: ");
+    fmt_u64(line, LINE_LEN, count);
+    sappend(line, " BlockIO device(s), read-only listing");
+    print_line(line);
+    for (u64 i = 0; i < count; i++) {
+        void *bio = NULL;
+        if (handle_protocol(handles[i], &block_io_guid, &bio) != 0 ||
+            !bio)
+            continue;
+        const u8 *media = *(const u8 *const *)((const char *)bio + 8);
+        if (!media)
+            continue;
+        u32 media_id = *(const u32 *)(media + 0);
+        int removable = media[4] != 0;
+        int present = media[5] != 0;
+        int logical = media[6] != 0;
+        int readonly = media[7] != 0;
+        u32 block_size = *(const u32 *)(media + 12);
+        u64 last_block = *(const u64 *)(media + 24);
+        void *sfs = NULL;
+        int has_sfs = handle_protocol(handles[i], &simple_fs_guid,
+                                      &sfs) == 0 && sfs;
+        scopy(line, logical ? "  part" : "  disk");
+        fmt_u64(line, LINE_LEN, i);
+        sappend(line, ": ");
+        if (!present || block_size == 0) {
+            sappend(line, "no media");
+        } else {
+            fmt_disk_size(line, LINE_LEN,
+                          (last_block + 1) * (u64)block_size);
+            sappend(line, "  block=");
+            fmt_u64(line, LINE_LEN, block_size);
+            sappend(line, " lba=");
+            fmt_u64(line, LINE_LEN, last_block + 1);
+        }
+        sappend(line, " id=");
+        fmt_u64(line, LINE_LEN, media_id);
+        if (removable) sappend(line, " removable");
+        if (readonly) sappend(line, " readonly");
+        if (has_sfs) sappend(line, " fat");
+        if (handles[i] == boot) sappend(line, " boot");
+        print_line(line);
+    }
+    free_pool(handles);
+}
+
 static void put_u32(u8 *buf, int *pos, u32 v)
 {
     buf[(*pos)++] = (u8)v;
@@ -3188,16 +3327,16 @@ static int fs_deserialize(const u8 *buf, int len)
     } else {
         pos++;                                  /* v1 reserved */
     }
-    if (pos + 8 > len)                  /* payload len + checksum */
+    if (pos + 8 > len)
         return 0;
     int payload_len = (int)get_u32(buf, &pos);
     u32 checksum = get_u32(buf, &pos);
+    int payload_end = pos + payload_len;
     if (count < 3 || count > MAX_NODES || cwd < 0 || cwd >= count ||
         home < 0 || home >= count || payload_len < 0 ||
         pos + payload_len > len ||
         fs_checksum(buf + pos, payload_len) != checksum)
         return 0;
-    int payload_end = pos + payload_len;
     static fs_node tmp[MAX_NODES];
     for (int i = 0; i < MAX_NODES; i++) {
         tmp[i].used = 0;
@@ -3217,8 +3356,7 @@ static int fs_deserialize(const u8 *buf, int len)
             parent -= 0x10000;
         tmp[i].parent = parent;
         int name_len = buf[pos++];
-        if (name_len >= NODE_NAME_LEN ||
-            pos + name_len + 2 > payload_end ||
+        if (name_len >= NODE_NAME_LEN || pos + name_len + 2 > payload_end ||
             (i > 0 && (parent < 0 || parent >= count)) ||
             (i == 0 && parent != -1))
             return 0;
@@ -3227,8 +3365,7 @@ static int fs_deserialize(const u8 *buf, int len)
         tmp[i].name[name_len] = 0;
         int content_len = buf[pos] | (buf[pos + 1] << 8);
         pos += 2;
-        if (content_len >= NODE_CONTENT_LEN ||
-            pos + content_len > payload_end)
+        if (content_len >= NODE_CONTENT_LEN || pos + content_len > payload_end)
             return 0;
         for (int j = 0; j < content_len; j++)
             tmp[i].content[j] = (char)buf[pos++];
@@ -3238,21 +3375,20 @@ static int fs_deserialize(const u8 *buf, int len)
         !tmp[home].used || !tmp[home].is_dir ||
         !tmp[cwd].used || !tmp[cwd].is_dir)
         return 0;
-    /* Every used node's parent chain must reach the root through
-     * used directories. A cycle (e.g. saved by an old `mv` bug)
-     * would hang find/tree forever and persist across boots. */
+    /* Parent chains must terminate at the root: a cyclic image
+     * (e.g. saved before the mv-into-own-subtree fix) would hang
+     * path/tree walks, so reject it and keep the current FS. */
     for (int i = 1; i < count; i++) {
         if (!tmp[i].used)
             continue;
-        int cur = tmp[i].parent;
-        int steps = 0;
-        while (cur > 0 && steps < count) {
-            if (!tmp[cur].used || !tmp[cur].is_dir)
+        int p = tmp[i].parent, steps = 0;
+        while (p > 0 && steps <= count) {
+            if (p >= count || !tmp[p].used || !tmp[p].is_dir)
                 return 0;
-            cur = tmp[cur].parent;
+            p = tmp[p].parent;
             steps++;
         }
-        if (cur != 0)
+        if (p != 0)
             return 0;
     }
     for (int i = 0; i < MAX_NODES; i++)
@@ -3545,18 +3681,6 @@ static int fs_resolve_parent(const char *path, char *name, int name_cap)
     return fs_resolve(parent_path);
 }
 
-/* 1 when `node` is `ancestor` itself or inside its subtree.
- * Bounded so a pre-existing corrupt chain cannot hang the walk. */
-static int fs_is_within(int node, int ancestor)
-{
-    for (int steps = 0; node >= 0 && steps < MAX_NODES; steps++) {
-        if (node == ancestor)
-            return 1;
-        node = g_nodes[node].parent;
-    }
-    return 0;
-}
-
 static void fs_node_path(int node, char *out, int cap)
 {
     if (node == 0) {
@@ -3679,29 +3803,18 @@ static void draw_shell_static(void)
         return;
     }
     apply_layout();
+    if (g_fullscreen) {
+        /* Win+F fullscreen: window only, no chrome at all. */
+        draw_window(g_win_x, g_win_y, g_win_w, g_win_h,
+                    "kitty - fish  (MASSANGO shell)", 1, 1);
+        mouse_show();
+        return;
+    }
     draw_background();
-    draw_topbar(g_tiling ? "tiling" : "shell");
+    draw_topbar("shell");
     draw_desktop_icons();       /* stay visible beside the window */
     draw_window(g_win_x, g_win_y, g_win_w, g_win_h,
                 "kitty - fish  (MASSANGO shell)", 1, 1);
-    if (g_tiling) {
-        int sx2 = g_win_x + g_win_w + 8;
-        int sw2 = g_design_w - 16 - sx2;
-        draw_window(sx2, 54, sw2, g_design_h - 120, "status", 0, 0);
-        char line[64];
-        int ly = 110;
-        const char *items[5] = {"AT-X Splitter", "SotoMi", "MASSANGO OS",
-                                "Win+F  free window",
-                                "Win+drag  move / right-drag  split"};
-        for (int i = 0; i < 5; i++) {
-            draw_text_clipped(sx2 + 20, ly, sw2 - 40, COL_DIM, items[i]);
-            ly += 34;
-        }
-        copy_bounded(line, sizeof(line), "workspace ");
-        line[10] = (char)('1' + g_workspace);
-        line[11] = 0;
-        draw_text_clipped(sx2 + 20, ly, sw2 - 40, COL_GOLD, line);
-    }
     draw_dock();
     mouse_show();
 }
@@ -3826,13 +3939,17 @@ static __attribute__((unused)) int restore_wallpaper_rect(int dx, int dy, int dw
 }
 static void redraw_topbar(void)
 {
+    if (g_fullscreen && g_shell_open)
+        return;                 /* no chrome in fullscreen */
     mouse_hide();
-    draw_topbar(!g_shell_open ? "desktop" : g_tiling ? "tiling" : "shell");
+    draw_topbar(!g_shell_open ? "desktop" : "shell");
     mouse_show();
 }
 
 static void redraw_dock(void)
 {
+    if (g_fullscreen && g_shell_open)
+        return;                 /* clock/volume must not repaint dock */
     mouse_hide();
     draw_dock();
     mouse_show();
@@ -3883,7 +4000,7 @@ static const char *const g_commands[] = {
     "find", "tree", "df", "free", "ps", "neofetch", "fastfetch", "man",
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
-    "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
+    "settings", "sync", "storage", "disks", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
     "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048", "paint", "monitor", "music", "blocks", "calendar", "calendar",
     NULL
 };
@@ -4427,8 +4544,9 @@ static u32 intel_ring_offset(u32 v)
 }
 
 /* Stage 2 dry-run encoders (pure, host-tested; nothing here is
- * submitted or written to MMIO until mass's real-hardware `gpu`
- * dump arrives). GGTT PTE encode is the inverse of the decode
+ * submitted or written to MMIO yet. mass's 2026-12-18 `gpu`
+ * photo opened stage 2: engines off, GGTT[0..1023] = firmware
+ * framebuffer, so submission goes in a free run past that). GGTT PTE encode is the inverse of the decode
  * above: present bit 0, rw bit 1, phys page in bits 51:12.
  * Unaligned phys is masked down to its page, never rounded up
  * into the next one. */
@@ -4511,6 +4629,13 @@ typedef struct {
     int prev;       /* previous entry was present */
     u64 first_phys;
     u64 last_phys;
+    int total;          /* entries fed */
+    int free_count;
+    int free_run_start; /* current free run */
+    int free_run_len;
+    int best_free_start; /* largest free run, -1 = none */
+    int best_free_len;
+    int cand_start;      /* first free run of >=16, -1 = none */
 } intel_ggtt_scan;
 
 static void intel_ggtt_scan_init(intel_ggtt_scan *sc)
@@ -4522,15 +4647,37 @@ static void intel_ggtt_scan_init(intel_ggtt_scan *sc)
     sc->prev = 0;
     sc->first_phys = 0;
     sc->last_phys = 0;
+    sc->total = 0;
+    sc->free_count = 0;
+    sc->free_run_start = -1;
+    sc->free_run_len = 0;
+    sc->best_free_start = -1;
+    sc->best_free_len = 0;
+    sc->cand_start = -1;
 }
 
 static void intel_ggtt_scan_feed(intel_ggtt_scan *sc, int idx,
                                  u32 lo, u32 hi)
 {
+    sc->total++;
     if (!intel_gtt_pte_present(lo)) {
         sc->prev = 0;
+        sc->free_count++;
+        if (!sc->free_run_len)
+            sc->free_run_start = idx;
+        sc->free_run_len++;
+        if (sc->free_run_len > sc->best_free_len) {
+            sc->best_free_len = sc->free_run_len;
+            sc->best_free_start = sc->free_run_start;
+        }
+        /* 16 entries = 64KB of GTT space: ring + batch +
+         * breadcrumb with room to spare for stage 2. */
+        if (sc->cand_start < 0 && sc->free_run_len >= 16)
+            sc->cand_start = sc->free_run_start;
         return;
     }
+    sc->free_run_len = 0;
+    sc->free_run_start = -1;
     if (!sc->prev)
         sc->runs++;
     sc->prev = 1;
@@ -4541,6 +4688,16 @@ static void intel_ggtt_scan_feed(intel_ggtt_scan *sc, int idx,
     }
     sc->last = idx;
     sc->last_phys = intel_gtt_pte_phys(lo, hi);
+}
+
+/* GGTT byte address of the stage-2 candidate slot, or ~0 when
+ * the scan found no free run big enough. Reporting only: no PTE
+ * is written until the first-submission step. */
+static u64 intel_ggtt_candidate_addr(const intel_ggtt_scan *sc)
+{
+    if (sc->cand_start < 0)
+        return ~0ull;
+    return (u64)sc->cand_start << 12;
 }
 
 static void gpu_line_hex64(char *line, const char *label, u64 v)
@@ -4581,14 +4738,13 @@ static int do_gpu_intel(void)
                     sappend(line, " ");
                     sappend(line, name);
                 }
-                print_line(line);
                 u32 cmd = pci_read32(bus, dev, fn, 4);
                 u32 sub = pci_read32(bus, dev, fn, 0x2c);
-                scopy(line, "gpu: subsystem ");
+                sappend(line, " sub ");
                 fmt_hex(line, LINE_LEN, (int)(sub & 0xffff), 4);
                 sappend(line, ":");
                 fmt_hex(line, LINE_LEN, (int)(sub >> 16), 4);
-                sappend(line, " cmd/status ");
+                sappend(line, " cmd ");
                 fmt_hex(line, LINE_LEN, (int)cmd, 8);
                 sappend(line, (cmd & 1) ? " io" : "");
                 sappend(line, (cmd & 2) ? " mem" : "");
@@ -4598,18 +4754,21 @@ static int do_gpu_intel(void)
                 int bar_high = 0;
                 for (int bar = 0; bar < 6; bar++) {
                     u32 v = pci_read32(bus, dev, fn, 0x10 + bar * 4);
-                    scopy(line, "gpu: BAR");
+                    if (!(bar & 1))
+                        scopy(line, "gpu:");
+                    sappend(line, " BAR");
                     fmt_num(line, LINE_LEN, bar);
                     sappend(line, " ");
                     fmt_hex(line, LINE_LEN, (int)v, 8);
                     sappend(line, " ");
-                    sappend(line, bar_high ? "(high dword)"
+                    sappend(line, bar_high ? "(high)"
                                            : pci_bar_kind(v));
                     if (bar == 0 && pci_bar_is_mem64(v))
                         sappend(line, " GTTMMADR");
                     if (bar == 2 && pci_bar_is_mem64(v))
-                        sappend(line, " GMADR aperture");
-                    print_line(line);
+                        sappend(line, " GMADR");
+                    if (bar & 1)
+                        print_line(line);
                     bar_high = !bar_high && pci_bar_is_mem64(v);
                 }
                 bar0 = pci_bar_mem_base(pci_read32(bus, dev, fn, 0x10),
@@ -4666,16 +4825,13 @@ static int do_gpu_intel(void)
                             (int)mmio[(eng[e].base + 0x38) / 4], 8);
                     sappend(line, " ctl ");
                     fmt_hex(line, LINE_LEN, (int)ctl, 8);
-                    print_line(line);
-                    scopy(line, "gpu: ");
-                    sappend(line, eng[e].n);
                     sappend(line, intel_ring_ctl_enabled(ctl)
-                                      ? " ring on " : " ring off");
+                                      ? " on " : " off ");
                     fmt_num(line, LINE_LEN, intel_ring_ctl_size_kb(ctl));
-                    sappend(line, "KB head_off ");
+                    sappend(line, "KB off h");
                     fmt_hex(line, LINE_LEN,
                             (int)intel_ring_offset(head), 6);
-                    sappend(line, " tail_off ");
+                    sappend(line, "/t");
                     fmt_hex(line, LINE_LEN,
                             (int)intel_ring_offset(tail), 6);
                     print_line(line);
@@ -4684,43 +4840,49 @@ static int do_gpu_intel(void)
                 fmt_hex(line, LINE_LEN, (int)mmio[0x941c / 4], 8);
                 sappend(line, " (reset status, read-only)");
                 print_line(line);
-                /* First GGTT PTEs via the +8MB window: shows what
-                 * firmware mapped (usually the GOP framebuffer). */
-                for (int i = 0; i < 4; i++) {
-                    u32 lo = mmio[(0x800000 + i * 8) / 4];
-                    u32 hi = mmio[(0x800000 + i * 8 + 4) / 4];
-                    scopy(line, "gpu: GGTT PTE[");
-                    fmt_num(line, LINE_LEN, i);
-                    sappend(line, "] ");
-                    fmt_hex(line, LINE_LEN, (int)hi, 8);
+                /* First/last of the first GGTT PTEs via the +8MB
+                 * window: what firmware mapped (GOP framebuffer).
+                 * One line: long output scrolls off screen. */
+                {
+                    u32 lo0 = mmio[0x800000 / 4];
+                    u32 hi0 = mmio[(0x800000 + 4) / 4];
+                    u32 lo3 = mmio[(0x800000 + 3 * 8) / 4];
+                    u32 hi3 = mmio[(0x800000 + 3 * 8 + 4) / 4];
+                    scopy(line, "gpu: GGTT PTE0 ");
+                    fmt_hex(line, LINE_LEN, (int)hi0, 8);
                     sappend(line, "_");
-                    fmt_hex(line, LINE_LEN, (int)lo, 8);
-                    sappend(line, intel_gtt_pte_present(lo)
-                                      ? " present" : " empty");
-                    if (intel_gtt_pte_present(lo)) {
-                        sappend(line, intel_gtt_pte_rw(lo)
+                    fmt_hex(line, LINE_LEN, (int)lo0, 8);
+                    if (intel_gtt_pte_present(lo0)) {
+                        sappend(line, intel_gtt_pte_rw(lo0)
                                           ? " rw phys " : " ro phys ");
                         fmt_hex(line, LINE_LEN,
-                                (int)(intel_gtt_pte_phys(lo, hi) >> 32), 8);
-                        sappend(line, "_");
-                        fmt_hex(line, LINE_LEN,
-                                (int)intel_gtt_pte_phys(lo, hi), 8);
+                                (int)intel_gtt_pte_phys(lo0, hi0), 8);
+                        if (intel_gtt_pte_present(lo3)) {
+                            sappend(line, "..PTE3 phys ");
+                            fmt_hex(line, LINE_LEN,
+                                    (int)intel_gtt_pte_phys(lo3, hi3), 8);
+                        }
+                    } else {
+                        sappend(line, " empty");
                     }
                     print_line(line);
                 }
-                /* Scan the first 1024 GGTT entries (4MB of GTT
-                 * address space) read-only: stage 2's allocator
-                 * needs to know which slots firmware already owns
-                 * before it ever writes a PTE of its own. */
+                /* Scan the first 65536 GGTT entries (256MB of GTT
+                 * address space, 512KB of the +8MB PTE window)
+                 * read-only. Real hardware (2026-12-18 photo):
+                 * entries 0..1023 present ro = firmware GOP
+                 * framebuffer in stolen memory, engines never
+                 * started. Stage 2 must place ring/batch in a
+                 * free run past those, never touch firmware PTEs. */
+                intel_ggtt_scan sc;
                 {
-                    intel_ggtt_scan sc;
                     intel_ggtt_scan_init(&sc);
-                    for (int i = 0; i < 1024; i++) {
+                    for (int i = 0; i < 65536; i++) {
                         u32 lo = mmio[(0x800000 + i * 8) / 4];
                         u32 hi = mmio[(0x800000 + i * 8 + 4) / 4];
                         intel_ggtt_scan_feed(&sc, i, lo, hi);
                     }
-                    scopy(line, "gpu: GGTT[0..1023] present ");
+                    scopy(line, "gpu: GGTT[0..65535] present ");
                     fmt_num(line, LINE_LEN, sc.present);
                     sappend(line, " runs ");
                     fmt_num(line, LINE_LEN, sc.runs);
@@ -4739,29 +4901,48 @@ static int do_gpu_intel(void)
                         fmt_hex(line, LINE_LEN, (int)sc.last_phys, 8);
                         print_line(line);
                     }
+                    scopy(line, "gpu: GGTT free ");
+                    fmt_num(line, LINE_LEN, sc.free_count);
+                    sappend(line, " largest @");
+                    fmt_num(line, LINE_LEN, sc.best_free_start);
+                    sappend(line, " len ");
+                    fmt_num(line, LINE_LEN, sc.best_free_len);
+                    sappend(line, " cand16 @");
+                    fmt_num(line, LINE_LEN, sc.cand_start);
+                    if (sc.cand_start >= 0) {
+                        sappend(line, " addr ");
+                        fmt_hex(line, LINE_LEN,
+                                (int)intel_ggtt_candidate_addr(&sc), 8);
+                    }
+                    print_line(line);
                 }
                 /* Stage 2 dry-run: build the first submission
                  * batch (store magic to a scratch GGTT page) in
                  * memory only and show its encoding. Nothing is
-                 * written to MMIO/GTT or submitted; the scratch
-                 * address is a placeholder until the GGTT scan
-                 * above says which slots firmware owns. */
+                 * written to MMIO/GTT or submitted. The scratch
+                 * address is the scan's candidate slot + 8 pages
+                 * (past the future ring), or a placeholder when
+                 * no free run was found. */
                 {
+                    u64 cand = intel_ggtt_candidate_addr(&sc);
+                    u64 scratch = cand == ~0ull ? 0x100000ull
+                                                : cand + 0x8000ull;
                     u32 batch[8];
                     int n = intel_batch_build_store_magic(
-                        batch, 8, 0x100000ull, 0x4d415353u);
+                        batch, 8, scratch, 0x4d415353u);
                     scopy(line, "gpu: stage2 dry-run batch ");
                     fmt_num(line, LINE_LEN, n);
                     sappend(line, " dwords store_hdr ");
                     fmt_hex(line, LINE_LEN, (int)batch[0], 8);
                     sappend(line, " end ");
                     fmt_hex(line, LINE_LEN, (int)batch[4], 8);
+                    sappend(line, " scratch ");
+                    fmt_hex(line, LINE_LEN, (int)scratch, 8);
                     sappend(line, " pte_example ");
                     fmt_hex(line, LINE_LEN,
                             (int)intel_gtt_pte_encode(0x9f123456ull, 1),
                             8);
-                    print_line(line);
-                    scopy(line, "gpu: dry-run ring64k tail 0->");
+                    sappend(line, " ring64k tail 0->");
                     fmt_num(line, LINE_LEN,
                             (int)intel_ring_advance(0, (u32)n * 4,
                                                     65536));
@@ -4771,7 +4952,7 @@ static int do_gpu_intel(void)
                     sappend(line, "B, not submitted");
                     print_line(line);
                 }
-                print_line("note: Vulkan stage1 probe (read-only); stage2 = GTT + ring submission");
+                print_line("note: Vulkan stage2 prep (read-only); next = first ring submission at cand16");
                 return 1;
             }
     return 0;
@@ -5191,6 +5372,33 @@ static u16 ip_checksum(const u8 *data, int len)
     return (u16)~sum;
 }
 
+/* Validate a received Ethernet/IPv4 frame for `protocol` and return
+ * the IP payload length (total length minus header), or -1. The
+ * header fields are attacker-controlled on a LAN, so nothing may be
+ * read past the received frame: IHL must be a real header, the IP
+ * total length must fit inside the frame (Ethernet padding may make
+ * the frame longer, never shorter), and fragments are dropped since
+ * there is no reassembly. Callers must still bound their own
+ * transport header/payload inside the returned length. */
+static int ipv4_frame_payload(const u8 *fr, int n, u8 protocol,
+                              int *ihl_out)
+{
+    if (n < 14 + 20 || fr[12] != 0x08 || fr[13] != 0x00)
+        return -1;
+    const u8 *ip = fr + 14;
+    if ((ip[0] >> 4) != 4 || ip[9] != protocol)
+        return -1;
+    int ihl = (ip[0] & 0x0f) * 4;
+    int ip_total = (ip[2] << 8) | ip[3];
+    if (ihl < 20 || ip_total < ihl || ip_total > n - 14)
+        return -1;
+    if ((ip[6] & 0x3f) || ip[7])       /* MF flag or fragment offset */
+        return -1;
+    if (ihl_out)
+        *ihl_out = ihl;
+    return ip_total - ihl;
+}
+
 static u8 g_arp_cache_ip[8][4];
 static u8 g_arp_cache_mac[8][6];
 static int g_arp_cache_count;
@@ -5255,6 +5463,8 @@ static int arp_resolve(const u8 target[4], u8 mac_out[6])
 
 static int ip_send(const u8 dst_ip[4], u8 protocol, const u8 *payload, int len)
 {
+    if (len < 0 || 20 + len > 1600)
+        return 0;
     u8 next_hop[4];
     int have_mask = g_netmask[0] || g_netmask[1] || g_netmask[2] ||
                     g_netmask[3];
@@ -5310,6 +5520,8 @@ static int udp_send(const u8 dst_ip[4], u16 src_port, u16 dst_port,
 {
     static u8 packet[1600];
     int total = 8 + len;
+    if (len < 0 || total > (int)sizeof(packet))
+        return 0;
     packet[0] = (u8)(src_port >> 8); packet[1] = (u8)src_port;
     packet[2] = (u8)(dst_port >> 8); packet[3] = (u8)dst_port;
     packet[4] = (u8)(total >> 8); packet[5] = (u8)total;
@@ -5319,27 +5531,41 @@ static int udp_send(const u8 dst_ip[4], u16 src_port, u16 dst_port,
     return ip_send(dst_ip, 17, packet, total);
 }
 
-/* Wait for a UDP packet to our port. Returns payload length or -1. */
-static int udp_recv(u16 our_port, u8 *out, int cap, u8 src_ip[4], int timeout_ms)
+/* Wait for a UDP packet to our port. When src_port_want is nonzero
+ * (and src_ip_want non-NULL) the sender must match, so another host
+ * cannot race a forged DNS/DHCP reply into the fixed client port.
+ * Returns payload length (truncated to cap) or -1 on timeout. */
+static int udp_recv(u16 our_port, u16 src_port_want,
+                    const u8 src_ip_want[4],
+                    u8 *out, int cap, u8 src_ip[4], int timeout_ms)
 {
     static u8 buf[1600];
     for (int waited = 0; waited < timeout_ms; waited += 10) {
         int n = eth_recv(buf, sizeof(buf), 10);
-        if (n < 14 + 20 + 8)
-            continue;
-        if (buf[12] != 0x08 || buf[13] != 0x00)
+        int ihl = 0;
+        int ip_payload = ipv4_frame_payload(buf, n, 17, &ihl);
+        if (ip_payload < 8)
             continue;
         const u8 *ip = buf + 14;
-        if ((ip[0] >> 4) != 4 || ip[9] != 17)
-            continue;
-        int ihl = (ip[0] & 0x0f) * 4;
         const u8 *udp = ip + ihl;
+        int src_port = (udp[0] << 8) | udp[1];
         int dst_port = (udp[2] << 8) | udp[3];
         if (dst_port != our_port)
             continue;
+        if (src_port_want && src_port != src_port_want)
+            continue;
+        if (src_ip_want) {
+            int same = 1;
+            for (int i = 0; i < 4; i++)
+                if (ip[12 + i] != src_ip_want[i])
+                    same = 0;
+            if (!same)
+                continue;
+        }
         int udp_len = (udp[4] << 8) | udp[5];
+        if (udp_len < 8 || udp_len > ip_payload)
+            continue;
         int payload = udp_len - 8;
-        if (payload < 0) payload = 0;
         if (payload > cap) payload = cap;
         for (int i = 0; i < payload; i++)
             out[i] = udp[8 + i];
@@ -5414,7 +5640,8 @@ static void do_dhcp(void)
         int n = -1;
         u8 src[4];
         for (int tries = 0; tries < 10 && n < 0; tries++) {
-            int got = udp_recv(68, reply, sizeof(reply), src, 500);
+            int got = udp_recv(68, 67, NULL, reply, sizeof(reply),
+                               src, 500);
             if (got < 240 || reply[0] != 2)
                 continue;
             if (reply[4] != 0x4d || reply[5] != 0x41 ||
@@ -5787,13 +6014,18 @@ static void do_ping(const char *arg)
     static u8 buf[1600];
     for (int tries = 0; tries < 30; tries++) {
         int n = eth_recv(buf, sizeof(buf), 100);
-        if (n < 14 + 20 + 8) continue;
-        if (buf[12] != 0x08 || buf[13] != 0x00) continue;
+        int ihl = 0;
+        if (ipv4_frame_payload(buf, n, 1, &ihl) < 8)
+            continue;
         const u8 *ip = buf + 14;
-        if (ip[9] != 1) continue;
-        int ihl = (ip[0] & 0x0f) * 4;
         const u8 *reply = ip + ihl;
-        if (reply[0] == 0 && reply[4] == 0x4d && reply[5] == 0x53) {
+        int from_target = 1;
+        for (int i = 0; i < 4; i++)
+            if (ip[12 + i] != target[i])
+                from_target = 0;
+        if (from_target && reply[0] == 0 && reply[1] == 0 &&
+            reply[4] == 0x4d && reply[5] == 0x53 &&
+            reply[6] == 0 && reply[7] == 1) {
             scopy(line, "reply from ");
             fmt_ip(line, LINE_LEN, ip + 12);
             sappend(line, ": icmp_seq=1");
@@ -5815,12 +6047,17 @@ static int dns_query(const u8 server[4], const char *name, u8 ip_out[4],
     query[o++] = 0; query[o++] = 0;
     query[o++] = 0; query[o++] = 0;
     query[o++] = 0; query[o++] = 0;
+    if (!*name)
+        return 0;
     const char *p = name;
     while (*p) {
         const char *dot = p;
         while (*dot && *dot != '.') dot++;
         int len = (int)(dot - p);
         if (len == 0 || len > 63)
+            return 0;
+        /* label + root zero + QTYPE/QCLASS must fit the query */
+        if (o + 1 + len + 1 + 4 > (int)sizeof(query))
             return 0;
         query[o++] = (u8)len;
         for (int i = 0; i < len; i++) query[o++] = (u8)p[i];
@@ -5832,7 +6069,8 @@ static int dns_query(const u8 server[4], const char *name, u8 ip_out[4],
     if (!udp_send(server, 53053, 53, query, o))
         return 0;
     static u8 reply[1024];
-    int n = udp_recv(53053, reply, sizeof(reply), NULL, timeout_ms);
+    int n = udp_recv(53053, 53, server, reply, sizeof(reply), NULL,
+                     timeout_ms);
     if (n < 12)
         return 0;
     if (reply[0] != 0x4d || reply[1] != 0x53)
@@ -5983,29 +6221,37 @@ static int tcp_send_segment(const u8 dst_ip[4], u16 src_port, u16 dst_port,
     return ip_send(dst_ip, 6, segment, total);
 }
 
-/* Receive one TCP segment for our port. Returns payload length or -1. */
-static int tcp_recv_segment(u16 our_port, u8 *out, int cap,
+/* Receive one TCP segment from the connected peer for our port.
+ * Segments from any other address/port are ignored, so a third host
+ * cannot inject data or a forged RST into the stream. Returns
+ * payload length (truncated to cap) or -1 on timeout. */
+static int tcp_recv_segment(const u8 peer_ip[4], u16 peer_port,
+                            u16 our_port, u8 *out, int cap,
                             u32 *seq_out, u8 *flags_out, int timeout_ms)
 {
     static u8 buf[1600];
     for (int waited = 0; waited < timeout_ms; waited += 10) {
         int n = eth_recv(buf, sizeof(buf), 10);
-        if (n < 14 + 20 + 20)
-            continue;
-        if (buf[12] != 0x08 || buf[13] != 0x00)
+        int ihl = 0;
+        int ip_payload = ipv4_frame_payload(buf, n, 6, &ihl);
+        if (ip_payload < 20)
             continue;
         const u8 *ip = buf + 14;
-        if ((ip[0] >> 4) != 4 || ip[9] != 6)
+        int from_peer = 1;
+        for (int i = 0; i < 4; i++)
+            if (ip[12 + i] != peer_ip[i])
+                from_peer = 0;
+        if (!from_peer)
             continue;
-        int ihl = (ip[0] & 0x0f) * 4;
-        int ip_total = (ip[2] << 8) | ip[3];
         const u8 *tcp = ip + ihl;
+        int src_port = (tcp[0] << 8) | tcp[1];
         int dst_port = (tcp[2] << 8) | tcp[3];
-        if (dst_port != our_port)
+        if (src_port != peer_port || dst_port != our_port)
             continue;
         int tcp_hlen = (tcp[12] >> 4) * 4;
-        int payload = ip_total - ihl - tcp_hlen;
-        if (payload < 0) payload = 0;
+        if (tcp_hlen < 20 || tcp_hlen > ip_payload)
+            continue;
+        int payload = ip_payload - tcp_hlen;
         if (seq_out)
             *seq_out = ((u32)tcp[4] << 24) | ((u32)tcp[5] << 16) |
                        ((u32)tcp[6] << 8) | tcp[7];
@@ -6327,7 +6573,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.60)\r\n"
+                   "MASSANGO-Browser/1.15.63)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -6389,7 +6635,8 @@ static int http_request(const u8 dst_ip[4], u16 dst_port,
             print_line("browser: connect send failed");
             return -1;
         }
-        int n = tcp_recv_segment(src_port, payload, sizeof(payload),
+        int n = tcp_recv_segment(dst_ip, dst_port, src_port, payload,
+                                 sizeof(payload),
                                  &peer_seq, &flags, 1000);
         if (n >= 0 && (flags & 0x12) == 0x12)
             got_synack = 1;
@@ -6417,7 +6664,8 @@ static int http_request(const u8 dst_ip[4], u16 dst_port,
     int total = 0;
     int resent = 0;
     for (int idle = 0; idle < 8;) {
-        int n = tcp_recv_segment(src_port, payload, sizeof(payload),
+        int n = tcp_recv_segment(dst_ip, dst_port, src_port, payload,
+                                 sizeof(payload),
                                  &peer_seq, &flags, 1000);
         if (n < 0) {
             idle++;
@@ -6973,7 +7221,8 @@ static int tcp_connect(tcp_conn *c, const u8 dst_ip[4], u16 dst_port)
             !tcp_send_segment(dst_ip, c->src_port, dst_port, c->seq, 0,
                               0x02, NULL, 0))
             return 0;
-        int n = tcp_recv_segment(c->src_port, payload, sizeof(payload),
+        int n = tcp_recv_segment(dst_ip, dst_port, c->src_port, payload,
+                                 sizeof(payload),
                                  &peer_seq, &flags, 1000);
         if (n >= 0 && (flags & 0x12) == 0x12) {
             c->seq += 1;
@@ -7021,8 +7270,8 @@ static int tcp_read(tcp_conn *c, u8 *out, int len)
             break;
         u32 peer_seq = 0;
         u8 flags = 0;
-        int n = tcp_recv_segment(c->src_port, c->rx, sizeof(c->rx),
-                                 &peer_seq, &flags, 3000);
+        int n = tcp_recv_segment(c->ip, c->dst_port, c->src_port, c->rx,
+                                 sizeof(c->rx), &peer_seq, &flags, 3000);
         if (n < 0) {
             stalls++;
             continue;
@@ -23035,7 +23284,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.60"
+#define MASSANGO_VERSION "1.15.63"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -28216,6 +28465,7 @@ static void execute(const char *cmdline)
         print_line("net:   lspci ip [set <ip>[/24] [gw] [dns]|dhcp|static] dhcp ping dns wifi");
         print_line("       browser chrome mouse");
         print_line("misc:  neofetch pacman df free ps dmesg man which sudo date history reboot poweroff");
+        print_line("disk:  storage disks (BlockIO devices/partitions, read-only)");
         print_line("apps:  terminal explorer launcher settings lock battery theme calc uptime sync version");
         print_line("games: snake  (arrows/WASD/hjkl, P pause, R restart, Esc quit)");
         print_line("games: mines  (Minesweeper; Enter open/chord, F flag, R restart)");
@@ -28255,7 +28505,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.60 x86_64 uefi");
+        print_line("MASSANGO 1.15.63 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28335,12 +28585,24 @@ static void execute(const char *cmdline)
             } else {
                 parent = fs_resolve_parent(dst, name, sizeof(name));
             }
-            if (parent < 0 || !g_nodes[parent].is_dir ||
-                fs_find_child(parent, name, slen(name)) >= 0 ||
-                (!is_cp && fs_is_within(parent, node))) {
-                /* Moving a directory into itself or a descendant
-                 * would cycle the parent chain (find/tree hang,
-                 * and the cycle persists in FS.DAT). */
+            int into_own = 0;
+            if (!is_cp) {
+                /* Moving a node into itself or a descendant would
+                 * cycle the parent chain (hangs find/tree, persists
+                 * in FS.DAT). Walk dst parent up to the root. */
+                int p = parent, steps = 0;
+                while (p >= 0 && steps <= g_node_count) {
+                    if (p == node) { into_own = 1; break; }
+                    if (p == 0) break;
+                    p = g_nodes[p].parent;
+                    steps++;
+                }
+            }
+            if (into_own) {
+                print_error(cmd, dst,
+                            "Cannot move into own subtree");
+            } else if (parent < 0 || !g_nodes[parent].is_dir ||
+                fs_find_child(parent, name, slen(name)) >= 0) {
                 print_error(cmd, dst, "Cannot create destination");
             } else if (is_cp) {
                 fs_add(parent, name, 0, g_nodes[node].content);
@@ -28643,6 +28905,8 @@ static void execute(const char *cmdline)
             run_settings();
     } else if (seq(cmd, "storage")) {
         do_storage();
+    } else if (seq(cmd, "disks")) {
+        do_disks();
     } else if (seq(cmd, "sync")) {
         if (fs_save_if_changed())
             print_line("sync: saved to FS.DAT (storage shows the path)");
@@ -28734,7 +28998,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.60 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.63 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -29405,6 +29669,9 @@ static void mouse_click(int dx, int dy)
         }
         return;
     }
+    /* Fullscreen: no top bar / taskbar / desktop icons to click;
+     * only the window caption buttons below stay live. */
+    if (!(g_fullscreen && g_shell_open)) {
     /* Workspace buttons in the top bar. */
     if (dy >= 8 && dy < 30) {
         for (int i = 0; i < 5; i++) {
@@ -29480,6 +29747,7 @@ static void mouse_click(int dx, int dy)
         }
     }
 
+    } /* end non-fullscreen chrome clicks */
     /* Terminal caption buttons. */
     if (g_shell_open && !g_editor_open) {
         int ctl = window_control_at(g_win_x, g_win_y, g_win_w, dx, dy);
@@ -29494,6 +29762,7 @@ static void mouse_click(int dx, int dy)
             return;
         }
         if (ctl == 1) {                         /* maximize toggle */
+            g_fullscreen = 0;
             if (g_win_max) {
                 g_win_max = 0;
                 if (g_free_valid) {
@@ -29757,7 +30026,7 @@ extern int g_ps2_super_used;
 static int g_drag_mode;          /* 1 move, 2 resize */
 static int g_drag_off_x, g_drag_off_y;
 static int g_drag_start_x, g_drag_start_y;
-static int g_drag_start_w, g_drag_start_h, g_drag_start_split;
+static int g_drag_start_w, g_drag_start_h;
 static u64 g_last_drag_draw;
 static int g_drag_dirty;
 static int drag_redraw_due(void)
@@ -29840,7 +30109,7 @@ static void input_reset_buttons(void)
 static int shell_drag_press(int super, int dx, int dy, int app_open)
 {
     if (!g_shell_open || g_editor_open || app_open || g_popup ||
-        g_lock_open)
+        g_lock_open || g_fullscreen)
         return 0;
     if (dx < g_win_x || dx >= g_win_x + g_win_w ||
         dy < g_win_y || dy >= g_win_y + g_win_h)
@@ -30082,29 +30351,20 @@ static void mouse_poll(void)
             g_press_right_tsc = now;
             g_press_right_context = input_context();
             if (g_ps2_super && !g_editor_open && g_shell_open &&
-                !app_open && !g_popup && !g_lock_open) {
+                !app_open && !g_popup && !g_lock_open && !g_fullscreen) {
                 g_drag_mode = 2;
                 g_ps2_super_used = 1;
                 g_drag_start_x = dx;
                 g_drag_start_y = dy;
                 g_drag_start_w = g_win_w;
                 g_drag_start_h = g_win_h;
-                g_drag_start_split = g_split_permille;
                 g_last_drag_draw = 0;
             }
         }
         if (g_drag_mode == 2 && right) {
             int changed = 0;
-            if (g_tiling) {
-                int split = g_drag_start_split +
-                            (dx - g_drag_start_x) * 1000 / (g_design_w - 32);
-                if (split < 340) split = 340;
-                if (split > 780) split = 780;
-                if (split != g_split_permille) {
-                    g_split_permille = split;
-                    changed = 1;
-                }
-            } else {
+            {
+                g_tiling = 0;   /* resizing leaves legacy tiling */
                 int nw = g_drag_start_w + (dx - g_drag_start_x);
                 int nh = g_drag_start_h + (dy - g_drag_start_y);
                 if (nw < 420) nw = 420;
@@ -31071,23 +31331,26 @@ static void handle_super_shortcut(u16 ch)
     } else if (ch == 'b') {
         execute("browser");
     } else if (ch == 'f') {
-        /* Tiling toggle. Remember the free geometry so toggling back
-         * restores the window where it was instead of teleporting. */
+        /* Win+F = fullscreen toggle (mass request 2026-12-18;
+         * was tiling toggle with a right-side status pane, both
+         * removed). Remember the free geometry so toggling back
+         * restores the window where it was. */
         if (g_shell_ws >= 0 && g_shell_ws != g_workspace)
             switch_workspace(g_shell_ws);
         g_shell_ws = g_workspace;
         g_shell_open = 1;
         g_dock_active = 2;
-        if (!g_tiling) {
-            if (!g_win_max) {
+        if (!g_fullscreen) {
+            if (!g_win_max && !g_tiling) {
                 g_free_x = g_win_x; g_free_y = g_win_y;
                 g_free_w = g_win_w; g_free_h = g_win_h;
                 g_free_valid = 1;
             }
             g_win_max = 0;
-            g_tiling = 1;
-        } else {
             g_tiling = 0;
+            g_fullscreen = 1;
+        } else {
+            g_fullscreen = 0;
             if (g_free_valid) {
                 g_win_x = g_free_x; g_win_y = g_free_y;
                 g_win_w = g_free_w; g_win_h = g_free_h;
@@ -31097,8 +31360,8 @@ static void handle_super_shortcut(u16 ch)
             clamp_shell_geometry();
         }
         draw_shell_static();
-        print_line(g_tiling ? "tiling: on (Win+drag moves window, Win+right-drag split)"
-                            : "free window: Win+drag moves, Win+right-drag resize");
+        print_line(g_fullscreen ? "fullscreen: on (Win+F to exit, PgUp/PgDn scroll)"
+                                : "fullscreen: off");
         render_shell_content(g_input);
     } else if (ch == 'i') {
         execute("settings");
@@ -31118,6 +31381,9 @@ static void handle_super_shortcut(u16 ch)
  * queued and run after the app has closed and redrawn. */
 static int app_super_key(u16 ch, u16 own1, u16 own2)
 {
+    if (ch == 'f')
+        return 0;   /* Win+F: stay in app; per-app fullscreen queued,
+                       never close the app into shell fullscreen */
     if (ch >= '1' && ch <= '5') {
         if (ch - '1' == g_workspace)
             return 0;                   /* already here: stay */
@@ -32879,7 +33145,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.60 - Powered by MASSANGO - built from scratch");
+                            "v1.15.63 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34715,7 +34981,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.60  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.63  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
@@ -34820,6 +35086,13 @@ static void shell_loop(void)
             submit_current_input();
         } else if (ch == 9) {   /* Tab completion */
             complete_input();
+        } else if (key.scan_code == 9 || key.scan_code == 10) {
+            /* PgUp/PgDn: scrollback page (long output like `gpu`
+             * no longer scrolls away unreachable; wheel also works) */
+            g_scroll_up = shell_scroll_page(
+                g_scroll_up, key.scan_code == 9 ? 1 : -1,
+                shell_rows(), shell_wrapped_rows(shell_cols()));
+            if (g_graphics) render_shell_content(g_input);
         } else if (key.scan_code == 1 || key.scan_code == 2) {
             if (g_history_count > 0) {
                 if (key.scan_code == 1) {       /* Up */

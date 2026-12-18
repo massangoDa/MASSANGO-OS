@@ -110,6 +110,27 @@ int main(void)
     check_int("commands exceed old cand[32]", cmds > 32, 1);
     check_int("commands fit cand[128]", cmds <= 128, 1);
 
+    /* Win+F fullscreen rect covers the whole design area. */
+    int fx, fy, fw, fh;
+    fullscreen_rect(1280, 720, &fx, &fy, &fw, &fh);
+    check_int("fullscreen x", fx, 0);
+    check_int("fullscreen y", fy, 0);
+    check_int("fullscreen w", fw, 1280);
+    check_int("fullscreen h", fh, 720);
+    fullscreen_rect(853, 480, &fx, &fy, &fw, &fh);
+    check_int("fullscreen 150% w", fw, 853);
+    check_int("fullscreen 150% h", fh, 480);
+
+    /* PgUp/PgDn scrollback paging with one line of overlap. */
+    check_int("pgup from bottom", shell_scroll_page(0, 1, 20, 100), 19);
+    check_int("pgup again", shell_scroll_page(19, 1, 20, 100), 38);
+    check_int("pgup clamps at top", shell_scroll_page(79, 1, 20, 100), 80);
+    check_int("pgdn back", shell_scroll_page(38, -1, 20, 100), 19);
+    check_int("pgdn clamps at bottom", shell_scroll_page(5, -1, 20, 100), 0);
+    check_int("no scroll when fits", shell_scroll_page(0, 1, 20, 20), 0);
+    check_int("no scroll when short", shell_scroll_page(0, 1, 20, 3), 0);
+    check_int("single row page", shell_scroll_page(0, 1, 1, 10), 1);
+
     printf(fails ? "SHELL TEST FAIL (%d)\n" : "SHELL TEST PASS\n", fails);
     return fails ? 1 : 0;
 }

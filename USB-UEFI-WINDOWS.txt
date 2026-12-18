@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.60 - UEFI USB boot image
+MASSANGO OS v1.15.63 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -24,7 +24,7 @@ What you should see:
 - Then a desktop. Click Explorer / Terminal / Browser / Settings icons,
   or use Win+Q (shell), Win+E (explorer), Win (launcher), Win+L (lock).
 - Right-click the desktop for a context menu. Click the tray for quick
-  settings, the clock for a calendar. Win+F toggles tiling;
+  settings, the clock for a calendar. Win+F toggles fullscreen;
   Win+right-drag resizes. Explorer: / searches, r renames, v toggles
   grid/list, right-click opens a context menu.
 
@@ -39,7 +39,7 @@ the hiragana mark plus pending romaji. Kana/Henkan = JA, Muhenkan
 = EN. Works in shell, notepad/nano, browser address/search/forms,
 launcher search, Explorer filter/rename. "kbd" shows layout/input,
 "kbd us" / "kbd jis" / "kbd ja" / "kbd en" switches.
-Win: launcher. Win+Q: shell. Win+E: explorer. Win+I: settings. Win+L: lock. Win+F: tiling.
+Win: launcher. Win+Q: shell. Win+E: explorer. Win+I: settings. Win+L: lock. Win+F: fullscreen. PgUp/PgDn: shell scrollback.
 Network: lspci / wifi / ip / dhcp / ping / dns / browser example.com
 Audio: audio / audio vol 0..100 / beep [freq] [ms]
 Files and settings auto-save to FS.DAT on this USB stick
@@ -710,4 +710,62 @@ v1.15.60 notes:
 - Still unverified on hardware: FS.DAT persistence (`storage`,
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.61 notes:
+- Real-hardware `gpu` photo received: engines never started by
+  firmware, GGTT[0..1023] present ro = firmware GOP framebuffer
+  (stolen ba800000..). Stage 2 is open. `gpu` now scans
+  GGTT[0..65535] read-only and reports free slots: free count,
+  largest free run, and cand16 = first free run of >=16 entries
+  (64KB GTT space for ring+batch+breadcrumb) with its GGTT
+  address; the dry-run batch now targets cand16+8 pages.
+  Still no MMIO/GTT writes; first submission is the next step.
+- `gpu` output compacted (~29 -> ~18 lines: BARs/engines/PTE
+  summary merged) so the top no longer scrolls off screen.
+  tools/gpu_test.c now 105 checks.
+- Please test: run `gpu`, photo of the whole output (esp.
+  GGTT free / cand16 lines = first-submission placement).
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio. Known open: Win+F fullscreen redefinition
+  and battery diagnostics are queued next.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.63 notes:
+- Win+F is now a fullscreen toggle for the shell (mass request
+  2026-12-18): the window covers the whole screen with no top
+  bar, dock, or right-side status pane (status pane removed;
+  legacy tiling is full-width). Win+F again restores the previous
+  window geometry. Drag/resize and dock/top-bar clicks are
+  disabled while fullscreen; caption buttons stay live.
+- PgUp/PgDn page through shell scrollback (one line overlap),
+  so long output like `gpu` can be read back; wheel scroll
+  already worked. tools/shell_test.c now 36 checks.
+- Win+F inside Explorer/Settings/Browser/Launcher no longer
+  closes the app; per-app fullscreen is queued next.
+- Please test: Win+F fullscreen on/off, `gpu` then PgUp to read
+  the top, and photo the GGTT free / cand16 lines.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio. Known open: per-app Win+F fullscreen and
+  battery diagnostics are queued next.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.62 notes:
+- Merged dev-muse 0a10890 (FS patrol): `mv` of a directory into
+  itself or a descendant is now rejected (it used to cycle the
+  parent chain, hang find/tree, and persist the cycle in FS.DAT).
+- FS.DAT loading hardened: node data must lie inside the
+  checksummed payload, a header truncated before the
+  len/checksum slots is rejected without over-reading, and
+  parent chains must terminate at the root (cyclic images saved
+  before the mv fix no longer load). tools/storage_test.c now
+  30 checks (incl. full-GUID SFS/BlockIO matching in the mock).
+- Please test: run `gpu`, photo of the whole output (esp.
+  GGTT free / cand16 lines = first-submission placement).
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio. Known open: Win+F fullscreen redefinition
+  and battery diagnostics are queued next.
 - Update: run `update` in MASSANGO OS (no reboot, no reflash).
