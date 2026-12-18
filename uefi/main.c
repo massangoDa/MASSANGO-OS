@@ -1814,6 +1814,20 @@ static void draw_app_icon(int cx, int cy, int s, int kind)
             rounded_rect(cx - s + (i % 2) * s + 1,
                          cy - s + (i / 2) * s + 1,
                          s - 2, s - 2, 3, tc[i]);
+    } else if (kind == 21) {            /* monitor: pulse line */
+        rounded_rect(cx - s, cy - s, s * 2, s * 2, 4, 0x0d141f);
+        static const int pxp[6] = {-10, -4, -1, 2, 5, 10};
+        static const int pyp[6] = {0, 0, -7, 7, 0, 0};
+        for (int i = 0; i < 5; i++) {
+            int x0 = cx + pxp[i] * s / 12, y0 = cy + pyp[i] * s / 12;
+            int x1 = cx + pxp[i + 1] * s / 12;
+            int y1 = cy + pyp[i + 1] * s / 12;
+            int steps = x1 - x0;
+            if (steps < 1) steps = 1;
+            for (int t = 0; t <= steps; t++)
+                circle_aa(x0 + t, y0 + (y1 - y0) * t / steps, 2,
+                          0x46c26a, 255);
+        }
     } else {                            /* settings gear */
         for (int i = 0; i < 8; i++) {
             static const int dx8[8] = {0, 7, 10, 7, 0, -7, -10, -7};
@@ -3787,7 +3801,7 @@ static const char *const g_commands[] = {
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
     "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
-    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048",
+    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048", "paint", "monitor",
     NULL
 };
 
@@ -5733,7 +5747,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.51)\r\n"
+                   "MASSANGO-Browser/1.15.52)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22440,7 +22454,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.51"
+#define MASSANGO_VERSION "1.15.52"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -25654,6 +25668,354 @@ static void run_paint(void)
     redraw_shell_full();
 }
 
+/* --- Monitor: live system status ------------------------------------
+ * Rotation (g) OS core + (a) GUI apps: real memory figures from the
+ * UEFI memory map (the old `free` printed fixed made-up numbers),
+ * uptime, display, battery, network, storage and audio in one
+ * window, refreshed once a second with a memory-use history graph.
+ * `monitor` opens it; `free` now prints the same real numbers.
+ * Pure core (memory-map summary, percent/bar math, MiB/uptime
+ * formatting, history ring) is host-tested in
+ * tools/monitor_test.c. */
+typedef struct {
+    u64 total_pages;        /* loader/boot/runtime/conventional RAM */
+    u64 free_pages;         /* conventional (EfiConventionalMemory) */
+    u64 largest_free_pages;
+    int regions;
+    int free_regions;
+} mem_summary;
+
+/* EFI_MEMORY_DESCRIPTOR: Type u32 @0, PhysicalStart u64 @8,
+ * VirtualStart u64 @16, NumberOfPages u64 @24, Attribute u64 @32.
+ * Descriptor size may exceed 40 on newer firmware; stride by it.
+ * Returns descriptors parsed, 0 on a malformed map. */
+static int memmap_summarize(const u8 *buf, u64 map_size, u64 desc_size,
+                            mem_summary *out)
+{
+    out->total_pages = 0;
+    out->free_pages = 0;
+    out->largest_free_pages = 0;
+    out->regions = 0;
+    out->free_regions = 0;
+    if (!buf || desc_size < 40 || map_size < desc_size)
+        return 0;
+    for (u64 off = 0; off + desc_size <= map_size; off += desc_size) {
+        const u8 *d = buf + off;
+        u32 type = (u32)d[0] | ((u32)d[1] << 8) | ((u32)d[2] << 16) |
+                   ((u32)d[3] << 24);
+        u64 pages = 0;
+        for (int i = 7; i >= 0; i--)
+            pages = (pages << 8) | d[24 + i];
+        out->regions++;
+        /* 1..6 loader/boot/runtime code+data, 7 conventional.
+         * Reserved, MMIO, ACPI and persistent types are not RAM
+         * the OS can use, so they stay out of the total. */
+        if (type >= 1 && type <= 7)
+            out->total_pages += pages;
+        if (type == 7) {
+            out->free_pages += pages;
+            out->free_regions++;
+            if (pages > out->largest_free_pages)
+                out->largest_free_pages = pages;
+        }
+    }
+    return out->regions;
+}
+static int monitor_used_percent(u64 total_pages, u64 free_pages)
+{
+    if (!total_pages || free_pages >= total_pages)
+        return 0;
+    u64 used = total_pages - free_pages;
+    int pct = (int)(used * 100 / total_pages);
+    return pct > 100 ? 100 : pct;
+}
+static int monitor_bar_w(int percent, int width)
+{
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    if (width < 0) width = 0;
+    return width * percent / 100;
+}
+/* 4 KiB pages -> "1234 MiB", or "12.3 GiB" from 10 GiB up. */
+static void monitor_fmt_size(char *buf, int cap, u64 pages)
+{
+    u64 mib = pages / 256;
+    buf[0] = 0;
+    if (mib >= 10240) {
+        fmt_num(buf, cap, (int)(mib / 1024));
+        append_bounded(buf, cap, ".");
+        fmt_num(buf, cap, (int)((mib % 1024) * 10 / 1024));
+        append_bounded(buf, cap, " GiB");
+    } else {
+        fmt_num(buf, cap, (int)mib);
+        append_bounded(buf, cap, " MiB");
+    }
+}
+static void monitor_fmt_uptime(char *buf, int cap, u64 sec)
+{
+    buf[0] = 0;
+    fmt_num(buf, cap, (int)(sec / 3600));
+    append_bounded(buf, cap, "h ");
+    int m = (int)((sec / 60) % 60), s = (int)(sec % 60);
+    if (m < 10)
+        append_bounded(buf, cap, "0");
+    fmt_num(buf, cap, m);
+    append_bounded(buf, cap, "m ");
+    if (s < 10)
+        append_bounded(buf, cap, "0");
+    fmt_num(buf, cap, s);
+    append_bounded(buf, cap, "s");
+}
+#define MONITOR_HIST 60
+typedef struct {
+    u8 pct[MONITOR_HIST];
+    int count;
+} monitor_hist;
+static void monitor_hist_push(monitor_hist *h, int percent)
+{
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    if (h->count == MONITOR_HIST) {
+        for (int i = 1; i < MONITOR_HIST; i++)
+            h->pct[i - 1] = h->pct[i];
+        h->count--;
+    }
+    h->pct[h->count++] = (u8)percent;
+}
+
+typedef efi_status (EFIAPI *efi_get_memory_map)(u64 *map_size, void *map,
+                                                u64 *map_key,
+                                                u64 *desc_size,
+                                                u32 *desc_version);
+static int monitor_read_memory(mem_summary *out)
+{
+    static u8 map_buf[65536];
+    u64 map_size = sizeof(map_buf), map_key = 0, desc_size = 0;
+    u32 desc_version = 0;
+    if (!g_st)
+        return 0;
+    efi_status st = BS_FN(g_st, 56, efi_get_memory_map)(
+        &map_size, map_buf, &map_key, &desc_size, &desc_version);
+    if (st != 0)
+        return 0;
+    return memmap_summarize(map_buf, map_size, desc_size, out) > 0;
+}
+static u64 monitor_uptime_sec(void)
+{
+    if (!g_tsc_per_ms || !g_boot_tsc)
+        return 0;
+    return (read_tsc() - g_boot_tsc) / (g_tsc_per_ms * 1000);
+}
+
+static void monitor_card(int x, int y, int w, int h, const char *label,
+                         const char *value, const char *sub)
+{
+    rounded_rect(x, y, w, h, 14, COL_PANEL);
+    rounded_frame_alpha(x, y, w, h, 14, 0xffffff, 34);
+    draw_text(x + 18, y + 14, 1, 0, COL_DIM, label);
+    draw_text(x + 18, y + 36, 2, 0, COL_TEXT, value);
+    if (sub && sub[0])
+        draw_text(x + 18, y + h - 26, 1, 0, COL_FAINT, sub);
+}
+static void monitor_draw(const mem_summary *mem, int mem_ok,
+                         const monitor_hist *hist)
+{
+    int ww = g_design_w - 32 < 860 ? g_design_w - 32 : 860;
+    int wh = g_design_h - 110 < 600 ? g_design_h - 110 : 600;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Monitor");
+    char line[128];
+    monitor_fmt_uptime(line, (int)sizeof(line), monitor_uptime_sec());
+    char up[160];
+    copy_bounded(up, (int)sizeof(up), "up ");
+    append_bounded(up, (int)sizeof(up), line);
+    draw_text(wx + ww - 28 - text_width(1, 0, up), wy + 30, 1, 0,
+              COL_DIM, up);
+
+    /* Memory panel with bar + history graph. */
+    int px = wx + 28, py = wy + 72, pw = ww - 56, ph = 168;
+    rounded_rect(px, py, pw, ph, 14, COL_PANEL);
+    rounded_frame_alpha(px, py, pw, ph, 14, 0xffffff, 34);
+    draw_text(px + 18, py + 14, 1, 0, COL_DIM, "MEMORY (UEFI MAP)");
+    if (mem_ok) {
+        int pct = monitor_used_percent(mem->total_pages,
+                                       mem->free_pages);
+        char used[32], total[32], free_s[32], largest[32];
+        monitor_fmt_size(used, (int)sizeof(used),
+                         mem->total_pages - mem->free_pages);
+        monitor_fmt_size(total, (int)sizeof(total), mem->total_pages);
+        monitor_fmt_size(free_s, (int)sizeof(free_s), mem->free_pages);
+        monitor_fmt_size(largest, (int)sizeof(largest),
+                         mem->largest_free_pages);
+        copy_bounded(line, (int)sizeof(line), used);
+        append_bounded(line, (int)sizeof(line), " / ");
+        append_bounded(line, (int)sizeof(line), total);
+        append_bounded(line, (int)sizeof(line), "  (");
+        fmt_num(line, (int)sizeof(line), pct);
+        append_bounded(line, (int)sizeof(line), "% used)");
+        draw_text(px + 18, py + 36, 2, 0, COL_TEXT, line);
+        int bar_x = px + 18, bar_y = py + 78, bar_w = pw - 36;
+        rounded_rect(bar_x, bar_y, bar_w, 14, 7, 0x0d141f);
+        int fill = monitor_bar_w(pct, bar_w);
+        if (fill > 0)
+            rounded_rect(bar_x, bar_y, fill < 14 ? 14 : fill, 14, 7,
+                         pct >= 90 ? 0xe5484d : COL_ACCENT);
+        copy_bounded(line, (int)sizeof(line), "free ");
+        append_bounded(line, (int)sizeof(line), free_s);
+        append_bounded(line, (int)sizeof(line), "  largest region ");
+        append_bounded(line, (int)sizeof(line), largest);
+        append_bounded(line, (int)sizeof(line), "  regions ");
+        fmt_num(line, (int)sizeof(line), mem->regions);
+        draw_text(px + 18, py + 100, 1, 0, COL_DIM, line);
+        /* History: one column per second, newest at the right. */
+        int gx = px + 18, gy = py + 122, gw = pw - 36, gh = 34;
+        rect(gx, gy + gh - 1, gw, 1, COL_BORDER);
+        int col_w = gw / MONITOR_HIST;
+        if (col_w < 2)
+            col_w = 2;
+        for (int i = 0; i < hist->count; i++) {
+            int bh = gh * hist->pct[i] / 100;
+            if (bh < 1)
+                bh = 1;
+            rect(gx + i * col_w, gy + gh - bh, col_w - 1, bh,
+                 COL_ACCENT);
+        }
+    } else {
+        draw_text(px + 18, py + 40, 1, 0, COL_GOLD,
+                  "memory map unavailable");
+    }
+
+    /* Status cards, 3 across (2 on a narrow desktop). */
+    int cols = ww >= 720 ? 3 : 2;
+    int gap = 14;
+    int cw = (ww - 56 - gap * (cols - 1)) / cols;
+    int chh = 104;
+    int cy = py + ph + 16;
+    char v1[64], s1[96];
+    for (int i = 0; i < 6; i++) {
+        int cx = wx + 28 + (i % cols) * (cw + gap);
+        int yy = cy + (i / cols) * (chh + gap);
+        if (yy + chh > wy + wh - 44)
+            break;
+        if (i == 0) {
+            copy_bounded(v1, (int)sizeof(v1), "");
+            fmt_num(v1, (int)sizeof(v1), (int)g_fb_w);
+            append_bounded(v1, (int)sizeof(v1), "x");
+            fmt_num(v1, (int)sizeof(v1), (int)g_fb_h);
+            copy_bounded(s1, (int)sizeof(s1), "logical ");
+            fmt_num(s1, (int)sizeof(s1), g_design_w);
+            append_bounded(s1, (int)sizeof(s1), "x");
+            fmt_num(s1, (int)sizeof(s1), g_design_h);
+            append_bounded(s1, (int)sizeof(s1), "  scale ");
+            fmt_num(s1, (int)sizeof(s1), g_scale256 * 100 / 256);
+            append_bounded(s1, (int)sizeof(s1), "%");
+            monitor_card(cx, yy, cw, chh, "DISPLAY", v1, s1);
+        } else if (i == 1) {
+            char batt[96];
+            battery_status_text(batt, (int)sizeof(batt));
+            monitor_card(cx, yy, cw, chh, "BATTERY", batt,
+                         g_ac_online == 1 ? "AC online"
+                         : g_ac_online == 0 ? "AC offline"
+                                            : "AC unknown");
+        } else if (i == 2) {
+            if (g_have_ip) {
+                v1[0] = 0;
+                fmt_ip(v1, (int)sizeof(v1), g_ip);
+                monitor_card(cx, yy, cw, chh, "NETWORK", v1,
+                             g_ip_static ? "static IP" : "DHCP");
+            } else {
+                monitor_card(cx, yy, cw, chh, "NETWORK", "no IP",
+                             "run dhcp in the shell");
+            }
+        } else if (i == 3) {
+            copy_bounded(v1, (int)sizeof(v1),
+                         g_storage_persistent ? "persistent"
+                                              : "RAM only");
+            copy_bounded(s1, (int)sizeof(s1), "files ");
+            fmt_num(s1, (int)sizeof(s1), g_node_count);
+            append_bounded(s1, (int)sizeof(s1), " / ");
+            fmt_num(s1, (int)sizeof(s1), MAX_NODES);
+            monitor_card(cx, yy, cw, chh, "STORAGE", v1, s1);
+        } else if (i == 4) {
+            copy_bounded(v1, (int)sizeof(v1), "vol ");
+            fmt_num(v1, (int)sizeof(v1), g_hda_volume);
+            append_bounded(v1, (int)sizeof(v1), "%");
+            monitor_card(cx, yy, cw, chh, "AUDIO", v1,
+                         g_muted ? "muted" : "HD Audio output");
+        } else {
+            copy_bounded(v1, (int)sizeof(v1), "");
+            fmt_num(v1, (int)sizeof(v1), g_fps_measured);
+            append_bounded(v1, (int)sizeof(v1), " FPS");
+            monitor_card(cx, yy, cw, chh, "RENDER", v1,
+                         g_blt_active ? "GOP Blt present"
+                                      : "CPU framebuffer copy");
+        }
+    }
+    const char *foot = "Refreshes every second  R refresh now  "
+                       "Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+static void run_monitor(void)
+{
+    if (!g_graphics) {
+        print_line("monitor: needs the graphical desktop "
+                   "(try free / uptime)");
+        return;
+    }
+    monitor_hist hist;
+    hist.count = 0;
+    mem_summary mem;
+    int mem_ok = monitor_read_memory(&mem);
+    if (mem_ok)
+        monitor_hist_push(&hist, monitor_used_percent(
+                                     mem.total_pages, mem.free_pages));
+    monitor_draw(&mem, mem_ok, &hist);
+    u64 last_sec = monitor_uptime_sec();
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;
+            if (ch == 'r' || ch == 'R') {
+                mem_ok = monitor_read_memory(&mem);
+                monitor_draw(&mem, mem_ok, &hist);
+            }
+        }
+        u64 sec = monitor_uptime_sec();
+        if (sec != last_sec) {
+            last_sec = sec;
+            mem_ok = monitor_read_memory(&mem);
+            if (mem_ok)
+                monitor_hist_push(&hist, monitor_used_percent(
+                                             mem.total_pages,
+                                             mem.free_pages));
+            monitor_draw(&mem, mem_ok, &hist);
+        }
+        stall_ms(16);
+    }
+    print_line("monitor: quit");
+    redraw_shell_full();
+}
+
 static void execute(const char *cmdline)
 {
     fs_init();
@@ -25691,6 +26053,7 @@ static void execute(const char *cmdline)
         print_line("apps: piano  (A-' play, Z/X octave, R record, Space play, M melody)");
         print_line("games: 2048  (arrows/WASD/hjkl slide, U undo, R restart)");
         print_line("apps: paint  (Space pen, Tab color, F fill, S save ~/paint.txt)");
+        print_line("apps: monitor  (live memory/battery/network, Esc quit)");
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
@@ -25718,7 +26081,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.51 x86_64 uefi");
+        print_line("MASSANGO 1.15.52 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -25929,8 +26292,30 @@ static void execute(const char *cmdline)
         sappend(line, " bytes  mounted on /");
         print_line(line);
     } else if (seq(cmd, "free")) {
-        print_line("               total        used        free");
-        print_line("Mem:         1048576       65536      983040");
+        mem_summary mem;
+        if (monitor_read_memory(&mem)) {
+            char total[32], used[32], free_s[32], line[LINE_LEN];
+            monitor_fmt_size(total, (int)sizeof(total),
+                             mem.total_pages);
+            monitor_fmt_size(used, (int)sizeof(used),
+                             mem.total_pages - mem.free_pages);
+            monitor_fmt_size(free_s, (int)sizeof(free_s),
+                             mem.free_pages);
+            scopy(line, "Mem:  total ");
+            sappend(line, total);
+            sappend(line, "  used ");
+            sappend(line, used);
+            sappend(line, "  free ");
+            sappend(line, free_s);
+            sappend(line, "  (");
+            fmt_num(line, LINE_LEN, monitor_used_percent(
+                                        mem.total_pages,
+                                        mem.free_pages));
+            sappend(line, "% used, UEFI memory map)");
+            print_line(line);
+        } else {
+            print_line("free: memory map unavailable");
+        }
     } else if (seq(cmd, "ps")) {
         print_line("  PID TTY          TIME CMD");
         print_line("    1 ?        00:00:00 massango-init");
@@ -26130,6 +26515,8 @@ static void execute(const char *cmdline)
         run_g2048();
     } else if (seq(cmd, "paint")) {
         run_paint();
+    } else if (seq(cmd, "monitor")) {
+        run_monitor();
     } else if (seq(cmd, "uptime")) {
         char line[LINE_LEN];
         scopy(line, "up ");
@@ -26205,7 +26592,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.51 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.52 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -26252,7 +26639,7 @@ static int command_opens_own_window(const char *cmd)
 {
     static const char *const names[] = {
         "explorer", "settings", "launcher", "lock", "browser",
-        "chrome", "google-chrome", "snake", "clock", "mines", "calc", "piano", "2048", "paint", "paint",
+        "chrome", "google-chrome", "snake", "clock", "mines", "calc", "piano", "2048", "paint", "monitor",
     };
     for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
         const char *name = names[i];
@@ -28750,6 +29137,7 @@ static const launcher_app g_launcher_all[] = {
     {"Piano", "Play / record / melody", "piano", 19, 0x2a2f3a, 0},
     {"2048", "Slide and merge tiles", "2048", 20, 0x3a2f1a, 0},
     {"Paint", "Draw and save a picture", "paint", 14, 0x2a2438, 0},
+    {"Monitor", "Memory / battery / network", "monitor", 21, 0x173a2a, 0},
     {"Help", "Command list", "help", 8, 0x2a3648, 1},
     {"IP address", "Network status", "ip", 9, 0x173a36, 1},
     {"DHCP", "Get an IP address", "dhcp", 9, 0x173a36, 1},
@@ -30330,7 +30718,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.51 - Powered by MASSANGO - built from scratch");
+                            "v1.15.52 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -32166,7 +32554,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.51  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.52  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
