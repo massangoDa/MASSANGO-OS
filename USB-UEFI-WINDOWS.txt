@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.44 - UEFI USB boot image
+MASSANGO OS v1.15.45 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -549,6 +549,19 @@ v1.15.37 notes:
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.45 notes:
+- New native game: Mines (Minesweeper), the second game after
+  Snake. Launch from the launcher (search "mines") or the `mines`
+  shell command. 16x12 board, 28 mines, first click is always
+  safe (mines are placed around it), flood-open, flags, chording
+  (Enter again on a number whose flags match), timer and session
+  best time. Arrows/WASD/hjkl move, Enter/Space open, F flag,
+  R restart, Esc quit.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.44 notes:
 - Merged dev-muse bug patrol a44d24a: taskbar/menu hit geometry
