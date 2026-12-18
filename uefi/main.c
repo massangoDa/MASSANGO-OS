@@ -1834,6 +1834,16 @@ static void draw_app_icon(int cx, int cy, int s, int kind)
         rounded_rect(cx - s / 3, cy - s, s, s / 3, 2, COL_GOLD);
         circle_aa(cx - s / 3, cy + s / 2, s / 2, COL_ACCENT, 255);
         circle_aa(cx + s / 2, cy + s / 2, s / 2, COL_ACCENT, 255);
+    } else if (kind == 23) {            /* falling blocks */
+        static const int bxp[4] = {-1, 0, 1, 0};
+        static const int byp[4] = {-1, -1, -1, 0};
+        static const u32 bcol[4] = {0x38b6c9, 0x8b5cf6, 0xe5484d,
+                                    0xe8c15a};
+        for (int i = 0; i < 4; i++)
+            rounded_rect(cx + bxp[i] * (s * 2 / 3) - s / 3 + 1,
+                         cy + byp[i] * (s * 2 / 3) - s / 3 + 1,
+                         s * 2 / 3 - 2, s * 2 / 3 - 2, 2, bcol[i]);
+        rect(cx - s, cy + s - 2, s * 2, 3, 0x9fb0c0);
     } else {                            /* settings gear */
         for (int i = 0; i < 8; i++) {
             static const int dx8[8] = {0, 7, 10, 7, 0, -7, -10, -7};
@@ -3807,7 +3817,7 @@ static const char *const g_commands[] = {
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
     "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
-    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048", "paint", "monitor", "music",
+    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048", "paint", "monitor", "music", "blocks",
     NULL
 };
 
@@ -5753,7 +5763,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.53)\r\n"
+                   "MASSANGO-Browser/1.15.54)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22460,7 +22470,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.53"
+#define MASSANGO_VERSION "1.15.54"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -25291,6 +25301,630 @@ static void run_g2048(void)
     redraw_shell_full();
 }
 
+/* --- Blocks: falling-block puzzle game -------------------------------
+ * Rotation (c) games: fourth native game after Snake, Mines and
+ * 2048. Seven tetrominoes from a shuffled 7-bag (every bag holds
+ * each piece once), 10x20 well, ghost piece, next + hold (C, once
+ * per piece), soft drop (Down/S/J, +1/cell), hard drop (Space,
+ * +2/cell), rotate CW (Up/W/K/X) and CCW (Z) with simple wall
+ * kicks, 450 ms lock delay (move/rotate resets it, max 12 resets),
+ * P pause, R restart, Esc/q quit. Lines score 100/300/500/800 x
+ * level; level rises every 10 lines and gravity speeds up. Best
+ * score persists in ~/blocks.txt in the mutable FS (survives via
+ * FS.DAT like paint.txt). Pure core (bag, collide, rotate/kick,
+ * lock, line clear, scoring, hold, game over) is host-tested in
+ * tools/blocks_test.c. */
+#define BLOCKS_W 10
+#define BLOCKS_H 20
+enum { BLOCKS_I = 0, BLOCKS_O, BLOCKS_T, BLOCKS_S, BLOCKS_Z,
+       BLOCKS_J, BLOCKS_L, BLOCKS_PIECES };
+/* Base cells relative to the pivot, rotation state 0. */
+static const int g_blocks_base[BLOCKS_PIECES][4][2] = {
+    {{-1, 0}, {0, 0}, {1, 0}, {2, 0}},      /* I */
+    {{0, 0}, {1, 0}, {0, 1}, {1, 1}},       /* O */
+    {{-1, 0}, {0, 0}, {1, 0}, {0, 1}},      /* T */
+    {{0, 0}, {1, 0}, {-1, 1}, {0, 1}},      /* S */
+    {{-1, 0}, {0, 0}, {0, 1}, {1, 1}},      /* Z */
+    {{-1, -1}, {-1, 0}, {0, 0}, {1, 0}},    /* J */
+    {{1, -1}, {-1, 0}, {0, 0}, {1, 0}},     /* L */
+};
+static const u32 g_blocks_colors[BLOCKS_PIECES] = {
+    0x38b6c9, 0xe8c15a, 0x8b5cf6, 0x46c26a,
+    0xe5484d, 0x2f6fed, 0xe87a4a,
+};
+typedef struct {
+    unsigned char cell[BLOCKS_W * BLOCKS_H]; /* 0 empty, else piece+1 */
+    int piece, rot, px, py;     /* falling piece + pivot position */
+    int next;                   /* preview piece */
+    int hold;                   /* held piece, -1 = none */
+    int can_hold;
+    int bag[BLOCKS_PIECES], bag_pos;
+    int score, lines, pieces;   /* pieces = locked count */
+    int last_lines, last_gain;  /* from the most recent lock */
+    int over;
+    u32 rng;
+} blocks_game;
+static int g_blocks_best;       /* best score (loaded from FS) */
+
+static u32 blocks_rand(blocks_game *g)
+{
+    u32 v = g->rng ? g->rng : 0x9e3779b9u;
+    v ^= v << 13;
+    v ^= v >> 17;
+    v ^= v << 5;
+    g->rng = v;
+    return v;
+}
+/* Cells of piece in rotation state rot (0..3, CW steps). */
+static void blocks_cells(int piece, int rot, int out[4][2])
+{
+    for (int i = 0; i < 4; i++) {
+        int x = g_blocks_base[piece][i][0];
+        int y = g_blocks_base[piece][i][1];
+        if (piece != BLOCKS_O)
+            for (int r = 0; r < (rot & 3); r++) {
+                int t = x;
+                x = -y;         /* CW in screen coords (y down) */
+                y = t;
+            }
+        out[i][0] = x;
+        out[i][1] = y;
+    }
+}
+static int blocks_collide(const blocks_game *g, int piece, int rot,
+                          int px, int py)
+{
+    int c[4][2];
+    blocks_cells(piece, rot, c);
+    for (int i = 0; i < 4; i++) {
+        int x = px + c[i][0], y = py + c[i][1];
+        if (x < 0 || x >= BLOCKS_W || y >= BLOCKS_H)
+            return 1;
+        if (y >= 0 && g->cell[y * BLOCKS_W + x])
+            return 1;
+    }
+    return 0;
+}
+/* Draw the next piece from the 7-bag, refilling (shuffled) when
+ * the bag runs out, so every 7 pieces contain each kind once. */
+static int blocks_draw_piece(blocks_game *g)
+{
+    if (g->bag_pos >= BLOCKS_PIECES) {
+        for (int i = 0; i < BLOCKS_PIECES; i++)
+            g->bag[i] = i;
+        for (int i = BLOCKS_PIECES - 1; i > 0; i--) {
+            int j = (int)(blocks_rand(g) % (u32)(i + 1));
+            int t = g->bag[i];
+            g->bag[i] = g->bag[j];
+            g->bag[j] = t;
+        }
+        g->bag_pos = 0;
+    }
+    return g->bag[g->bag_pos++];
+}
+static void blocks_spawn(blocks_game *g, int piece)
+{
+    g->piece = piece;
+    g->rot = 0;
+    g->px = 4;
+    g->py = 1;
+    if (blocks_collide(g, piece, 0, g->px, g->py))
+        g->over = 1;
+}
+static void blocks_init(blocks_game *g, u32 seed)
+{
+    for (int i = 0; i < BLOCKS_W * BLOCKS_H; i++)
+        g->cell[i] = 0;
+    g->hold = -1;
+    g->can_hold = 1;
+    g->bag_pos = BLOCKS_PIECES; /* force a fresh bag */
+    g->score = 0;
+    g->lines = 0;
+    g->pieces = 0;
+    g->last_lines = 0;
+    g->last_gain = 0;
+    g->over = 0;
+    g->rng = seed ? seed : 0x2545f491u;
+    blocks_spawn(g, blocks_draw_piece(g));
+    g->next = blocks_draw_piece(g);
+}
+static int blocks_level(const blocks_game *g)
+{
+    return g->lines / 10 + 1;
+}
+/* Gravity period: 800 ms at level 1, 65 ms faster per level. */
+static int blocks_interval_ms(int level)
+{
+    int ms = 800 - (level - 1) * 65;
+    return ms < 60 ? 60 : ms;
+}
+static int blocks_move(blocks_game *g, int dx)
+{
+    if (g->over ||
+        blocks_collide(g, g->piece, g->rot, g->px + dx, g->py))
+        return 0;
+    g->px += dx;
+    return 1;
+}
+/* Rotate dir (+1 CW, -1 CCW) with simple kicks. Returns 1 when
+ * the rotation (possibly kicked) was applied. */
+static int blocks_rotate(blocks_game *g, int dir)
+{
+    static const int kicks[8][2] = {
+        {0, 0}, {-1, 0}, {1, 0}, {-2, 0},
+        {2, 0}, {0, -1}, {-1, -1}, {1, -1},
+    };
+    if (g->over || g->piece == BLOCKS_O)
+        return 0;
+    int rot = (g->rot + (dir > 0 ? 1 : 3)) & 3;
+    for (int i = 0; i < 8; i++) {
+        int px = g->px + kicks[i][0];
+        int py = g->py + kicks[i][1];
+        if (!blocks_collide(g, g->piece, rot, px, py)) {
+            g->rot = rot;
+            g->px = px;
+            g->py = py;
+            return 1;
+        }
+    }
+    return 0;
+}
+static int blocks_grounded(const blocks_game *g)
+{
+    return blocks_collide(g, g->piece, g->rot, g->px, g->py + 1);
+}
+/* Where the piece would land if hard-dropped (ghost row). */
+static int blocks_ghost_y(const blocks_game *g)
+{
+    int y = g->py;
+    while (!blocks_collide(g, g->piece, g->rot, g->px, y + 1))
+        y++;
+    return y;
+}
+/* Lock the falling piece, clear full rows, score, spawn next.
+ * Sets last_lines/last_gain. Locking partly above the well is
+ * game over, as is a spawn that collides. */
+static void blocks_lock(blocks_game *g)
+{
+    int c[4][2];
+    blocks_cells(g->piece, g->rot, c);
+    int above = 0;
+    for (int i = 0; i < 4; i++) {
+        int x = g->px + c[i][0], y = g->py + c[i][1];
+        if (y < 0)
+            above = 1;
+        else
+            g->cell[y * BLOCKS_W + x] =
+                (unsigned char)(g->piece + 1);
+    }
+    int cleared = 0;
+    int write = BLOCKS_H - 1;
+    for (int y = BLOCKS_H - 1; y >= 0; y--) {
+        int full = 1;
+        for (int x = 0; x < BLOCKS_W; x++)
+            if (!g->cell[y * BLOCKS_W + x])
+                full = 0;
+        if (full) {
+            cleared++;
+            continue;
+        }
+        if (write != y)
+            for (int x = 0; x < BLOCKS_W; x++)
+                g->cell[write * BLOCKS_W + x] =
+                    g->cell[y * BLOCKS_W + x];
+        write--;
+    }
+    for (; write >= 0; write--)
+        for (int x = 0; x < BLOCKS_W; x++)
+            g->cell[write * BLOCKS_W + x] = 0;
+    static const int line_score[5] = {0, 100, 300, 500, 800};
+    int gain = line_score[cleared] * blocks_level(g);
+    g->score += gain;
+    g->lines += cleared;
+    g->pieces++;
+    g->last_lines = cleared;
+    g->last_gain = gain;
+    g->can_hold = 1;
+    if (above) {
+        g->over = 1;
+        return;
+    }
+    blocks_spawn(g, g->next);
+    g->next = blocks_draw_piece(g);
+}
+/* One gravity step: fall one row, or lock when grounded.
+ * Returns 1 fell, 2 locked, 0 game already over. */
+static int blocks_step(blocks_game *g)
+{
+    if (g->over)
+        return 0;
+    if (!blocks_grounded(g)) {
+        g->py++;
+        return 1;
+    }
+    blocks_lock(g);
+    return 2;
+}
+/* Soft drop one row (+1 point). Returns 0 when grounded; the
+ * caller decides whether that locks immediately. */
+static int blocks_soft_drop(blocks_game *g)
+{
+    if (g->over || blocks_grounded(g))
+        return 0;
+    g->py++;
+    g->score += 1;
+    return 1;
+}
+/* Hard drop (+2/cell) and lock. Returns the drop distance. */
+static int blocks_hard_drop(blocks_game *g)
+{
+    if (g->over)
+        return 0;
+    int dist = blocks_ghost_y(g) - g->py;
+    g->py += dist;
+    g->score += 2 * dist;
+    blocks_lock(g);
+    return dist;
+}
+/* Hold/swap the falling piece, once per piece. */
+static int blocks_hold(blocks_game *g)
+{
+    if (g->over || !g->can_hold)
+        return 0;
+    int cur = g->piece;
+    if (g->hold < 0) {
+        g->hold = cur;
+        blocks_spawn(g, g->next);
+        g->next = blocks_draw_piece(g);
+    } else {
+        int held = g->hold;
+        g->hold = cur;
+        blocks_spawn(g, held);
+    }
+    g->can_hold = 0;
+    return 1;
+}
+enum {
+    BLOCKS_NONE = 0, BLOCKS_LEFT, BLOCKS_RIGHT, BLOCKS_SOFT,
+    BLOCKS_CW, BLOCKS_CCW, BLOCKS_DROP, BLOCKS_HOLD, BLOCKS_PAUSE
+};
+/* Action for a typing key, or BLOCKS_NONE. */
+static int blocks_key_action(int key)
+{
+    if (key >= 'A' && key <= 'Z')
+        key = key - 'A' + 'a';
+    if (key == 'a' || key == 'h')
+        return BLOCKS_LEFT;
+    if (key == 'd' || key == 'l')
+        return BLOCKS_RIGHT;
+    if (key == 's' || key == 'j')
+        return BLOCKS_SOFT;
+    if (key == 'w' || key == 'k' || key == 'x')
+        return BLOCKS_CW;
+    if (key == 'z')
+        return BLOCKS_CCW;
+    if (key == ' ')
+        return BLOCKS_DROP;
+    if (key == 'c')
+        return BLOCKS_HOLD;
+    if (key == 'p')
+        return BLOCKS_PAUSE;
+    return BLOCKS_NONE;
+}
+/* Best score from ~/blocks.txt content ("best 1234" or "1234"). */
+static int blocks_parse_best(const char *s)
+{
+    if (!s)
+        return 0;
+    while (*s && (*s < '0' || *s > '9'))
+        s++;
+    int v = 0;
+    while (*s >= '0' && *s <= '9') {
+        if (v < 100000000)
+            v = v * 10 + (*s - '0');
+        s++;
+    }
+    return v;
+}
+
+static void blocks_draw_mini(int x, int y, int piece, int cell,
+                             int dim)
+{
+    if (piece < 0) {
+        draw_text(x + cell, y + cell / 2, 1, 0, COL_FAINT, "-");
+        return;
+    }
+    int c[4][2];
+    blocks_cells(piece, 0, c);
+    for (int i = 0; i < 4; i++)
+        rounded_rect(x + (c[i][0] + 1) * cell + 1,
+                     y + (c[i][1] + 1) * cell + 1,
+                     cell - 2, cell - 2, 3,
+                     dim ? 0x3a4656 : g_blocks_colors[piece]);
+}
+static void blocks_draw(const blocks_game *g, int paused)
+{
+    /* Window clamps to the logical desktop (scale-safe, as 2048). */
+    int ww = g_design_w - 32 < 560 ? g_design_w - 32 : 560;
+    int wh = g_design_h - 110 < 660 ? g_design_h - 110 : 660;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Blocks");
+    char line[128];
+    scopy(line, "score ");
+    fmt_num(line, (int)sizeof(line), g->score);
+    sappend(line, "   best ");
+    fmt_num(line, (int)sizeof(line),
+            g->score > g_blocks_best ? g->score : g_blocks_best);
+    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
+              COL_DIM, line);
+    int cell = (wh - 170) / BLOCKS_H;
+    if (cell > 26)
+        cell = 26;
+    if (cell < 12)
+        cell = 12;
+    int bw = cell * BLOCKS_W, bh = cell * BLOCKS_H;
+    int bx = wx + 36, by = wy + 92;
+    rounded_rect(bx - 6, by - 6, bw + 12, bh + 12, 12, 0x0d141f);
+    for (int y = 0; y < BLOCKS_H; y++)
+        for (int x = 0; x < BLOCKS_W; x++) {
+            int v = g->cell[y * BLOCKS_W + x];
+            if (v)
+                rounded_rect(bx + x * cell + 1, by + y * cell + 1,
+                             cell - 2, cell - 2, 3,
+                             g_blocks_colors[v - 1]);
+            else
+                rect(bx + x * cell + cell / 2 - 1,
+                     by + y * cell + cell / 2 - 1, 2, 2, 0x1c2736);
+        }
+    if (!g->over) {
+        int c[4][2];
+        blocks_cells(g->piece, g->rot, c);
+        int gy = blocks_ghost_y(g);
+        if (gy != g->py)
+            for (int i = 0; i < 4; i++) {
+                int x = g->px + c[i][0], y = gy + c[i][1];
+                if (y >= 0)
+                    rounded_frame_alpha(bx + x * cell + 1,
+                                        by + y * cell + 1,
+                                        cell - 2, cell - 2, 3,
+                                        g_blocks_colors[g->piece],
+                                        120);
+            }
+        for (int i = 0; i < 4; i++) {
+            int x = g->px + c[i][0], y = g->py + c[i][1];
+            if (y >= 0)
+                rounded_rect(bx + x * cell + 1, by + y * cell + 1,
+                             cell - 2, cell - 2, 3,
+                             g_blocks_colors[g->piece]);
+        }
+    }
+    /* Side panel: next, hold, stats. */
+    int sx = bx + bw + 36;
+    int mini = cell > 18 ? 18 : cell;
+    draw_text(sx, by, 1, 0, COL_DIM, "NEXT");
+    blocks_draw_mini(sx, by + 22, g->next, mini, 0);
+    draw_text(sx, by + 22 + mini * 3 + 14, 1, 0, COL_DIM, "HOLD (C)");
+    blocks_draw_mini(sx, by + 22 + mini * 3 + 36, g->hold, mini,
+                     !g->can_hold);
+    int sy = by + 22 + mini * 6 + 64;
+    const char *labels[3] = {"level", "lines", "pieces"};
+    int values[3];
+    values[0] = blocks_level(g);
+    values[1] = g->lines;
+    values[2] = g->pieces;
+    for (int i = 0; i < 3; i++) {
+        scopy(line, labels[i]);
+        sappend(line, " ");
+        fmt_num(line, (int)sizeof(line), values[i]);
+        draw_text(sx, sy + i * 24, 1, 0, COL_TEXT, line);
+    }
+    if (g->last_lines) {
+        scopy(line, g->last_lines == 4 ? "4 lines! +" : "+");
+        fmt_num(line, (int)sizeof(line), g->last_gain);
+        draw_text(sx, sy + 3 * 24 + 8, 1, 0, COL_GOLD, line);
+    }
+    if (paused || g->over) {
+        const char *msg = g->over ? "Game over - R restart"
+                                  : "Paused - P resume";
+        int mw = text_width(1, 0, msg) + 36;
+        int mx = bx + (bw - mw) / 2, my = by + bh / 2 - 22;
+        rounded_rect(mx, my, mw, 44, 12, 0x111927);
+        rounded_frame_alpha(mx, my, mw, 44, 12,
+                            g->over ? 0xe5484d : COL_ACCENT, 200);
+        draw_text(mx + 18, my + 14, 1, 0,
+                  g->over ? 0xe5484d : COL_TEXT, msg);
+    }
+    const char *foot = "Arrows move/drop  Up/X rotate  Z back  "
+                       "Space hard drop  C hold  P pause  Esc quit";
+    if (text_width(1, 0, foot) > ww - 40)
+        foot = "Arrows  Space drop  C hold  P pause  Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+static void run_blocks(void)
+{
+    if (!g_graphics) {
+        print_line("blocks: needs the graphical desktop");
+        return;
+    }
+    int node = fs_resolve("~/blocks.txt");
+    if (node >= 0 && !g_nodes[node].is_dir) {
+        int saved = blocks_parse_best(g_nodes[node].content);
+        if (saved > g_blocks_best)
+            g_blocks_best = saved;
+    }
+    static blocks_game g;
+    blocks_init(&g, (u32)read_tsc() ^ (u32)(read_tsc() >> 32));
+    int paused = 0, resets = 0, seen_pieces = 0;
+    blocks_draw(&g, paused);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    u64 next_step = read_tsc();
+    u64 lock_deadline = 0;      /* tsc when a grounded piece locks */
+    for (;;) {
+        g_ime_context = 0;      /* WASD must stay WASD */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            int act = BLOCKS_NONE;
+            if (key.scan_code == 1)
+                act = BLOCKS_CW;
+            else if (key.scan_code == 2)
+                act = BLOCKS_SOFT;
+            else if (key.scan_code == 3)
+                act = BLOCKS_RIGHT;
+            else if (key.scan_code == 4)
+                act = BLOCKS_LEFT;
+            else if (ch < 128)
+                act = blocks_key_action((int)ch);
+            if (act == BLOCKS_PAUSE && !g.over) {
+                paused = !paused;
+                next_step = read_tsc();
+                lock_deadline = 0;
+                blocks_draw(&g, paused);
+            } else if ((ch == 'r' || ch == 'R' ||
+                        ((ch == '\r' || ch == '\n') && g.over)) &&
+                       act == BLOCKS_NONE) {
+                if (g.score > g_blocks_best)
+                    g_blocks_best = g.score;
+                blocks_init(&g, (u32)read_tsc() ^
+                                 (u32)(read_tsc() >> 32));
+                paused = 0;
+                resets = 0;
+                seen_pieces = 0;
+                next_step = read_tsc();
+                lock_deadline = 0;
+                blocks_draw(&g, paused);
+            } else if (!paused && !g.over && act != BLOCKS_NONE) {
+                int changed = 0, locked = 0;
+                if (act == BLOCKS_LEFT)
+                    changed = blocks_move(&g, -1);
+                else if (act == BLOCKS_RIGHT)
+                    changed = blocks_move(&g, 1);
+                else if (act == BLOCKS_CW)
+                    changed = blocks_rotate(&g, 1);
+                else if (act == BLOCKS_CCW)
+                    changed = blocks_rotate(&g, -1);
+                else if (act == BLOCKS_SOFT) {
+                    if (blocks_soft_drop(&g)) {
+                        changed = 1;
+                        next_step = read_tsc();
+                    } else {
+                        blocks_lock(&g);   /* pressed into floor */
+                        locked = 1;
+                    }
+                } else if (act == BLOCKS_DROP) {
+                    blocks_hard_drop(&g);
+                    locked = 1;
+                    hda_beep(220, 30);
+                } else if (act == BLOCKS_HOLD) {
+                    changed = blocks_hold(&g);
+                    if (changed)
+                        next_step = read_tsc();
+                }
+                if (locked) {
+                    if (g.over)
+                        hda_beep(160, 260);
+                    else if (g.last_lines == 4)
+                        hda_beep(1175, 160);
+                    else if (g.last_lines)
+                        hda_beep(660 + g.last_lines * 110, 80);
+                    next_step = read_tsc();
+                    lock_deadline = 0;
+                    changed = 1;
+                } else if (changed && blocks_grounded(&g) &&
+                           resets < 12 && g_tsc_per_ms) {
+                    /* Lock-delay reset, capped per piece. */
+                    lock_deadline = read_tsc() +
+                                    g_tsc_per_ms * 450;
+                    resets++;
+                }
+                if (changed)
+                    blocks_draw(&g, paused);
+            }
+        }
+        if (g.pieces != seen_pieces) {
+            seen_pieces = g.pieces;
+            resets = 0;
+        }
+        if (!paused && !g.over) {
+            u64 now = read_tsc();
+            if (blocks_grounded(&g)) {
+                if (!g_tsc_per_ms) {
+                    blocks_lock(&g);
+                    blocks_draw(&g, paused);
+                } else if (!lock_deadline) {
+                    lock_deadline = now + g_tsc_per_ms * 450;
+                } else if (now >= lock_deadline) {
+                    blocks_lock(&g);
+                    lock_deadline = 0;
+                    next_step = read_tsc();
+                    if (g.over)
+                        hda_beep(160, 260);
+                    else if (g.last_lines == 4)
+                        hda_beep(1175, 160);
+                    else if (g.last_lines)
+                        hda_beep(660 + g.last_lines * 110, 80);
+                    else
+                        hda_beep(300, 25);
+                    blocks_draw(&g, paused);
+                }
+            } else {
+                lock_deadline = 0;
+                u64 step_ticks = g_tsc_per_ms
+                    ? g_tsc_per_ms *
+                          (u64)blocks_interval_ms(blocks_level(&g))
+                    : 0;
+                if (!step_ticks || now >= next_step) {
+                    blocks_step(&g);    /* not grounded: falls */
+                    blocks_draw(&g, paused);
+                    next_step = read_tsc() + step_ticks;
+                    if (!step_ticks)
+                        stall_ms((u64)blocks_interval_ms(
+                                     blocks_level(&g)));
+                }
+            }
+        }
+        stall_ms(4);
+    }
+    if (g.score > g_blocks_best) {
+        g_blocks_best = g.score;
+        char buf[32];
+        scopy(buf, "best ");
+        fmt_num(buf, (int)sizeof(buf), g_blocks_best);
+        sappend(buf, "\n");
+        if (fs_write_file("~/blocks.txt", buf))
+            fs_save_if_changed();
+    }
+    char line[96];
+    scopy(line, "blocks: ");
+    sappend(line, g.over ? "game over" : "quit");
+    sappend(line, "  score ");
+    fmt_num(line, (int)sizeof(line), g.score);
+    sappend(line, "  lines ");
+    fmt_num(line, (int)sizeof(line), g.lines);
+    sappend(line, "  best ");
+    fmt_num(line, (int)sizeof(line), g_blocks_best);
+    print_line(line);
+    redraw_shell_full();
+}
+
 /* --- Paint: keyboard-first pixel canvas ------------------------------
  * Rotation (a) GUI apps: a 64x36 (16:9) canvas with a 16-color
  * palette. Arrows/hjkl move the cursor, Space toggles the pen
@@ -26546,6 +27180,7 @@ static void execute(const char *cmdline)
         print_line("apps: paint  (Space pen, Tab color, F fill, S save ~/paint.txt)");
         print_line("apps: monitor  (live memory/battery/network, Esc quit)");
         print_line("apps: music  (built-in tracks; Space play, N/P skip, L loop)");
+        print_line("games: blocks (falling blocks; Space hard drop, C hold, P pause)");
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
@@ -26573,7 +27208,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.53 x86_64 uefi");
+        print_line("MASSANGO 1.15.54 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -27011,6 +27646,8 @@ static void execute(const char *cmdline)
         run_monitor();
     } else if (seq(cmd, "music")) {
         run_music();
+    } else if (seq(cmd, "blocks")) {
+        run_blocks();
     } else if (seq(cmd, "uptime")) {
         char line[LINE_LEN];
         scopy(line, "up ");
@@ -27086,7 +27723,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.53 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.54 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -27133,7 +27770,7 @@ static int command_opens_own_window(const char *cmd)
 {
     static const char *const names[] = {
         "explorer", "settings", "launcher", "lock", "browser",
-        "chrome", "google-chrome", "snake", "clock", "mines", "calc", "piano", "2048", "paint", "monitor", "music",
+        "chrome", "google-chrome", "snake", "clock", "mines", "calc", "piano", "2048", "paint", "monitor", "music", "blocks",
     };
     for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
         const char *name = names[i];
@@ -29633,6 +30270,7 @@ static const launcher_app g_launcher_all[] = {
     {"Paint", "Draw and save a picture", "paint", 14, 0x2a2438, 0},
     {"Monitor", "Memory / battery / network", "monitor", 21, 0x173a2a, 0},
     {"Music", "Built-in track player", "music", 22, 0x2a2438, 0},
+    {"Blocks", "Falling-block puzzle", "blocks", 23, 0x173a36, 0},
     {"Help", "Command list", "help", 8, 0x2a3648, 1},
     {"IP address", "Network status", "ip", 9, 0x173a36, 1},
     {"DHCP", "Get an IP address", "dhcp", 9, 0x173a36, 1},
@@ -31213,7 +31851,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.53 - Powered by MASSANGO - built from scratch");
+                            "v1.15.54 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -33049,7 +33687,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.53  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.54  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
