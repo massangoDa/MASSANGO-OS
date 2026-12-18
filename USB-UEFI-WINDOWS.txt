@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.58 - UEFI USB boot image
+MASSANGO OS v1.15.59 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -672,6 +672,24 @@ v1.15.58 notes:
 - Please test: run `gpu` and send a photo of the whole output
   (stage 2 design data); check the battery indicator / `battery`
   output.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.59 notes:
+- Merged dev-muse bug-fix patrol 0fea5c8 (32-entry buffers guarded
+  by 128). grep/head/tail collected into lines_buf[32], so any file
+  over 32 lines wrote past it; now shell_pick_lines() picks
+  head/tail/grep into a 128-line buffer (tail of a 100-line file
+  really shows lines 91-100). Tab completion cand/suffix grew
+  32 -> 128 (empty prefix matches every command). Explorer
+  back/forward history pushes now drop the oldest entry at 32
+  instead of overflowing. py_new_list caps at PY_MAX_LISTS (32),
+  matching g_py_lists. Regression test: tools/shell_test.c
+  (ASan/UBSan, 22 checks).
+- Please test: run `gpu` and send a photo of the whole output
+  (stage 2 design data); try `tail` on a long file.
 - Still unverified on hardware: FS.DAT persistence (`storage`,
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio.
