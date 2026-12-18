@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.47 - UEFI USB boot image
+MASSANGO OS v1.15.48 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -549,6 +549,23 @@ v1.15.37 notes:
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.48 notes:
+- New GUI app: Piano. Launch from the launcher (search "piano")
+  or the `piano` shell command. The A row plays like a piano:
+  A W S E D F T G Y H U J K O L P ; ' is C..F with white/black
+  keys, Z/X shift octave (2..6), Tab cycles note length
+  (220/450/900ms, or keys 1/2/3). R records up to 64 notes,
+  Space plays them back, C clears, M plays a built-in melody
+  (Esc stops playback), Esc/q quits. Sound is the HDA output
+  (same path as beep), volume/mute from the tray.
+- Please test: open Piano, play A S D F G, press M for the
+  melody, then R, play a few notes, R, Space to hear them back.
+  If silent, the window says so; run `audio` and send a photo.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.47 notes:
 - Calc is now a GUI app: `calc` with no argument (or the launcher
