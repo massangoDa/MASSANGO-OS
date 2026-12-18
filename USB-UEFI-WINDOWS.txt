@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.46 - UEFI USB boot image
+MASSANGO OS v1.15.47 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -549,6 +549,25 @@ v1.15.37 notes:
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.47 notes:
+- Calc is now a GUI app: `calc` with no argument (or the launcher
+  Calc entry) opens a keyboard-first calculator window instead of
+  printing usage in the shell. Type an expression, Enter or =
+  evaluates, Backspace edits, C clears, Esc/q quits. A live
+  preview shows the value while typing; after "=", an operator
+  continues from the result and a digit starts fresh. Implicit
+  multiplication works (2(3+4)). `calc 1+2*3` still evaluates in
+  the shell.
+- Calculator overflow is now an error instead of a wrapped value
+  (digit runs, + - *, unary minus, INT64_MIN / -1 all checked),
+  in both the GUI and the shell command.
+- Please test: open Calc from the launcher, type 12+3*4, Enter,
+  then *2 Enter; Esc quits back to the desktop.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.46 notes:
 - Merged dev-muse bug patrol 75ad8f8: USB mouse report ID is now
