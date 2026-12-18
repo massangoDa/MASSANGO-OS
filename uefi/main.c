@@ -671,6 +671,20 @@ static void fullscreen_rect(int dw, int dh, int *x, int *y, int *w, int *h)
     *w = dw > 0 ? dw : 1;
     *h = dh > 0 ? dh : 1;
 }
+/* Per-app Win+F fullscreen: APP_* of the fullscreen windowed app
+ * (Explorer/Browser/Settings), APP_NONE when none. The shell has
+ * its own g_fullscreen. Pure toggle, host-tested. */
+static int g_app_fullscreen;
+static int app_fullscreen_toggle(int cur, int app)
+{
+    if (app <= APP_NONE || app >= APP_COUNT)
+        return cur;
+    return cur == app ? APP_NONE : app;
+}
+static int app_is_fullscreen(int app)
+{
+    return app != APP_NONE && g_app_fullscreen == app;
+}
 /* PgUp/PgDn scrollback page step: dir > 0 = older, dir < 0 = newer.
  * Moves by rows-1 (one line of overlap), clamped to [0, max]. */
 static int shell_scroll_page(int cur, int dir, int rows, int total)
@@ -3858,7 +3872,7 @@ static __attribute__((unused)) int restore_wallpaper_rect(int dx, int dy, int dw
 }
 static void redraw_topbar(void)
 {
-    if (g_fullscreen && g_shell_open)
+    if ((g_fullscreen && g_shell_open) || g_app_fullscreen)
         return;                 /* no chrome in fullscreen */
     mouse_hide();
     draw_topbar(!g_shell_open ? "desktop" : "shell");
@@ -3867,7 +3881,7 @@ static void redraw_topbar(void)
 
 static void redraw_dock(void)
 {
-    if (g_fullscreen && g_shell_open)
+    if ((g_fullscreen && g_shell_open) || g_app_fullscreen)
         return;                 /* clock/volume must not repaint dock */
     mouse_hide();
     draw_dock();
@@ -6573,7 +6587,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.66)\r\n"
+                   "MASSANGO-Browser/1.15.67)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -23281,7 +23295,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.66"
+#define MASSANGO_VERSION "1.15.67"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -28557,7 +28571,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.66 x86_64 uefi");
+        print_line("MASSANGO 1.15.67 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -29075,7 +29089,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.66 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.67 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -29995,6 +30009,8 @@ static const char *tooltip_text(int region, char *buf, int cap)
 }
 static int taskbar_region_at(int dx, int dy)
 {
+    if (g_app_fullscreen || (g_fullscreen && g_shell_open))
+        return -1;              /* no taskbar in fullscreen */
     if (dy < TASKBAR_Y || dy >= TASKBAR_Y + TASKBAR_H)
         return -1;
     if (dx < 200) return 11;
@@ -30389,7 +30405,8 @@ static void mouse_poll(void)
         int wdx = (g_mouse_target_x - g_xoff) * 256 / g_scale256;
         int wdy = (g_mouse_target_y - g_yoff) * 256 / g_scale256;
         if (wheel != 0 && wdy >= TASKBAR_Y && wdx >= tray_volume_x0() &&
-            wdx < tray_volume_x1() && !g_lock_open) {
+            wdx < tray_volume_x1() && !g_lock_open &&
+            !g_app_fullscreen && !(g_fullscreen && g_shell_open)) {
             /* wheel over the tray: volume */
             set_volume(g_hda_volume + wheel * 5, 1);
             redraw_dock();
@@ -31450,14 +31467,19 @@ static void handle_super_shortcut(u16 ch)
         }
     }
 }
-/* Inside a modal app: returns 1 when the app should close. own1/own2
- * are the app's toggle keys (close only); any other Win shortcut is
- * queued and run after the app has closed and redrawn. */
-static int app_super_key(u16 ch, u16 own1, u16 own2)
+/* Inside a modal app: returns 1 when the app should close, 2 when
+ * Win+F toggled this app's fullscreen (caller redraws and stays).
+ * own1/own2 are the app's toggle keys (close only); any other Win
+ * shortcut is queued and run after the app has closed and redrawn.
+ * app is APP_* for windowed apps, APP_NONE for the launcher. */
+static int app_super_key(u16 ch, u16 own1, u16 own2, int app)
 {
-    if (ch == 'f')
-        return 0;   /* Win+F: stay in app; per-app fullscreen queued,
-                       never close the app into shell fullscreen */
+    if (ch == 'f') {
+        if (app <= APP_NONE || app >= APP_COUNT)
+            return 0;           /* launcher overlay: no fullscreen */
+        g_app_fullscreen = app_fullscreen_toggle(g_app_fullscreen, app);
+        return 2;
+    }
     if (ch >= '1' && ch <= '5') {
         if (ch - '1' == g_workspace)
             return 0;                   /* already here: stay */
@@ -31950,7 +31972,7 @@ static void run_launcher(void)
                 selected = -1;
                 break;
             }
-            if (app_super_key(key.unicode_char, ' ', 0))
+            if (app_super_key(key.unicode_char, ' ', 0, APP_NONE))
                 break;
             continue;
         }
@@ -32118,7 +32140,10 @@ static int explorer_entries(int *out, int cap)
 }
 static void explorer_geom(void)
 {
-    if (g_explorer_max) {
+    if (app_is_fullscreen(APP_EXPLORER)) {
+        fullscreen_rect(g_design_w, g_design_h,
+                        &g_exp_x, &g_exp_y, &g_exp_w, &g_exp_h);
+    } else if (g_explorer_max) {
         g_exp_x = 16; g_exp_y = 54;
         g_exp_w = g_design_w - 32; g_exp_h = g_design_h - 120;
     } else {
@@ -32173,9 +32198,11 @@ static void draw_explorer_at(int y_offset, int dim)
 {
     (void)y_offset;
     mouse_hide();
-    draw_background();
-    draw_topbar("explorer");
-    draw_desktop_icons();
+    if (!app_is_fullscreen(APP_EXPLORER)) {
+        draw_background();
+        draw_topbar("explorer");
+        draw_desktop_icons();
+    }
     explorer_geom();
     int wx = g_exp_x, wy = g_exp_y, ww = g_exp_w, wh = g_exp_h;
     draw_window(wx, wy, ww, wh, "Explorer", 1, 1);
@@ -32344,7 +32371,8 @@ static void draw_explorer_at(int y_offset, int dim)
     draw_text_clipped(wx + 18, wy + wh - 23, ww - 420, COL_DIM, status);
     draw_text_clipped(wx + ww - 400, wy + wh - 23, 384, COL_FAINT,
                       "Enter open  n/N new  r rename  d delete  v view");
-    draw_dock();
+    if (!app_is_fullscreen(APP_EXPLORER))
+        draw_dock();
     if (g_explorer_menu) {
         int mx2 = g_explorer_menu_x, my2 = g_explorer_menu_y;
         soft_shadow(mx2, my2, 220, 240, 16);
@@ -32500,7 +32528,8 @@ static void run_explorer(void)
             g_ui_right_click_pending = 0;
             if (g_explorer_menu) {
                 g_explorer_menu = 0;
-            } else if (cy < TASKBAR_Y) {
+            } else if (cy < TASKBAR_Y ||
+                       app_is_fullscreen(APP_EXPLORER)) {
                 int item = explorer_item_at(cx, cy);
                 if (item >= 0)
                     g_explorer_selected = item;
@@ -32529,7 +32558,7 @@ static void run_explorer(void)
                 draw_explorer();
                 continue;
             }
-            if (cy >= TASKBAR_Y) {
+            if (cy >= TASKBAR_Y && !app_is_fullscreen(APP_EXPLORER)) {
                 if (!(cx >= taskbar_app_x(2) && cx < taskbar_app_x(2) + 40)) {  /* own icon toggles */
                     g_pending_click = 1;
                     g_pending_click_x = cx;
@@ -32543,7 +32572,10 @@ static void run_explorer(void)
                 break;
             }
             if (ctl == 1) {
-                g_explorer_max = !g_explorer_max;
+                if (app_is_fullscreen(APP_EXPLORER))
+                    g_app_fullscreen = APP_NONE;
+                else
+                    g_explorer_max = !g_explorer_max;
                 draw_explorer();
                 continue;
             }
@@ -32637,8 +32669,14 @@ static void run_explorer(void)
             continue;
         }
         if (ps2 == 2) {
-            if (app_super_key(key.unicode_char, 'e', 0))
-                break;
+            {
+                int r = app_super_key(key.unicode_char, 'e', 0,
+                                      APP_EXPLORER);
+                if (r == 2)
+                    draw_explorer();
+                else if (r)
+                    break;
+            }
             continue;
         }
         int entries[128];
@@ -32790,7 +32828,9 @@ static void compute_display_scale(void);
 
 static void settings_geom(int *x, int *y, int *w, int *h)
 {
-    if (g_settings_max) {
+    if (app_is_fullscreen(APP_SETTINGS)) {
+        fullscreen_rect(g_design_w, g_design_h, x, y, w, h);
+    } else if (g_settings_max) {
         *x = 16; *y = 54; *w = g_design_w - 32; *h = g_design_h - 120;
     } else {
         *x = 120; *y = 62; *w = 1040; *h = 580;
@@ -32853,7 +32893,7 @@ static void draw_settings(void)
 {
     slider_clear();
     mouse_hide();
-    if (!g_settings_fast) {
+    if (!g_settings_fast && !app_is_fullscreen(APP_SETTINGS)) {
         draw_background();
         draw_topbar("settings");
         draw_desktop_icons();
@@ -33219,7 +33259,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.66 - Powered by MASSANGO - built from scratch");
+                            "v1.15.67 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -33251,7 +33291,8 @@ static void draw_settings(void)
     }
     draw_text_clipped(cx, wy + wh - 40, cw, COL_FAINT,
                       "h/l change   Enter activate   Esc close");
-    draw_dock();
+    if (!app_is_fullscreen(APP_SETTINGS))
+        draw_dock();
     mouse_show();
 }
 static void settings_set_theme(int theme)
@@ -33377,7 +33418,7 @@ static void run_settings(void)
         if (g_ui_click_pending) {
             int px = g_ui_click_x, py = g_ui_click_y;
             g_ui_click_pending = 0;
-            if (py >= TASKBAR_Y) {
+            if (py >= TASKBAR_Y && !app_is_fullscreen(APP_SETTINGS)) {
                 if (!(px >= taskbar_app_x(4) && px < taskbar_app_x(4) + 40)) {
                     g_pending_click = 1;
                     g_pending_click_x = px;
@@ -33393,7 +33434,10 @@ static void run_settings(void)
                 break;
             }
             if (ctl == 1) {
-                g_settings_max = !g_settings_max;
+                if (app_is_fullscreen(APP_SETTINGS))
+                    g_app_fullscreen = APP_NONE;
+                else
+                    g_settings_max = !g_settings_max;
                 draw_settings();
                 continue;
             }
@@ -33609,8 +33653,14 @@ static void run_settings(void)
             continue;
         }
         if (ps2 == 2) {
-            if (app_super_key(key.unicode_char, 'i', 0))
-                break;
+            {
+                int r = app_super_key(key.unicode_char, 'i', 0,
+                                      APP_SETTINGS);
+                if (r == 2)
+                    draw_settings();
+                else if (r)
+                    break;
+            }
             continue;
         }
         if ((key.scan_code == 14 && g_ps2_alt) ||
@@ -33855,7 +33905,9 @@ static int g_browser_loading;
 static int g_link_rect_count;
 static void browser_geom(int *x, int *y, int *w, int *h)
 {
-    if (g_browser_max) {
+    if (app_is_fullscreen(APP_BROWSER)) {
+        fullscreen_rect(g_design_w, g_design_h, x, y, w, h);
+    } else if (g_browser_max) {
         *x = 16; *y = 54; *w = g_design_w - 32; *h = g_design_h - 120;
     } else {
         *x = 140; *y = 70; *w = 1000; *h = 560;
@@ -33933,9 +33985,11 @@ static void draw_browser_address(void)
 static void draw_browser(void)
 {
     mouse_hide();
-    draw_background();
-    draw_topbar("browser");
-    draw_desktop_icons();
+    if (!app_is_fullscreen(APP_BROWSER)) {
+        draw_background();
+        draw_topbar("browser");
+        draw_desktop_icons();
+    }
     int wx, wy, ww, wh;
     browser_geom(&wx, &wy, &ww, &wh);
     char title[160];
@@ -34334,7 +34388,8 @@ static void draw_browser(void)
                       g_browser_status);
     draw_text(wx + ww - 312, wy + wh - 26, 1, 0, COL_FAINT,
               "Ctrl+L  Ctrl+T 新規タブ  j/k スクロール");
-    draw_dock();
+    if (!app_is_fullscreen(APP_BROWSER))
+        draw_dock();
     mouse_show();
 }
 static void draw_browser_input(void)
@@ -34688,7 +34743,7 @@ static void run_browser_gui(const char *url)
         if (g_ui_click_pending) {
             int cx = g_ui_click_x, cy = g_ui_click_y;
             g_ui_click_pending = 0;
-            if (cy >= TASKBAR_Y) {
+            if (cy >= TASKBAR_Y && !app_is_fullscreen(APP_BROWSER)) {
                 if (!(cx >= taskbar_app_x(3) && cx < taskbar_app_x(3) + 40)) {
                     g_pending_click = 1;
                     g_pending_click_x = cx;
@@ -34739,7 +34794,10 @@ static void run_browser_gui(const char *url)
                     continue;
             }
             if (ctl == 1) {
-                g_browser_max = !g_browser_max;
+                if (app_is_fullscreen(APP_BROWSER))
+                    g_app_fullscreen = APP_NONE;
+                else
+                    g_browser_max = !g_browser_max;
                 draw_browser();
                 continue;
             }
@@ -34892,8 +34950,14 @@ static void run_browser_gui(const char *url)
         g_ime_context = g_browser_editing;
         int ps2 = ps2_keyboard_poll(&key);
         if (ps2 == 2) {
-            if (app_super_key(key.unicode_char, 'b', 0))
-                break;
+            {
+                int r = app_super_key(key.unicode_char, 'b', 0,
+                                      APP_BROWSER);
+                if (r == 2)
+                    draw_browser();
+                else if (r)
+                    break;
+            }
             continue;
         }
         if (!ps2 && read_key(g_st->con_in, &key) != 0) {
@@ -35055,7 +35119,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.66  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.67  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
