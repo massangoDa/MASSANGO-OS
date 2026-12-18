@@ -404,6 +404,14 @@ static int g_fps_target;
 static u64 g_last_present_tsc;
 static void present(void)
 {
+    /* Clamp even a dirty rect set directly by legacy callers: copying
+     * outside the buffers is never acceptable. */
+    if (g_dirty_x0 < 0) g_dirty_x0 = 0;
+    if (g_dirty_y0 < 0) g_dirty_y0 = 0;
+    if (g_dirty_x1 > (int)g_fb_w) g_dirty_x1 = (int)g_fb_w;
+    if (g_dirty_y1 > (int)g_fb_h) g_dirty_y1 = (int)g_fb_h;
+    if (g_dirty_x1 <= g_dirty_x0 || g_dirty_y1 <= g_dirty_y0)
+        g_dirty_x0 = g_dirty_y0 = g_dirty_x1 = g_dirty_y1 = 0;
     if (!g_back || !g_fb || g_dirty_x1 <= g_dirty_x0 || g_no_present)
         return;
     /* Frame pacing: hold presents to the target rate (30/60/120) so
@@ -666,6 +674,42 @@ static void apply_layout(void)
         g_win_h = g_design_h - 120;
     }
 }
+/* Keep the shell window (and remembered free geometry) on the
+ * logical desktop at any display scale. The 1280x720-era default
+ * (160,64,1056,560) sat partly off the 853x480 desktop at 150%
+ * with caption buttons unreachable. Merged from dev-muse 54ea4f7. */
+static void clamp_one_geometry(int *x, int *y, int *w, int *h)
+{
+    int max_w = g_design_w - 16;
+    int max_h = g_design_h - 48 - 40;   /* top bar .. taskbar */
+    if (max_w < 200) max_w = g_design_w;
+    if (max_h < 160) max_h = g_design_h - 48;
+    if (*w > max_w) *w = max_w;
+    if (*h > max_h) *h = max_h;
+    if (*w < 200) *w = 200;
+    if (*h < 160) *h = 160;
+    if (*x < 0) *x = 0;
+    if (*x + *w > g_design_w) *x = g_design_w - *w;
+    if (*x < 0) *x = 0;
+    if (*y < 40) *y = 40;
+    if (*y + *h > g_design_h - 48) *y = g_design_h - 48 - *h;
+    if (*y < 40) *y = 40;
+}
+static void clamp_shell_geometry(void)
+{
+    if (g_free_valid)
+        clamp_one_geometry(&g_free_x, &g_free_y, &g_free_w, &g_free_h);
+    if (g_tiling) {
+        apply_layout();
+        return;
+    }
+    if (g_win_max) {
+        g_win_x = 16; g_win_y = 54;
+        g_win_w = g_design_w - 32; g_win_h = g_design_h - 120;
+        return;
+    }
+    clamp_one_geometry(&g_win_x, &g_win_y, &g_win_w, &g_win_h);
+}
 static int g_dock_active = -1;
 static int g_have_ip;
 static int g_theme = 0;          /* 0 bloom, 1 sunset, 2 graphite */
@@ -707,6 +751,12 @@ static void mouse_hide(void);
 static void mouse_show(void);
 static void mark_dirty(int x, int y, int w, int h)
 {
+    if (w <= 0 || h <= 0)
+        return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > (int)g_fb_w) w = (int)g_fb_w - x;
+    if (y + h > (int)g_fb_h) h = (int)g_fb_h - y;
     if (w <= 0 || h <= 0)
         return;
     if (g_dirty_x1 <= g_dirty_x0) {
@@ -800,7 +850,14 @@ static void fill_rect_px(int x, int y, int w, int h, u32 rgb)
 /* design-space rect (1280x720) */
 static void rect(int x, int y, int w, int h, u32 rgb)
 {
-    fill_rect_px(sx(x), sy(y), sw(w), sw(h), rgb);
+    if (w <= 0 || h <= 0)
+        return;
+    /* Size from scaled edges so adjacent rects tile exactly with no
+     * 1px seam (sw(w) alone can be a pixel short); keep a 1px
+     * minimum so thin lines survive below 100% scale. */
+    int pw = sx(x + w) - sx(x);
+    int ph = sy(y + h) - sy(y);
+    fill_rect_px(sx(x), sy(y), pw < 1 ? 1 : pw, ph < 1 ? 1 : ph, rgb);
 }
 
 static void frame(int x, int y, int w, int h, int t, u32 rgb)
@@ -828,6 +885,8 @@ static void blend_px(int px, int py, u32 rgb, int alpha)
 {
     if (alpha <= 0 || !g_back)
         return;
+    if (px < 0 || py < 0 || px >= (int)g_fb_w || py >= (int)g_fb_h)
+        return;
     if (alpha > 255) alpha = 255;
     u32 *dstp = g_back + (u64)py * g_fb_pitch + px;
     u32 dst = *dstp;
@@ -845,6 +904,12 @@ static void blend_px(int px, int py, u32 rgb, int alpha)
 }
 static void mark_dirty_rect(int x0, int y0, int x1, int y1)
 {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)g_fb_w) x1 = (int)g_fb_w;
+    if (y1 > (int)g_fb_h) y1 = (int)g_fb_h;
+    if (x1 <= x0 || y1 <= y0)
+        return;
     if (g_dirty_x1 <= g_dirty_x0) {
         g_dirty_x0 = x0; g_dirty_y0 = y0; g_dirty_x1 = x1; g_dirty_y1 = y1;
     } else {
@@ -857,6 +922,12 @@ static void mark_dirty_rect(int x0, int y0, int x1, int y1)
 static void blend_span(int px, int py, int count, u32 rgb, int alpha)
 {
     if (count <= 0 || alpha <= 0 || !g_back)
+        return;
+    if (py < 0 || py >= (int)g_fb_h)
+        return;
+    if (px < 0) { count += px; px = 0; }
+    if (px + count > (int)g_fb_w) count = (int)g_fb_w - px;
+    if (count <= 0)
         return;
     if (alpha > 255) alpha = 255;
     u32 *dst = g_back + (u64)py * g_fb_pitch + px;
@@ -906,13 +977,11 @@ static void rounded_rect_alpha(int x, int y, int w, int h, int radius,
     int r = sw(radius);
     if (r > (x1 - x0) / 2) r = (x1 - x0) / 2;
     if (r > (y1 - y0) / 2) r = (y1 - y0) / 2;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int)g_fb_w) x1 = (int)g_fb_w;
-    if (y1 > (int)g_fb_h) y1 = (int)g_fb_h;
     if (cursor_overlaps(x0, y0, x1 - x0, y1 - y0))
         mouse_hide();
-    for (int py = y0; py < y1; py++) {
+    int py0 = y0 < 0 ? 0 : y0;
+    int py1 = y1 > (int)g_fb_h ? (int)g_fb_h : y1;
+    for (int py = py0; py < py1; py++) {
         int inset = corner_inset(py, y0, y1, r);
         blend_span(x0 + inset, py, (x1 - x0) - inset * 2, rgb, alpha);
         if (inset > 0) {
@@ -935,13 +1004,11 @@ static void rounded_frame_alpha(int x, int y, int w, int h, int radius,
     int r = sw(radius);
     if (r > (x1 - x0) / 2) r = (x1 - x0) / 2;
     if (r > (y1 - y0) / 2) r = (y1 - y0) / 2;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int)g_fb_w) x1 = (int)g_fb_w;
-    if (y1 > (int)g_fb_h) y1 = (int)g_fb_h;
     if (cursor_overlaps(x0, y0, x1 - x0, y1 - y0))
         mouse_hide();
-    for (int py = y0; py < y1; py++) {
+    int py0 = y0 < 0 ? 0 : y0;
+    int py1 = y1 > (int)g_fb_h ? (int)g_fb_h : y1;
+    for (int py = py0; py < py1; py++) {
         int inset = corner_inset(py, y0, y1, r);
         int inner_inset = corner_inset(py, y0 + 1, y1 - 1,
                                        r > 0 ? r - 1 : 0);
@@ -970,7 +1037,9 @@ static void rounded_gradient(int x, int y, int w, int h, int radius,
     int r = sw(radius);
     if (r > (x1 - x0) / 2) r = (x1 - x0) / 2;
     if (r > (y1 - y0) / 2) r = (y1 - y0) / 2;
-    for (int py = y0; py < y1; py++) {
+    int py0 = y0 < 0 ? 0 : y0;
+    int py1 = y1 > (int)g_fb_h ? (int)g_fb_h : y1;
+    for (int py = py0; py < py1; py++) {
         int t = (y1 - y0) > 1 ? (py - y0) * 255 / (y1 - y0 - 1) : 0;
         int rr = (int)((top_rgb >> 16) & 0xff) +
                  ((int)((bot_rgb >> 16) & 0xff) -
@@ -5503,7 +5572,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.42)\r\n"
+                   "MASSANGO-Browser/1.15.43)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22107,7 +22176,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.42"
+#define MASSANGO_VERSION "1.15.43"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -23545,7 +23614,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.42 x86_64 uefi");
+        print_line("MASSANGO 1.15.43 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -24023,7 +24092,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.42 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.43 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -24323,9 +24392,23 @@ static void do_dhcp(void);
 
 static void popup_rect(int *x, int *y, int *w, int *h)
 {
-    if (g_popup == 1) { *x = 904; *y = 342; *w = 360; *h = 316; }
-    else if (g_popup == 2) { *x = 884; *y = 186; *w = 380; *h = 472; }
-    else { *x = g_popup_x; *y = g_popup_y; *w = 270; *h = 256; }
+    /* Calendar / quick-settings anchor bottom-right above the
+     * taskbar (identical to the old fixed 1280x720 spots at 100%);
+     * fixed coordinates landed fully off-screen at 125%/150%. */
+    if (g_popup == 1) { *w = 360; *h = 316; }
+    else if (g_popup == 2) { *w = 380; *h = 472; }
+    else { *x = g_popup_x; *y = g_popup_y; *w = 270; *h = 256;
+           if (*x + *w > g_design_w) *x = g_design_w - *w;
+           if (*y + *h > g_design_h) *y = g_design_h - *h;
+           if (*x < 0) *x = 0;
+           if (*y < 0) *y = 0;
+           return; }
+    if (*w > g_design_w - 32) *w = g_design_w - 32;
+    if (*h > g_design_h - 62) *h = g_design_h - 62;
+    *x = g_design_w - 16 - *w;
+    *y = g_design_h - 62 - *h;
+    if (*x < 0) *x = 0;
+    if (*y < 0) *y = 0;
 }
 /* Slider drag: draw sites register their rect + kind; mouse_poll
  * starts a drag on press and tracks while the button is held.
@@ -25013,7 +25096,8 @@ static void taskbar_tooltip_update(int dx, int dy)
     int w = text_width(1, 0, text) + 28;
     int x = dx - w / 2;
     if (x < 8) x = 8;
-    if (x + w > 1272) x = 1272 - w;
+    if (x + w > g_design_w - 8) x = g_design_w - 8 - w;
+    if (x < 8) x = 8;
     int y = TASKBAR_Y - 54;
     mouse_hide();
     tooltip_save(x - 2, y - 2, w + 4, 48);
@@ -25381,8 +25465,10 @@ static void mouse_poll(void)
                 int nh = g_drag_start_h + (dy - g_drag_start_y);
                 if (nw < 420) nw = 420;
                 if (nh < 260) nh = 260;
-                if (g_win_x + nw > 1272) nw = 1272 - g_win_x;
-                if (g_win_y + nh > 664) nh = 664 - g_win_y;
+                if (g_win_x + nw > g_design_w - 8)
+                    nw = g_design_w - 8 - g_win_x;
+                if (g_win_y + nh > g_design_h - 56)
+                    nh = g_design_h - 56 - g_win_y;
                 if (nw != g_win_w || nh != g_win_h) {
                     g_win_w = nw;
                     g_win_h = nh;
@@ -28127,7 +28213,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.42 - Powered by MASSANGO - built from scratch");
+                            "v1.15.43 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -29963,7 +30049,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.42  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.43  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
@@ -30165,6 +30251,7 @@ static void compute_display_scale(void)
     if (g_scale256 < 48) g_scale256 = 48;
     g_xoff = ((int)g_fb_w - (g_design_w * g_scale256) / 256) / 2;
     g_yoff = ((int)g_fb_h - (g_design_h * g_scale256) / 256) / 2;
+    clamp_shell_geometry();
 }
 static void apply_cursor_pref(void)
 {
