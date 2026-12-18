@@ -1800,6 +1800,14 @@ static void draw_app_icon(int cx, int cy, int s, int kind)
         circle_aa(cx - s / 4, cy - s / 4, 3, 0xe8edf2, 255);
         rounded_rect(cx + s / 3, cy - s, s * 2 / 3, s / 2, 2,
                      0xe5484d);
+    } else if (kind == 19) {            /* piano keys */
+        rounded_rect(cx - s, cy - s, s * 2, s * 2, 4, 0xe8edf2);
+        for (int i = 1; i < 4; i++)
+            rect(cx - s + i * s / 2, cy - s, 1, s * 2, 0x9fb0c0);
+        for (int i = 0; i < 3; i++)
+            if (i != 1)
+                rounded_rect(cx - s + (i + 1) * s / 2 - s / 6,
+                             cy - s, s / 3, s * 6 / 5, 2, 0x11161f);
     } else {                            /* settings gear */
         for (int i = 0; i < 8; i++) {
             static const int dx8[8] = {0, 7, 10, 7, 0, -7, -10, -7};
@@ -3773,7 +3781,7 @@ static const char *const g_commands[] = {
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
     "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
-    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines",
+    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano",
     NULL
 };
 
@@ -5603,7 +5611,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.47)\r\n"
+                   "MASSANGO-Browser/1.15.48)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22310,7 +22318,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.47"
+#define MASSANGO_VERSION "1.15.48"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -24416,6 +24424,379 @@ static void do_calc(const char *arg)
     sappend(line, num);
     print_line(line);
 }
+/* --- Piano: keyboard-first instrument over the HDA output -----------
+ * Rotation (b) audio / (a) GUI apps: a playable piano so the HDA
+ * path gets exercised musically, not only by beep/play demo.
+ * A W S E D F T G Y H U J K O L P ; ' is C..F (white/black like a
+ * real keyboard), Z/X shift octave, Tab cycles note length, R
+ * records up to 64 notes, Space plays them back, M plays a built-in
+ * melody, C clears the recording, Esc/q quits. Pure core (key map,
+ * frequencies, note names, record state, demo melody) is
+ * host-tested in tools/piano_test.c. Notes are single sine tones
+ * through hda_beep, so playback blocks per note; Esc stops a
+ * recording/demo playback between notes. */
+#define PIANO_REC_MAX 64
+#define PIANO_OCT_MIN 2
+#define PIANO_OCT_MAX 6
+enum {
+    PIANO_NONE = 0, PIANO_NOTE, PIANO_OCTAVE, PIANO_DUR,
+    PIANO_REC, PIANO_PLAY, PIANO_DEMO, PIANO_CLEAR
+};
+typedef struct {
+    int octave;                 /* base octave of the A key (C) */
+    int dur_idx;                /* index into g_piano_durs */
+    int last_midi;              /* -1 before the first note */
+    int recording;
+    int rec[PIANO_REC_MAX];     /* recorded MIDI notes */
+    int rec_len;
+    int audio_ok;               /* -1 unknown, 0 no output, 1 ok */
+} piano_state;
+static const int g_piano_durs[3] = {220, 450, 900};
+static const char g_piano_keys[] = "awsedftgyhujkolp;'";
+#define PIANO_KEY_COUNT 18      /* semitones C..F above the base C */
+
+static void piano_init(piano_state *st)
+{
+    st->octave = 4;
+    st->dur_idx = 1;
+    st->last_midi = -1;
+    st->recording = 0;
+    st->rec_len = 0;
+    st->audio_ok = -1;
+}
+/* Semitone offset from the base C for a typing key, or -1. */
+static int piano_key_semitone(int key)
+{
+    if (key >= 'A' && key <= 'Z')
+        key = key - 'A' + 'a';
+    for (int i = 0; i < PIANO_KEY_COUNT; i++)
+        if (g_piano_keys[i] == key)
+            return i;
+    return -1;
+}
+static __attribute__((unused)) int piano_is_black(int semitone)  /* draw uses tables; host test checks pattern */
+{
+    int pc = semitone % 12;
+    return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
+}
+/* Equal-temperament frequency (Hz, rounded) for a MIDI note.
+ * Octave-4 table scaled by powers of two; A4 = 440 exactly. */
+static int piano_freq(int midi)
+{
+    static const int base[12] = {
+        262, 277, 294, 311, 330, 349, 370, 392, 415, 440, 466, 494
+    };
+    if (midi < 12 || midi > 119)
+        return 0;
+    int pc = midi % 12;
+    int oct = midi / 12 - 1;
+    if (oct >= 4)
+        return base[pc] << (oct - 4);
+    int shift = 4 - oct;
+    return (base[pc] + (1 << (shift - 1))) >> shift;
+}
+/* "C4" / "F#5" into buf (needs 5 bytes). */
+static void piano_note_name(int midi, char *buf)
+{
+    static const char *const names[12] = {
+        "C", "C#", "D", "D#", "E", "F",
+        "F#", "G", "G#", "A", "A#", "B"
+    };
+    if (midi < 12 || midi > 119) {
+        buf[0] = '?';
+        buf[1] = 0;
+        return;
+    }
+    const char *n = names[midi % 12];
+    int i = 0;
+    while (n[i]) {
+        buf[i] = n[i];
+        i++;
+    }
+    buf[i++] = (char)('0' + midi / 12 - 1);
+    buf[i] = 0;
+}
+/* Built-in melody (Twinkle Twinkle, public domain): semitone
+ * offsets from the base C and lengths in beats. */
+static const short g_piano_demo_off[42] = {
+    0, 0, 7, 7, 9, 9, 7, 5, 5, 4, 4, 2, 2, 0,
+    7, 7, 5, 5, 4, 4, 2, 7, 7, 5, 5, 4, 4, 2,
+    0, 0, 7, 7, 9, 9, 7, 5, 5, 4, 4, 2, 2, 0
+};
+static const short g_piano_demo_beats[42] = {
+    1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2,
+    1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2,
+    1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2
+};
+static int piano_demo_count(void) { return 42; }
+static int piano_demo_note(int i, int *offset, int *beats)
+{
+    if (i < 0 || i >= piano_demo_count())
+        return 0;
+    *offset = g_piano_demo_off[i];
+    *beats = g_piano_demo_beats[i];
+    return 1;
+}
+/* One key press -> action for the GUI loop. On PIANO_NOTE the note
+ * is in st->last_midi (and appended to the recording if armed). */
+static int piano_key(piano_state *st, int key)
+{
+    if (key >= 'A' && key <= 'Z')
+        key = key - 'A' + 'a';
+    int semi = piano_key_semitone(key);
+    if (semi >= 0) {
+        int midi = (st->octave + 1) * 12 + semi;
+        st->last_midi = midi;
+        if (st->recording && st->rec_len < PIANO_REC_MAX) {
+            st->rec[st->rec_len++] = midi;
+            if (st->rec_len >= PIANO_REC_MAX)
+                st->recording = 0;      /* full: stop, keep notes */
+        }
+        return PIANO_NOTE;
+    }
+    if (key == 'z' || key == ',' || key == '-') {
+        if (st->octave <= PIANO_OCT_MIN)
+            return PIANO_NONE;
+        st->octave--;
+        return PIANO_OCTAVE;
+    }
+    if (key == 'x' || key == '.' || key == '+' || key == '=') {
+        if (st->octave >= PIANO_OCT_MAX)
+            return PIANO_NONE;
+        st->octave++;
+        return PIANO_OCTAVE;
+    }
+    if (key == '\t') {
+        st->dur_idx = (st->dur_idx + 1) % 3;
+        return PIANO_DUR;
+    }
+    if (key >= '1' && key <= '3') {
+        st->dur_idx = key - '1';
+        return PIANO_DUR;
+    }
+    if (key == 'r') {
+        if (!st->recording && st->rec_len >= PIANO_REC_MAX)
+            st->rec_len = 0;    /* full recording: start over */
+        st->recording = !st->recording;
+        return PIANO_REC;
+    }
+    if (key == 'c') {
+        st->recording = 0;
+        st->rec_len = 0;
+        return PIANO_CLEAR;
+    }
+    if (key == ' ' || key == '\r' || key == '\n') {
+        if (!st->rec_len)
+            return PIANO_NONE;
+        st->recording = 0;
+        return PIANO_PLAY;
+    }
+    if (key == 'm') {
+        st->recording = 0;
+        return PIANO_DEMO;
+    }
+    return PIANO_NONE;
+}
+
+static void piano_draw(const piano_state *st, int active_midi)
+{
+    /* Window clamps to the logical desktop so it stays on-screen
+     * at 125%/150% display scale (853x480 design units). */
+    int ww = g_design_w - 32 < 880 ? g_design_w - 32 : 880;
+    int wh = g_design_h - 110 < 520 ? g_design_h - 110 : 520;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Piano");
+    char line[128];
+    scopy(line, "octave ");
+    fmt_num(line, (int)sizeof(line), st->octave);
+    sappend(line, "   length ");
+    fmt_num(line, (int)sizeof(line), g_piano_durs[st->dur_idx]);
+    sappend(line, "ms   vol ");
+    fmt_num(line, (int)sizeof(line), g_hda_volume);
+    sappend(line, g_muted ? "% muted" : "%");
+    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
+              COL_DIM, line);
+    /* display strip: last note, recording state, audio state */
+    int dx = wx + 28, dy = wy + 66, dw = ww - 56;
+    rounded_rect(dx, dy, dw, 68, 14, 0x0d141f);
+    if (st->last_midi >= 0) {
+        char name[8];
+        piano_note_name(st->last_midi, name);
+        draw_text(dx + 20, dy + 14, 2, 0, COL_TEXT, name);
+        scopy(line, "");
+        fmt_num(line, (int)sizeof(line), piano_freq(st->last_midi));
+        sappend(line, " Hz");
+        draw_text(dx + 20 + text_width(2, 0, name) + 16, dy + 26, 1,
+                  0, COL_DIM, line);
+    } else {
+        draw_text(dx + 20, dy + 26, 1, 0, COL_DIM,
+                  "Play: A W S E D F T G Y H U J K O L P ; '");
+    }
+    const char *status;
+    u32 status_col = COL_DIM;
+    char status_buf[96];
+    if (st->audio_ok == 0) {
+        status = "no audio output - run `audio` in the shell";
+        status_col = 0xe5484d;
+    } else if (st->recording) {
+        scopy(status_buf, "REC ");
+        fmt_num(status_buf, (int)sizeof(status_buf), st->rec_len);
+        sappend(status_buf, "/64");
+        status = status_buf;
+        status_col = 0xe5484d;
+    } else if (st->rec_len) {
+        scopy(status_buf, "recorded ");
+        fmt_num(status_buf, (int)sizeof(status_buf), st->rec_len);
+        sappend(status_buf, " notes - Space plays, C clears");
+        status = status_buf;
+    } else {
+        status = "R records, M plays a melody";
+    }
+    draw_text(dx + dw - 20 - text_width(1, 0, status), dy + 26, 1, 0,
+              status_col, status);
+    /* keys: 11 white (C..F), 7 black between them */
+    static const int white_semi[11] = {
+        0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17
+    };
+    static const int black_semi[7] = {1, 3, 6, 8, 10, 13, 15};
+    static const int black_after[7] = {0, 1, 3, 4, 5, 7, 8};
+    int base = (st->octave + 1) * 12;
+    int kx = dx, ky = wy + 150;
+    int white_w = dw / 11;
+    int kh = wh - 150 - 56;
+    if (kh > 250)
+        kh = 250;
+    if (kh < 90)
+        kh = 90;
+    for (int i = 0; i < 11; i++) {
+        int semi = white_semi[i];
+        int lit = active_midi == base + semi;
+        int x = kx + i * white_w;
+        rounded_rect(x + 1, ky, white_w - 2, kh, 6,
+                     lit ? COL_ACCENT : 0xe8edf2);
+        char name[8];
+        piano_note_name(base + semi, name);
+        draw_text(x + white_w / 2 - text_width(1, 0, name) / 2,
+                  ky + kh - 44, 1, 0, 0x55636f, name);
+        char label[2] = {g_piano_keys[semi], 0};
+        if (label[0] >= 'a' && label[0] <= 'z')
+            label[0] = (char)(label[0] - 'a' + 'A');
+        draw_text(x + white_w / 2 - text_width(1, 0, label) / 2,
+                  ky + kh - 24, 1, 0, 0x1a2432, label);
+        if (semi == 0 || semi == 12)   /* mark the Cs */
+            circle_aa(x + white_w / 2, ky + kh - 58, 3, COL_GOLD,
+                      255);
+    }
+    int black_w = white_w * 3 / 5;
+    int black_h = kh * 3 / 5;
+    for (int i = 0; i < 7; i++) {
+        int semi = black_semi[i];
+        int lit = active_midi == base + semi;
+        int x = kx + (black_after[i] + 1) * white_w - black_w / 2;
+        rounded_rect(x, ky, black_w, black_h, 5,
+                     lit ? COL_ACCENT : 0x11161f);
+        char label[2] = {g_piano_keys[semi], 0};
+        if (label[0] >= 'a' && label[0] <= 'z')
+            label[0] = (char)(label[0] - 'a' + 'A');
+        draw_text(x + black_w / 2 - text_width(1, 0, label) / 2,
+                  ky + black_h - 22, 1, 0,
+                  lit ? 0x1a2432 : COL_DIM, label);
+    }
+    const char *foot = "A-' play   Z/X octave   Tab length   "
+                       "R record   Space play   M melody   Esc quit";
+    if (text_width(1, 0, foot) > ww - 40)
+        foot = "A-' play  Z/X octave  R rec  Space play  Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+/* 1 when Esc/q is waiting (stops playback between notes). */
+static int piano_quit_pending(efi_read_key read_key)
+{
+    efi_input_key key;
+    int ps2 = ps2_keyboard_poll(&key);
+    if (ps2 == 1 || (!ps2 && read_key(g_st->con_in, &key) == 0))
+        return key.scan_code == 0x17 || key.unicode_char == 'q' ||
+               key.unicode_char == 'Q';
+    return 0;
+}
+static void piano_play_midi(piano_state *st, int midi, int ms)
+{
+    st->last_midi = midi;
+    piano_draw(st, midi);       /* key lit while it sounds */
+    st->audio_ok = hda_beep(piano_freq(midi), ms) ? 1 : 0;
+    piano_draw(st, -1);
+}
+static void run_piano(void)
+{
+    if (!g_graphics) {
+        print_line("piano: needs the graphical desktop");
+        return;
+    }
+    static piano_state st;
+    piano_init(&st);
+    piano_draw(&st, -1);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* keys must stay ASCII */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            int act = ch < 128 ? piano_key(&st, (int)ch) : PIANO_NONE;
+            if (act == PIANO_NOTE) {
+                piano_play_midi(&st, st.last_midi,
+                                g_piano_durs[st.dur_idx]);
+            } else if (act == PIANO_PLAY) {
+                for (int i = 0; i < st.rec_len; i++) {
+                    piano_play_midi(&st, st.rec[i],
+                                    g_piano_durs[st.dur_idx]);
+                    if (piano_quit_pending(read_key))
+                        break;
+                }
+            } else if (act == PIANO_DEMO) {
+                int base = (st.octave + 1) * 12;
+                for (int i = 0; i < piano_demo_count(); i++) {
+                    int off, beats;
+                    piano_demo_note(i, &off, &beats);
+                    piano_play_midi(&st, base + off, beats * 300);
+                    if (piano_quit_pending(read_key))
+                        break;
+                }
+            } else if (act != PIANO_NONE) {
+                piano_draw(&st, -1);
+            }
+        }
+        stall_ms(4);
+    }
+    char line[96];
+    scopy(line, "piano: quit");
+    if (st.rec_len) {
+        sappend(line, "  (");
+        fmt_num(line, (int)sizeof(line), st.rec_len);
+        sappend(line, " notes were recorded)");
+    }
+    if (st.audio_ok == 0)
+        sappend(line, "  - no audio output (run audio)");
+    print_line(line);
+    redraw_shell_full();
+}
+
 static void execute(const char *cmdline)
 {
     fs_init();
@@ -24450,6 +24831,7 @@ static void execute(const char *cmdline)
         print_line("games: mines  (Minesweeper; Enter open/chord, F flag, R restart)");
         print_line("apps: clock  (analog clock / stopwatch / timer, Tab modes, Esc quit)");
         print_line("apps: calc   (GUI calculator; calc 1+2*3 evaluates in shell)");
+        print_line("apps: piano  (A-' play, Z/X octave, R record, Space play, M melody)");
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
@@ -24477,7 +24859,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.47 x86_64 uefi");
+        print_line("MASSANGO 1.15.48 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -24883,6 +25265,8 @@ static void execute(const char *cmdline)
         run_mines();
     } else if (seq(cmd, "calc")) {
         do_calc(arg);
+    } else if (seq(cmd, "piano")) {
+        run_piano();
     } else if (seq(cmd, "uptime")) {
         char line[LINE_LEN];
         scopy(line, "up ");
@@ -24957,7 +25341,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.47 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.48 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -25004,7 +25388,7 @@ static int command_opens_own_window(const char *cmd)
 {
     static const char *const names[] = {
         "explorer", "settings", "launcher", "lock", "browser",
-        "chrome", "google-chrome", "snake", "clock", "mines", "calc",
+        "chrome", "google-chrome", "snake", "clock", "mines", "calc", "piano",
     };
     for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
         const char *name = names[i];
@@ -27499,6 +27883,7 @@ static const launcher_app g_launcher_all[] = {
     {"Neofetch", "System info", "neofetch", 8, 0x173a36, 1},
     {"Clock", "Clock / stopwatch / timer", "clock", 17, 0x1a2f3a, 0},
     {"Mines", "Minesweeper game", "mines", 18, 0x2a2438, 0},
+    {"Piano", "Play / record / melody", "piano", 19, 0x2a2f3a, 0},
     {"Help", "Command list", "help", 8, 0x2a3648, 1},
     {"IP address", "Network status", "ip", 9, 0x173a36, 1},
     {"DHCP", "Get an IP address", "dhcp", 9, 0x173a36, 1},
@@ -29079,7 +29464,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.47 - Powered by MASSANGO - built from scratch");
+                            "v1.15.48 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -30915,7 +31300,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.47  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.48  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
