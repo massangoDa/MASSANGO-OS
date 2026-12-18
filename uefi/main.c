@@ -5603,7 +5603,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.46)\r\n"
+                   "MASSANGO-Browser/1.15.47)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22310,7 +22310,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.46"
+#define MASSANGO_VERSION "1.15.47"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -23992,14 +23992,58 @@ static void apply_theme(int theme)
     }
 }
 
-/* calc: integer expression evaluator (+ - * / % parentheses, unary -) */
+/* calc: integer expression evaluator (+ - * / % parentheses, unary -).
+ * Overflow is an error, never a wrapped value: digit runs, unary
+ * minus, + - * and INT64_MIN / -1 are all range-checked. The pure
+ * core (calc_eval + the GUI key state machine below) is host-tested
+ * in tools/calc_test.c. */
+#define CALC_I64_MAX 9223372036854775807LL
+#define CALC_I64_MIN (-CALC_I64_MAX - 1)
 static const char *g_calc_p;
 static int g_calc_error;
+static i64 calc_checked_add(i64 a, i64 b)
+{
+    if ((b > 0 && a > CALC_I64_MAX - b) ||
+        (b < 0 && a < CALC_I64_MIN - b)) {
+        g_calc_error = 1;
+        return 0;
+    }
+    return a + b;
+}
+static i64 calc_checked_sub(i64 a, i64 b)
+{
+    if ((b < 0 && a > CALC_I64_MAX + b) ||
+        (b > 0 && a < CALC_I64_MIN + b)) {
+        g_calc_error = 1;
+        return 0;
+    }
+    return a - b;
+}
+static i64 calc_checked_mul(i64 a, i64 b)
+{
+    if (a != 0 && b != 0) {
+        if ((a == CALC_I64_MIN && b == -1) ||
+            (b == CALC_I64_MIN && a == -1) ||
+            (a > 0 && b > 0 && a > CALC_I64_MAX / b) ||
+            (a > 0 && b < 0 && b < CALC_I64_MIN / a) ||
+            (a < 0 && b > 0 && a < CALC_I64_MIN / b) ||
+            (a < 0 && b < 0 && a < CALC_I64_MAX / b)) {
+            g_calc_error = 1;
+            return 0;
+        }
+    }
+    return a * b;
+}
 static i64 calc_expr(void);
 static i64 calc_factor(void)
 {
     while (*g_calc_p == ' ') g_calc_p++;
-    if (*g_calc_p == '-') { g_calc_p++; return -calc_factor(); }
+    if (*g_calc_p == '-') {
+        g_calc_p++;
+        i64 v = calc_factor();
+        if (v == CALC_I64_MIN) { g_calc_error = 1; return 0; }
+        return -v;
+    }
     if (*g_calc_p == '+') { g_calc_p++; return calc_factor(); }
     if (*g_calc_p == '(') {
         g_calc_p++;
@@ -24014,8 +24058,14 @@ static i64 calc_factor(void)
         return 0;
     }
     i64 v = 0;
-    while (*g_calc_p >= '0' && *g_calc_p <= '9')
-        v = v * 10 + (*g_calc_p++ - '0');
+    while (*g_calc_p >= '0' && *g_calc_p <= '9') {
+        int d = *g_calc_p++ - '0';
+        if (v > (CALC_I64_MAX - d) / 10) {
+            g_calc_error = 1;
+            return 0;
+        }
+        v = v * 10 + d;
+    }
     return v;
 }
 static i64 calc_term(void)
@@ -24028,8 +24078,11 @@ static i64 calc_term(void)
             return v;
         g_calc_p++;
         i64 rhs = calc_factor();
-        if (op == '*') v *= rhs;
-        else if (rhs == 0) { g_calc_error = 1; return 0; }
+        if (op == '*') v = calc_checked_mul(v, rhs);
+        else if (rhs == 0 || (v == CALC_I64_MIN && rhs == -1)) {
+            g_calc_error = 1;
+            return 0;
+        }
         else if (op == '/') v /= rhs;
         else v %= rhs;
     }
@@ -24044,41 +24097,323 @@ static i64 calc_expr(void)
             return v;
         g_calc_p++;
         i64 rhs = calc_term();
-        v = op == '+' ? v + rhs : v - rhs;
+        v = op == '+' ? calc_checked_add(v, rhs)
+                      : calc_checked_sub(v, rhs);
     }
+}
+/* Evaluate a whole expression; 1 = ok (*out set), 0 = bad/overflow. */
+static int calc_eval(const char *expr, i64 *out)
+{
+    if (!expr[0])
+        return 0;
+    g_calc_p = expr;
+    g_calc_error = 0;
+    i64 v = calc_expr();
+    while (*g_calc_p == ' ') g_calc_p++;
+    if (g_calc_error || *g_calc_p)
+        return 0;
+    *out = v;
+    return 1;
+}
+/* Decimal text for an i64 (INT64_MIN included) into buf[24+]. */
+static void calc_fmt_i64(char *buf, i64 v)
+{
+    char tmp[24];
+    int n = 0, pos = 0;
+    u64 u = v < 0 ? (u64)(-(v + 1)) + 1 : (u64)v;
+    if (v < 0)
+        buf[pos++] = '-';
+    if (u == 0)
+        tmp[n++] = '0';
+    while (u > 0) {
+        tmp[n++] = (char)('0' + (int)(u % 10));
+        u /= 10;
+    }
+    while (n > 0)
+        buf[pos++] = tmp[--n];
+    buf[pos] = 0;
+}
+
+/* --- Calc GUI: keyboard-first calculator window ----------------------
+ * `calc` with no argument opens it; `calc 1+2*3` still prints in the
+ * shell. Type digits/operators, Enter or = evaluates, Backspace
+ * edits, C clears, Esc/q quits. A live preview shows the value of
+ * the expression so far. After "=", an operator continues from the
+ * result and a digit starts a new expression. */
+#define CALC_EXPR_MAX 63
+typedef struct {
+    char expr[CALC_EXPR_MAX + 1];
+    i64 result;
+    int evaluated;      /* expr was just evaluated; result is shown */
+    int error;          /* last evaluation failed */
+} calc_state;
+static void calc_state_clear(calc_state *st)
+{
+    st->expr[0] = 0;
+    st->result = 0;
+    st->evaluated = 0;
+    st->error = 0;
+}
+static int calc_is_op(char c)
+{
+    return c == '+' || c == '-' || c == '*' || c == '/' || c == '%';
+}
+static int calc_append(calc_state *st, char c)
+{
+    int n = slen(st->expr);
+    if (n >= CALC_EXPR_MAX)
+        return 0;
+    st->expr[n] = c;
+    st->expr[n + 1] = 0;
+    return 1;
+}
+/* Feed one key: digit, operator, '(' ')' '=' 'C' or '\b'.
+ * Returns 1 when the display changed. */
+static int calc_key(calc_state *st, int key)
+{
+    if (key == 'C' || key == 'c') {
+        if (!st->expr[0] && !st->evaluated && !st->error)
+            return 0;
+        calc_state_clear(st);
+        return 1;
+    }
+    if (key == '\b') {
+        if (st->error || st->evaluated) {
+            st->error = 0;
+            st->evaluated = 0;
+            if (st->expr[0])
+                st->expr[slen(st->expr) - 1] = 0;
+            return 1;
+        }
+        int n = slen(st->expr);
+        if (!n)
+            return 0;
+        st->expr[n - 1] = 0;
+        return 1;
+    }
+    if (key == '=') {
+        if (!st->expr[0] || st->evaluated)
+            return 0;
+        i64 v;
+        if (calc_eval(st->expr, &v)) {
+            st->result = v;
+            st->evaluated = 1;
+            st->error = 0;
+        } else {
+            st->error = 1;
+            st->evaluated = 0;
+        }
+        return 1;
+    }
+    int digit = key >= '0' && key <= '9';
+    if (!digit && !calc_is_op((char)key) && key != '(' && key != ')')
+        return 0;
+    if (st->error) {
+        if (!digit && key != '(' && key != '-')
+            return 0;
+        calc_state_clear(st);
+    } else if (st->evaluated) {
+        if (digit || key == '(') {
+            calc_state_clear(st);
+        } else if (calc_is_op((char)key)) {
+            calc_fmt_i64(st->expr, st->result);
+            st->evaluated = 0;
+        } else {
+            return 0;           /* ')' right after a result */
+        }
+    }
+    int n = slen(st->expr);
+    char prev = n ? st->expr[n - 1] : 0;
+    if (key == ')') {
+        int open = 0;
+        for (int i = 0; st->expr[i]; i++) {
+            if (st->expr[i] == '(') open++;
+            else if (st->expr[i] == ')') open--;
+        }
+        if (open <= 0 || (!(prev >= '0' && prev <= '9') && prev != ')'))
+            return 0;
+        return calc_append(st, ')');
+    }
+    if (key == '(') {
+        if ((prev >= '0' && prev <= '9') || prev == ')') {
+            if (!calc_append(st, '*'))
+                return 0;
+        }
+        return calc_append(st, '(');
+    }
+    if (digit && prev == ')') {
+        if (!calc_append(st, '*'))
+            return 0;
+    }
+    if (calc_is_op((char)key)) {
+        if (!n || prev == '(') {
+            if (key != '-')
+                return 0;       /* only unary minus may lead */
+        } else if (calc_is_op(prev) && key != '-') {
+            st->expr[n - 1] = (char)key;    /* 1+ then * -> 1* */
+            return 1;
+        }
+    }
+    return calc_append(st, (char)key);
+}
+/* Live preview value; 0 when the expression is incomplete/invalid
+ * or is just a plain number (nothing to preview). */
+static int calc_preview(const calc_state *st, i64 *out)
+{
+    if (st->evaluated || st->error || !st->expr[0])
+        return 0;
+    int has_op = 0;
+    for (int i = 0; st->expr[i]; i++)
+        if (calc_is_op(st->expr[i]) && i > 0)
+            has_op = 1;
+    if (!has_op)
+        return 0;
+    return calc_eval(st->expr, out);
+}
+
+#define CALC_WX 420
+#define CALC_WY 76
+#define CALC_WW 440
+#define CALC_WH 548
+static const char *const g_calc_keys[5] = {
+    "C()/", "789*", "456-", "123+", "0=<%",
+};
+static void calc_draw(const calc_state *st, int last_key)
+{
+    mouse_hide();
+    rounded_rect(CALC_WX, CALC_WY, CALC_WW, CALC_WH, 20, COL_WINDOW);
+    rounded_frame_alpha(CALC_WX, CALC_WY, CALC_WW, CALC_WH, 20,
+                        0xffffff, 46);
+    draw_text(CALC_WX + 28, CALC_WY + 22, 2, 0, COL_TEXT, "Calc");
+    draw_text(CALC_WX + CALC_WW - 28 - text_width(1, 0, "integer math"),
+              CALC_WY + 30, 1, 0, COL_DIM, "integer math");
+    /* display */
+    int dx = CALC_WX + 28, dy = CALC_WY + 72, dw = CALC_WW - 56;
+    rounded_rect(dx, dy, dw, 104, 14, 0x0d141f);
+    char line[80];
+    if (st->evaluated || st->error) {
+        scopy(line, st->expr);
+        sappend(line, " =");
+        draw_text(dx + dw - 20 - text_width(1, 0, line), dy + 14, 1, 0,
+                  COL_DIM, line);
+    }
+    const char *big;
+    char bigbuf[80];
+    if (st->error)
+        big = "Error";
+    else if (st->evaluated) {
+        calc_fmt_i64(bigbuf, st->result);
+        big = bigbuf;
+    } else
+        big = st->expr[0] ? st->expr : "0";
+    int scale = text_width(2, 0, big) <= dw - 40 ? 2 : 1;
+    draw_text(dx + dw - 20 - text_width(scale, 0, big),
+              dy + (scale == 2 ? 44 : 56), scale, 0,
+              st->error ? 0xe5484d : COL_TEXT, big);
+    i64 pv;
+    if (calc_preview(st, &pv)) {
+        scopy(line, "= ");
+        char num[24];
+        calc_fmt_i64(num, pv);
+        sappend(line, num);
+        draw_text(dx + dw - 20 - text_width(1, 0, line), dy + 14, 1, 0,
+                  COL_DIM, line);
+    }
+    /* keypad (visual guide; typing is the input, last key lights up) */
+    int kw = (dw - 24) / 4, kh = 56;
+    for (int r = 0; r < 5; r++)
+        for (int c = 0; c < 4; c++) {
+            char k = g_calc_keys[r][c];
+            int bx = dx + c * (kw + 8), by = dy + 124 + r * (kh + 8);
+            int lit = last_key == k ||
+                      (k == '<' && last_key == '\b') ||
+                      (k == '=' && last_key == '=');
+            u32 col = lit ? COL_ACCENT
+                    : k == '=' ? 0x1f4d3a
+                    : calc_is_op(k) || k == '(' || k == ')' ||
+                      k == 'C' || k == '<' ? 0x24344a : 0x1c2836;
+            rounded_rect(bx, by, kw, kh, 12, col);
+            char label[2] = {k, 0};
+            draw_text(bx + kw / 2 - text_width(2, 0, label) / 2,
+                      by + 14, 2, 0, COL_TEXT, label);
+        }
+    const char *foot = "Type expression   Enter =   Backspace edit"
+                       "   C clear   Esc quit";
+    draw_text(CALC_WX + CALC_WW / 2 - text_width(1, 0, foot) / 2,
+              CALC_WY + CALC_WH - 32, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+static void run_calc_gui(void)
+{
+    if (!g_graphics) {
+        print_line("usage: calc 1+2*3  (integer math, parentheses ok)");
+        return;
+    }
+    static calc_state st;
+    calc_state_clear(&st);
+    int last_key = 0;
+    calc_draw(&st, 0);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* keys must stay ASCII */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            int k = 0;
+            if (ch == '\r' || ch == '\n')
+                k = '=';
+            else if (ch == 8 || ch == 127)
+                k = '\b';
+            else if (ch < 128)
+                k = (int)ch;
+            if (k && calc_key(&st, k)) {
+                last_key = k;
+                if (st.error)
+                    hda_beep(160, 120);
+                calc_draw(&st, last_key);
+            }
+        }
+        stall_ms(4);
+    }
+    if (st.evaluated) {
+        char line[96];
+        scopy(line, "calc: ");
+        sappend(line, st.expr);
+        sappend(line, " = ");
+        char num[24];
+        calc_fmt_i64(num, st.result);
+        sappend(line, num);
+        print_line(line);
+    }
+    redraw_shell_full();
 }
 static void do_calc(const char *arg)
 {
     if (!arg[0]) {
-        print_line("usage: calc 1+2*3  (integer math, parentheses ok)");
+        run_calc_gui();
         return;
     }
-    g_calc_p = arg;
-    g_calc_error = 0;
-    i64 v = calc_expr();
-    while (*g_calc_p == ' ') g_calc_p++;
-    if (g_calc_error || *g_calc_p) {
+    i64 v;
+    if (!calc_eval(arg, &v)) {
         print_line("calc: bad expression");
         return;
     }
     char line[LINE_LEN];
     scopy(line, arg);
     sappend(line, " = ");
-    if (v < 0) {
-        sappend(line, "-");
-        v = -v;
-    }
-    char tmp[24];
-    int n = 0;
-    if (v == 0) tmp[n++] = '0';
-    while (v > 0) {
-        tmp[n++] = (char)('0' + (int)(v % 10));
-        v /= 10;
-    }
-    int pos = slen(line);
-    for (int i = n - 1; i >= 0 && pos < LINE_LEN - 1; i--)
-        line[pos++] = tmp[i];
-    line[pos] = 0;
+    char num[24];
+    calc_fmt_i64(num, v);
+    sappend(line, num);
     print_line(line);
 }
 static void execute(const char *cmdline)
@@ -24114,6 +24449,7 @@ static void execute(const char *cmdline)
         print_line("games: snake  (arrows/WASD/hjkl, P pause, R restart, Esc quit)");
         print_line("games: mines  (Minesweeper; Enter open/chord, F flag, R restart)");
         print_line("apps: clock  (analog clock / stopwatch / timer, Tab modes, Esc quit)");
+        print_line("apps: calc   (GUI calculator; calc 1+2*3 evaluates in shell)");
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
@@ -24141,7 +24477,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.46 x86_64 uefi");
+        print_line("MASSANGO 1.15.47 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -24621,7 +24957,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.46 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.47 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -24668,7 +25004,7 @@ static int command_opens_own_window(const char *cmd)
 {
     static const char *const names[] = {
         "explorer", "settings", "launcher", "lock", "browser",
-        "chrome", "google-chrome", "snake", "clock", "mines",
+        "chrome", "google-chrome", "snake", "clock", "mines", "calc",
     };
     for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
         const char *name = names[i];
@@ -27158,7 +27494,7 @@ static const launcher_app g_launcher_all[] = {
     {"Browser", "MASSANGO Browser", "browser", 4, 0x16324f, 0},
     {"Settings", "System settings", "settings", 5, 0x2a3648, 0},
     {"nano", "Edit notes.txt", "nano notes.txt", 6, 0x2c3a2a, 1},
-    {"Calc", "Calculator", "calc", 7, 0x2a3648, 1},
+    {"Calc", "Calculator", "calc", 7, 0x2a3648, 0},
     {"Snake", "Native game", "snake", 16, 0x173a2a, 0},
     {"Neofetch", "System info", "neofetch", 8, 0x173a36, 1},
     {"Clock", "Clock / stopwatch / timer", "clock", 17, 0x1a2f3a, 0},
@@ -28743,7 +29079,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.46 - Powered by MASSANGO - built from scratch");
+                            "v1.15.47 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -30579,7 +30915,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.46  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.47  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
