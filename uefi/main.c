@@ -6115,7 +6115,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.58)\r\n"
+                   "MASSANGO-Browser/1.15.59)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -19459,7 +19459,8 @@ typedef struct {
     py_val items[128];
     int count;
 } py_list;
-static py_list g_py_lists[32];
+#define PY_MAX_LISTS 32
+static py_list g_py_lists[PY_MAX_LISTS];
 static int g_py_list_count;
 typedef struct { char name[32]; py_val val; } py_var;
 static py_var g_py_vars[160];
@@ -19595,7 +19596,7 @@ static void py_set(const char *name, py_val val)
 }
 static int py_new_list(void)
 {
-    if (g_py_list_count >= 128)
+    if (g_py_list_count >= PY_MAX_LISTS)
         return 0;
     int id = g_py_list_count++;
     g_py_lists[id].count = 0;
@@ -22822,7 +22823,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.58"
+#define MASSANGO_VERSION "1.15.59"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -27968,6 +27969,68 @@ static void run_calendar(void)
     redraw_shell_full();
 }
 
+/* grep/head/tail line picking (host-tested, tools/shell_test.c).
+ * Content is split into LINE_LEN-1 chunks at newlines (long lines
+ * chunk, as cat prints). HEAD/TAIL keep 10, GREP keeps substring
+ * matches; all respect the caller's cap. */
+#define SHELL_PICK_GREP 0
+#define SHELL_PICK_HEAD 1
+#define SHELL_PICK_TAIL 2
+static int shell_next_chunk(const char **qp, char *out)
+{
+    const char *q = *qp;
+    if (!*q)
+        return 0;
+    int n = 0;
+    while (*q && *q != '\n' && n < LINE_LEN - 1)
+        out[n++] = *q++;
+    out[n] = 0;
+    if (*q == '\n')
+        q++;
+    *qp = q;
+    return 1;
+}
+static int shell_pick_lines(const char *content, int mode,
+                            const char *pattern,
+                            char out[][LINE_LEN], int cap)
+{
+    if (!content || cap <= 0)
+        return 0;
+    if (mode == SHELL_PICK_TAIL) {
+        int want = cap < 10 ? cap : 10;
+        const char *q = content;
+        char chunk[LINE_LEN];
+        int total = 0;
+        while (shell_next_chunk(&q, chunk))
+            total++;
+        int skip = total > want ? total - want : 0;
+        q = content;
+        int idx = 0, kept = 0;
+        while (shell_next_chunk(&q, chunk)) {
+            if (idx++ < skip)
+                continue;
+            scopy(out[kept++], chunk);
+        }
+        return kept;
+    }
+    int want = mode == SHELL_PICK_HEAD && cap > 10 ? 10 : cap;
+    const char *q = content;
+    char chunk[LINE_LEN];
+    int kept = 0;
+    while (kept < want && shell_next_chunk(&q, chunk)) {
+        if (mode == SHELL_PICK_GREP) {
+            int found = !pattern || !pattern[0];
+            for (int j = 0; chunk[j] && !found; j++)
+                if (starts(chunk + j, pattern))
+                    found = 1;
+            if (!found)
+                continue;
+        }
+        scopy(out[kept++], chunk);
+    }
+    return kept;
+}
+
 static void execute(const char *cmdline)
 {
     fs_init();
@@ -28036,7 +28099,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.58 x86_64 uefi");
+        print_line("MASSANGO 1.15.59 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28181,29 +28244,14 @@ static void execute(const char *cmdline)
             sappend(line, " "); sappend(line, file);
             print_line(line);
         } else {
-            /* collect lines, then print matching / first 10 / last 10 */
-            static char lines_buf[32][LINE_LEN];
-            int count = 0;
-            const char *q = g_nodes[node].content;
-            while (*q && count < 128) {
-                int n = 0;
-                while (*q && *q != '\n' && n < LINE_LEN - 1) lines_buf[count][n++] = *q++;
-                lines_buf[count][n] = 0;
-                count++;
-                if (*q == '\n') q++;
-            }
-            int from = 0, to = count;
-            if (seq(cmd, "head") && to > 10) to = 10;
-            if (seq(cmd, "tail") && count > 10) from = count - 10;
-            for (int i = from; i < to; i++) {
-                if (seq(cmd, "grep")) {
-                    int found = 0;
-                    for (int j = 0; lines_buf[i][j] && !found; j++)
-                        if (starts(lines_buf[i] + j, pattern)) found = 1;
-                    if (!found) continue;
-                }
+            static char lines_buf[128][LINE_LEN];
+            int mode = seq(cmd, "head") ? SHELL_PICK_HEAD
+                     : seq(cmd, "tail") ? SHELL_PICK_TAIL
+                                        : SHELL_PICK_GREP;
+            int count = shell_pick_lines(g_nodes[node].content, mode,
+                                         pattern, lines_buf, 128);
+            for (int i = 0; i < count; i++)
                 print_line(lines_buf[i]);
-            }
         }
     } else if (seq(cmd, "find") || seq(cmd, "tree")) {
         int root = arg[0] ? fs_resolve(arg) : g_cwd;
@@ -28526,7 +28574,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.58 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.59 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -30214,8 +30262,8 @@ static void complete_input(void)
     char prefix[80];
     copy_bounded(prefix, sizeof(prefix), g_input + start);
 
-    static char cand[32][80];
-    static char suffix[32];
+    static char cand[128][80];
+    static char suffix[128];
     int count = 0;
     if (first) {
         for (int i = 0; g_commands[i] && count < 128; i++) {
@@ -31500,8 +31548,20 @@ static int g_explorer_filtering;
 static int g_explorer_renaming;
 static char g_explorer_rename_buf[32];
 static int g_explorer_menu, g_explorer_menu_x, g_explorer_menu_y;
-static int g_explorer_back[32], g_explorer_back_count;
-static int g_explorer_fwd[32], g_explorer_fwd_count;
+#define EXPLORER_HIST_MAX 32
+static int g_explorer_back[EXPLORER_HIST_MAX], g_explorer_back_count;
+static int g_explorer_fwd[EXPLORER_HIST_MAX], g_explorer_fwd_count;
+/* Push onto a bounded history stack, dropping the oldest entry
+ * when full (host-tested, tools/shell_test.c). */
+static void explorer_hist_push(int *stack, int *count, int node)
+{
+    if (*count >= EXPLORER_HIST_MAX) {
+        for (int i = 1; i < EXPLORER_HIST_MAX; i++)
+            stack[i - 1] = stack[i];
+        *count = EXPLORER_HIST_MAX - 1;
+    }
+    stack[(*count)++] = node;
+}
 
 static int name_contains(const char *name, const char *filter)
 {
@@ -31591,8 +31651,8 @@ static void explorer_go(int node)
 {
     if (node < 0 || node == g_explorer_dir || !g_nodes[node].is_dir)
         return;
-    if (g_explorer_back_count < 128)
-        g_explorer_back[g_explorer_back_count++] = g_explorer_dir;
+    explorer_hist_push(g_explorer_back, &g_explorer_back_count,
+                       g_explorer_dir);
     g_explorer_fwd_count = 0;
     g_explorer_dir = node;
     g_explorer_selected = 0;
@@ -32006,17 +32066,17 @@ static void run_explorer(void)
             if (cy >= wy + 84 && cy < wy + 118) {
                 if (cx >= wx + 16 && cx < wx + 56 &&
                     g_explorer_back_count > 0) {
-                    if (g_explorer_fwd_count < 128)
-                        g_explorer_fwd[g_explorer_fwd_count++] =
-                            g_explorer_dir;
+                    explorer_hist_push(g_explorer_fwd,
+                                       &g_explorer_fwd_count,
+                                       g_explorer_dir);
                     g_explorer_dir =
                         g_explorer_back[--g_explorer_back_count];
                     g_explorer_selected = 0;
                 } else if (cx >= wx + 62 && cx < wx + 102 &&
                            g_explorer_fwd_count > 0) {
-                    if (g_explorer_back_count < 128)
-                        g_explorer_back[g_explorer_back_count++] =
-                            g_explorer_dir;
+                    explorer_hist_push(g_explorer_back,
+                                       &g_explorer_back_count,
+                                       g_explorer_dir);
                     g_explorer_dir = g_explorer_fwd[--g_explorer_fwd_count];
                     g_explorer_selected = 0;
                 } else if (cx >= wx + 108 && cx < wx + 148) {
@@ -32142,13 +32202,13 @@ static void run_explorer(void)
         else if (key.unicode_char == '/')
             g_explorer_filtering = 1;
         else if (key.unicode_char == '[' && g_explorer_back_count > 0) {
-            if (g_explorer_fwd_count < 128)
-                g_explorer_fwd[g_explorer_fwd_count++] = g_explorer_dir;
+            explorer_hist_push(g_explorer_fwd, &g_explorer_fwd_count,
+                               g_explorer_dir);
             g_explorer_dir = g_explorer_back[--g_explorer_back_count];
             g_explorer_selected = 0;
         } else if (key.unicode_char == ']' && g_explorer_fwd_count > 0) {
-            if (g_explorer_back_count < 128)
-                g_explorer_back[g_explorer_back_count++] = g_explorer_dir;
+            explorer_hist_push(g_explorer_back, &g_explorer_back_count,
+                               g_explorer_dir);
             g_explorer_dir = g_explorer_fwd[--g_explorer_fwd_count];
             g_explorer_selected = 0;
         } else if ((key.scan_code == 2 || key.unicode_char == 'j') &&
@@ -32655,7 +32715,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.58 - Powered by MASSANGO - built from scratch");
+                            "v1.15.59 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34491,7 +34551,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.58  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.59  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
