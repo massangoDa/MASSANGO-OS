@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.62 - UEFI USB boot image
+MASSANGO OS v1.15.63 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -24,7 +24,7 @@ What you should see:
 - Then a desktop. Click Explorer / Terminal / Browser / Settings icons,
   or use Win+Q (shell), Win+E (explorer), Win (launcher), Win+L (lock).
 - Right-click the desktop for a context menu. Click the tray for quick
-  settings, the clock for a calendar. Win+F toggles tiling;
+  settings, the clock for a calendar. Win+F toggles fullscreen;
   Win+right-drag resizes. Explorer: / searches, r renames, v toggles
   grid/list, right-click opens a context menu.
 
@@ -39,7 +39,7 @@ the hiragana mark plus pending romaji. Kana/Henkan = JA, Muhenkan
 = EN. Works in shell, notepad/nano, browser address/search/forms,
 launcher search, Explorer filter/rename. "kbd" shows layout/input,
 "kbd us" / "kbd jis" / "kbd ja" / "kbd en" switches.
-Win: launcher. Win+Q: shell. Win+E: explorer. Win+I: settings. Win+L: lock. Win+F: tiling.
+Win: launcher. Win+Q: shell. Win+E: explorer. Win+I: settings. Win+L: lock. Win+F: fullscreen. PgUp/PgDn: shell scrollback.
 Network: lspci / wifi / ip / dhcp / ping / dns / browser example.com
 Audio: audio / audio vol 0..100 / beep [freq] [ms]
 Files and settings auto-save to FS.DAT on this USB stick
@@ -730,6 +730,26 @@ v1.15.61 notes:
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio. Known open: Win+F fullscreen redefinition
   and battery diagnostics are queued next.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.63 notes:
+- Win+F is now a fullscreen toggle for the shell (mass request
+  2026-12-18): the window covers the whole screen with no top
+  bar, dock, or right-side status pane (status pane removed;
+  legacy tiling is full-width). Win+F again restores the previous
+  window geometry. Drag/resize and dock/top-bar clicks are
+  disabled while fullscreen; caption buttons stay live.
+- PgUp/PgDn page through shell scrollback (one line overlap),
+  so long output like `gpu` can be read back; wheel scroll
+  already worked. tools/shell_test.c now 36 checks.
+- Win+F inside Explorer/Settings/Browser/Launcher no longer
+  closes the app; per-app fullscreen is queued next.
+- Please test: Win+F fullscreen on/off, `gpu` then PgUp to read
+  the top, and photo the GGTT free / cand16 lines.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio. Known open: per-app Win+F fullscreen and
+  battery diagnostics are queued next.
 - Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.62 notes:
