@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.42 - UEFI USB boot image
+MASSANGO OS v1.15.43 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -549,6 +549,19 @@ v1.15.37 notes:
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.43 notes:
+- Merged dev-muse bug patrol 54ea4f7: drawing is clipped to the
+  framebuffer (blend/dirty/present can no longer write or copy
+  out of bounds), calendar/quick-settings popups anchor
+  bottom-right above the taskbar at any display scale (they
+  landed fully off-screen at 125%/150%), the shell window is
+  clamped on-desktop when the scale changes, and adjacent
+  design-space rects tile without a 1px seam.
+- Please test at 125%/150% display scale: open the calendar and
+  quick settings from the tray/clock, and check the shell
+  window (incl. caption buttons) stays on screen.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.42 notes:
 - `update` now fetches from GitHub Releases by default
