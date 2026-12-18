@@ -5603,7 +5603,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.45)\r\n"
+                   "MASSANGO-Browser/1.15.46)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -20858,6 +20858,7 @@ static int g_usb_mouse_ep;              /* endpoint index (DCI) */
 static xhci_ring g_usb_mouse_ring;
 static u8 *g_usb_mouse_buf;
 static int g_usb_left, g_usb_right;
+static int g_usb_mouse_report_id = -1; /* -1 unknown, 0 none, >0 prefix */
 static int g_usb_frac_x, g_usb_frac_y;
 static char g_xhci_log[128];
 
@@ -21015,6 +21016,95 @@ static u32 *ctx_at(u8 *base, int index)
 {
     return (u32 *)(base + index * g_xhci_ctx_size);
 }
+
+/* Find the report ID of the mouse collection in a HID report
+ * descriptor: -1 = no mouse collection, 0 = mouse with no report
+ * ID prefix, >0 = that ID prefixes every mouse report. The ID may
+ * be declared before the mouse collection or inside it; IDs of
+ * other collections (a receiver's keyboard) must not be picked. */
+static int hid_mouse_report_id(const u8 *desc, int len)
+{
+    int page = 0, report_id = 0, depth = 0;
+    int mouse_pending = 0, mouse_depth = -1, mouse_id = 0;
+    for (int i = 0; i < len;) {
+        u8 prefix = desc[i];
+        if (prefix == 0xfe) {           /* long item */
+            if (i + 2 >= len)
+                break;
+            i += 3 + desc[i + 1];
+            continue;
+        }
+        int size = prefix & 3;
+        if (size == 3)
+            size = 4;
+        if (i + 1 + size > len)
+            break;                      /* truncated tail item */
+        u32 value = 0;
+        for (int b = size - 1; b >= 0; b--)
+            value = (value << 8) | desc[i + 1 + b];
+        int type = (prefix >> 2) & 3;
+        int tag = (prefix >> 4) & 0x0f;
+        if (type == 1 && tag == 0)      /* Usage Page (global) */
+            page = (int)value;
+        else if (type == 1 && tag == 8) { /* Report ID (global) */
+            report_id = (int)value;
+            if (mouse_pending || mouse_depth >= 0)
+                mouse_id = report_id;
+        } else if (type == 2 && tag == 0) { /* Usage (local) */
+            int usage_page = size == 4 ? (int)(value >> 16) : page;
+            int usage = size == 4 ? (int)(value & 0xffff) : (int)value;
+            if (usage_page == 1 && usage == 2 && mouse_depth < 0) {
+                mouse_pending = 1;
+                mouse_id = report_id;
+            }
+        } else if (type == 0 && tag == 10) { /* Collection */
+            depth++;
+            if (mouse_pending) {
+                mouse_pending = 0;
+                mouse_depth = depth;
+            }
+        } else if (type == 0 && tag == 12) { /* End Collection */
+            if (depth == mouse_depth)
+                return mouse_id;
+            if (depth > 0)
+                depth--;
+        }
+        i += 1 + size;
+    }
+    if (mouse_depth >= 0 || mouse_pending)
+        return mouse_id;
+    return -1;
+}
+/* Decode one HID mouse report. report_id comes from the report
+ * descriptor / boot-protocol switch (see hid_mouse_report_id);
+ * -1 = unknown format, keep the old byte guess as a last resort.
+ * Guessing when the format is known misreads a boot report like
+ * "left held, dx = 3" (01 03 ...) as report ID 1, losing the
+ * click, and parses other report IDs as mouse input.
+ * Returns 0 when the report is not mouse input / too short. */
+static int usb_mouse_parse_report(const u8 *r, int got, int report_id,
+                                  int *left, int *right,
+                                  int *dx, int *dy, int *wheel)
+{
+    int off = 0;
+    if (report_id > 0) {
+        if (got < 4 || r[0] != (u8)report_id)
+            return 0;
+        off = 1;
+    } else if (report_id < 0) {
+        if (got >= 5 && (r[0] == 1 || r[0] == 2) &&
+            (r[1] & 0xf8) == 0)
+            off = 1;
+    }
+    if (got < off + 3)
+        return 0;
+    *left = r[off] & 0x01;
+    *right = (r[off] >> 1) & 0x01;
+    *dx = (signed char)r[off + 1];
+    *dy = (signed char)r[off + 2];
+    *wheel = got >= off + 4 ? (signed char)r[off + 3] : 0;
+    return 1;
+}
 static int xhci_enumerate_port(int port)
 {
     u32 portsc = xhci_op_read(0x400 + port * 16);
@@ -21128,6 +21218,7 @@ static int xhci_enumerate_port(int port)
     /* Parse interfaces/endpoints for a HID boot mouse */
     int mouse_iface = -1, mouse_ep_addr = 0, mouse_ep_mps = 0;
     int mouse_interval = 10;
+    int mouse_report_id = -1;   /* -1 unknown, 0 none, >0 prefix */
     int hid_ifaces[8], hid_eps[8], hid_mps[8], hid_int[8], hid_count = 0;
     int cur_iface = -1, cur_class = 0, cur_sub = 0, cur_proto = 0;
     int first_class = -1;
@@ -21200,21 +21291,13 @@ static int xhci_enumerate_port(int port)
                 xhci_command(14, 0, slot, (1u << 16), NULL);
                 continue;
             }
-            for (int i = 0; i + 3 < rn; i++) {
-                int usage_page = report[i] == 0x05 &&
-                                 report[i + 1] == 0x01;
-                int usage = (report[i + 2] == 0x09 &&
-                             report[i + 3] == 0x02) ||
-                            (report[i + 2] == 0x0a &&
-                             report[i + 3] == 0x02 &&
-                             report[i + 4] == 0x00);
-                if (usage_page && usage) {
-                    mouse_iface = hid_ifaces[h];
-                    mouse_ep_addr = hid_eps[h];
-                    mouse_ep_mps = hid_mps[h];
-                    mouse_interval = hid_int[h];
-                    break;
-                }
+            int rid = hid_mouse_report_id(report, rn);
+            if (rid >= 0) {
+                mouse_iface = hid_ifaces[h];
+                mouse_ep_addr = hid_eps[h];
+                mouse_ep_mps = hid_mps[h];
+                mouse_interval = hid_int[h];
+                mouse_report_id = rid;
             }
         }
     }
@@ -21231,12 +21314,29 @@ static int xhci_enumerate_port(int port)
         return 0;
     xhci_control_transfer(slot, &ep0, 0x00, 9, (u16)config_value, 0,
                           NULL, 0, 0);
-    /* SET_PROTOCOL boot, SET_IDLE 0 (may stall on report-only mice) */
+    /* SET_PROTOCOL boot, SET_IDLE 0 (may stall on report-only mice).
+     * Boot protocol reports have no report ID prefix; if the switch
+     * stalls the device stays in report protocol, so the prefix is
+     * whatever the report descriptor declared (read it now if the
+     * boot interface was found without scanning descriptors). */
     if (xhci_control_transfer(slot, &ep0, 0x21, 0x0b, 0,
-                              (u16)mouse_iface, NULL, 0, 0) < 0)
+                              (u16)mouse_iface, NULL, 0, 0) < 0) {
         /* Stalled EP0 stays halted in the xHC until Reset Endpoint;
          * without this every later control transfer times out. */
         xhci_command(14, 0, slot, (1u << 16), NULL);
+        if (mouse_report_id < 0) {
+            static u8 report[512];
+            int rn = xhci_control_transfer(
+                slot, &ep0, 0x81, 6, 0x2200, (u16)mouse_iface,
+                report, (int)sizeof(report), 1);
+            if (rn < 0)
+                xhci_command(14, 0, slot, (1u << 16), NULL);
+            else
+                mouse_report_id = hid_mouse_report_id(report, rn);
+        }
+    } else {
+        mouse_report_id = 0;
+    }
     if (xhci_control_transfer(slot, &ep0, 0x21, 0x0a, 0,
                               (u16)mouse_iface, NULL, 0, 0) < 0)
         xhci_command(14, 0, slot, (1u << 16), NULL);
@@ -21280,12 +21380,18 @@ static int xhci_enumerate_port(int port)
     }
     g_usb_mouse_slot = slot;
     g_usb_mouse_ep = dci;
+    g_usb_mouse_report_id = mouse_report_id;
     g_usb_mouse_ready = 1;
     /* Queue first interrupt transfer */
     ring_push(&g_usb_mouse_ring, (u64)g_usb_mouse_buf, 8,
               (1u << 10) | (1u << 5));
     g_xhci_db[slot] = (u32)dci;
-    xhci_log("usb: HID mouse ready (receiver supported)");
+    {
+        char ready[128];
+        scopy(ready, "usb: HID mouse ready report_id=");
+        fmt_num(ready, sizeof(ready), mouse_report_id);
+        xhci_log(ready);
+    }
     return 1;
 }
 static int usb_mouse_init(void)
@@ -21453,27 +21559,24 @@ static void usb_mouse_poll(int *wheel)
             int remaining = (int)(status & 0xffffff);
             int got = 8 - remaining;
             if ((code == 1 || code == 13) && got >= 3) {
-                u8 *r = g_usb_mouse_buf;
-                int off = 0;
-                /* Some receivers prefix a report ID in report mode */
-                if (got >= 5 && (r[0] == 1 || r[0] == 2) &&
-                    (r[1] & 0xf8) == 0)
-                    off = 1;
-                g_usb_left = r[off] & 0x01;
-                g_usb_right = (r[off] >> 1) & 0x01;
-                int dx = (signed char)r[off + 1];
-                int dy = (signed char)r[off + 2];
-                if (got >= off + 4)
-                    *wheel += (signed char)r[off + 3];
-                if (dx || dy) {
-                    g_usb_frac_x += dx;
-                    g_usb_frac_y += dy;
-                    int move_x = g_usb_frac_x / g_mouse_sens;
-                    int move_y = g_usb_frac_y / g_mouse_sens;
-                    g_usb_frac_x %= g_mouse_sens;
-                    g_usb_frac_y %= g_mouse_sens;
-                    if (move_x || move_y)
-                        mouse_queue_move(move_x, move_y);
+                int left, right, dx, dy, wh;
+                if (usb_mouse_parse_report(g_usb_mouse_buf, got,
+                                           g_usb_mouse_report_id,
+                                           &left, &right,
+                                           &dx, &dy, &wh)) {
+                    g_usb_left = left;
+                    g_usb_right = right;
+                    *wheel += wh;
+                    if (dx || dy) {
+                        g_usb_frac_x += dx;
+                        g_usb_frac_y += dy;
+                        int move_x = g_usb_frac_x / g_mouse_sens;
+                        int move_y = g_usb_frac_y / g_mouse_sens;
+                        g_usb_frac_x %= g_mouse_sens;
+                        g_usb_frac_y %= g_mouse_sens;
+                        if (move_x || move_y)
+                            mouse_queue_move(move_x, move_y);
+                    }
                 }
             }
             if (code != 1 && code != 13) {
@@ -22207,7 +22310,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.45"
+#define MASSANGO_VERSION "1.15.46"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -24038,7 +24141,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.45 x86_64 uefi");
+        print_line("MASSANGO 1.15.46 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -24518,7 +24621,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.45 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.46 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -28640,7 +28743,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.45 - Powered by MASSANGO - built from scratch");
+                            "v1.15.46 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -30095,7 +30198,7 @@ static void run_browser_gui(const char *url)
         int wx, wy, ww, wh;
         browser_geom(&wx, &wy, &ww, &wh);
         if (g_ui_wheel) {
-            g_browser_scroll += g_ui_wheel * g_scroll_lines * 27;
+            g_browser_scroll -= g_ui_wheel * g_scroll_lines * 27;
             if (g_browser_scroll < 0)
                 g_browser_scroll = 0;
             g_ui_wheel = 0;
@@ -30476,7 +30579,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.45  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.46  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
