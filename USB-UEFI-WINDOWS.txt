@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.45 - UEFI USB boot image
+MASSANGO OS v1.15.46 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -549,6 +549,23 @@ v1.15.37 notes:
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.46 notes:
+- Merged dev-muse bug patrol 75ad8f8: USB mouse report ID is now
+  determined from the HID report descriptor / boot-protocol
+  switch instead of guessing from report bytes. Guessing lost
+  clicks on 5-byte boot reports (left held + small dx looked
+  like report ID 1) and parsed other report IDs multiplexed on
+  the same receiver endpoint as mouse input. The ready log line
+  now shows report_id=N (-1 unknown, 0 none).
+- Browser wheel direction fixed: wheel up scrolls the page up
+  (it was reversed vs the shell and tray volume).
+- Please test: USB receiver mouse click/drag (clicks should not
+  drop while moving slowly), and browser wheel up/down.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.45 notes:
 - New native game: Mines (Minesweeper), the second game after
