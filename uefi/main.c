@@ -3168,8 +3168,11 @@ static int fs_deserialize(const u8 *buf, int len)
     } else {
         pos++;                                  /* v1 reserved */
     }
+    if (pos + 8 > len)
+        return 0;
     int payload_len = (int)get_u32(buf, &pos);
     u32 checksum = get_u32(buf, &pos);
+    int payload_end = pos + payload_len;
     if (count < 3 || count > MAX_NODES || cwd < 0 || cwd >= count ||
         home < 0 || home >= count || payload_len < 0 ||
         pos + payload_len > len ||
@@ -3184,7 +3187,7 @@ static int fs_deserialize(const u8 *buf, int len)
         tmp[i].is_dir = 0;
     }
     for (int i = 0; i < count; i++) {
-        if (pos + 5 > len)
+        if (pos + 5 > payload_end)
             return 0;
         tmp[i].used = buf[pos++] ? 1 : 0;
         tmp[i].is_dir = buf[pos++] ? 1 : 0;
@@ -3194,7 +3197,7 @@ static int fs_deserialize(const u8 *buf, int len)
             parent -= 0x10000;
         tmp[i].parent = parent;
         int name_len = buf[pos++];
-        if (name_len >= NODE_NAME_LEN || pos + name_len + 2 > len ||
+        if (name_len >= NODE_NAME_LEN || pos + name_len + 2 > payload_end ||
             (i > 0 && (parent < 0 || parent >= count)) ||
             (i == 0 && parent != -1))
             return 0;
@@ -3203,15 +3206,32 @@ static int fs_deserialize(const u8 *buf, int len)
         tmp[i].name[name_len] = 0;
         int content_len = buf[pos] | (buf[pos + 1] << 8);
         pos += 2;
-        if (content_len >= NODE_CONTENT_LEN || pos + content_len > len)
+        if (content_len >= NODE_CONTENT_LEN || pos + content_len > payload_end)
             return 0;
         for (int j = 0; j < content_len; j++)
             tmp[i].content[j] = (char)buf[pos++];
         tmp[i].content[content_len] = 0;
     }
-    if (pos > len || !tmp[0].used || !tmp[0].is_dir ||
-        !tmp[home].used || !tmp[cwd].used)
+    if (pos != payload_end || !tmp[0].used || !tmp[0].is_dir ||
+        !tmp[home].used || !tmp[home].is_dir ||
+        !tmp[cwd].used || !tmp[cwd].is_dir)
         return 0;
+    /* Parent chains must terminate at the root: a cyclic image
+     * (e.g. saved before the mv-into-own-subtree fix) would hang
+     * path/tree walks, so reject it and keep the current FS. */
+    for (int i = 1; i < count; i++) {
+        if (!tmp[i].used)
+            continue;
+        int p = tmp[i].parent, steps = 0;
+        while (p > 0 && steps <= count) {
+            if (p >= count || !tmp[p].used || !tmp[p].is_dir)
+                return 0;
+            p = tmp[p].parent;
+            steps++;
+        }
+        if (p != 0)
+            return 0;
+    }
     for (int i = 0; i < MAX_NODES; i++)
         g_nodes[i] = tmp[i];
     g_node_count = count;
@@ -6283,7 +6303,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.61)\r\n"
+                   "MASSANGO-Browser/1.15.62)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22991,7 +23011,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.61"
+#define MASSANGO_VERSION "1.15.62"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -28267,7 +28287,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.61 x86_64 uefi");
+        print_line("MASSANGO 1.15.62 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28347,7 +28367,23 @@ static void execute(const char *cmdline)
             } else {
                 parent = fs_resolve_parent(dst, name, sizeof(name));
             }
-            if (parent < 0 || !g_nodes[parent].is_dir ||
+            int into_own = 0;
+            if (!is_cp) {
+                /* Moving a node into itself or a descendant would
+                 * cycle the parent chain (hangs find/tree, persists
+                 * in FS.DAT). Walk dst parent up to the root. */
+                int p = parent, steps = 0;
+                while (p >= 0 && steps <= g_node_count) {
+                    if (p == node) { into_own = 1; break; }
+                    if (p == 0) break;
+                    p = g_nodes[p].parent;
+                    steps++;
+                }
+            }
+            if (into_own) {
+                print_error(cmd, dst,
+                            "Cannot move into own subtree");
+            } else if (parent < 0 || !g_nodes[parent].is_dir ||
                 fs_find_child(parent, name, slen(name)) >= 0) {
                 print_error(cmd, dst, "Cannot create destination");
             } else if (is_cp) {
@@ -28742,7 +28778,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.61 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.62 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -32883,7 +32919,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.61 - Powered by MASSANGO - built from scratch");
+                            "v1.15.62 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34719,7 +34755,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.61  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.62  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
