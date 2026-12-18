@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.63 - UEFI USB boot image
+MASSANGO OS v1.15.64 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -730,6 +730,29 @@ v1.15.61 notes:
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio. Known open: Win+F fullscreen redefinition
   and battery diagnostics are queued next.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.64 notes:
+- Vulkan stage 2 FIRST real ring submission (UHD 630): `gpu`
+  now, once per boot, maps 16 pages into the free cand16 GGTT
+  run from mass's photo (re-verified free first; firmware/GOP
+  PTEs untouched), brings up the RCS legacy ring (16KB at
+  cand16, HEAD/TAIL/BASE/CTL), and submits MI_STORE_DATA_IMM
+  of magic 0x4d415353 to a scratch page at cand16+8 pages.
+  Strict gate: mem+busmaster on, RCS fully off, GFX_MODE
+  execlists off, else it refuses and prints the gate code.
+  Bounded 500ms poll; `gpu` prints stage2 submit result
+  (OK breadcrumb / gate-refused / alloc-fail / cand-busy /
+  pte-readback-fail / ctl-not-stuck / timeout) plus RCS
+  head/tail/ctl/scratch. A second `gpu` re-reports, never
+  resubmits. tools/gpu_test.c now 127 checks.
+- Please test: update, run `gpu`, photo the two stage2 lines
+  (whole output if it fits). OK breadcrumb = ring works,
+  next is batch submission / blitter.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio. Known open: per-app Win+F fullscreen and
+  battery diagnostics are queued.
 - Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.63 notes:

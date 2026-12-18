@@ -262,6 +262,52 @@ int main(void)
               intel_ring_free_bytes(65528, 16, 65536) == 65504, 1);
     check_int("ring free off", intel_ring_free_bytes(0, 0, 0) == 0, 1);
 
+    /* Stage 2 first submission: ctl encode, gate, ring payload */
+    check_int("ctl encode 4KB", intel_ring_ctl_encode(4096) == 1, 1);
+    check_int("ctl encode 16KB",
+              intel_ring_ctl_encode(16384) == 0x3001u, 1);
+    check_int("ctl encode 64KB",
+              intel_ring_ctl_encode(65536) == 0xf001u, 1);
+    check_int("ctl encode roundtrip size",
+              intel_ring_ctl_size_kb(intel_ring_ctl_encode(16384)), 16);
+    check_int("ctl encode bad size", intel_ring_ctl_encode(8192 + 1), 0);
+    check_int("ctl encode too big",
+              intel_ring_ctl_encode(4 * 1024 * 1024), 0);
+    check_int("ctl encode zero", intel_ring_ctl_encode(0), 0);
+    /* gate: hw photo shape (cmd io|mem|busmaster, ring off,
+     * gfx_mode 0, cand16 @16384) must go */
+    check_int("gate hw go", intel_stage2_gate(7, 0, 0, 0, 0, 0, 16384), 0);
+    check_int("gate no cand", intel_stage2_gate(7, 0, 0, 0, 0, 0, -1), 1);
+    check_int("gate no busmaster",
+              intel_stage2_gate(3, 0, 0, 0, 0, 0, 16384), 2);
+    check_int("gate no mem", intel_stage2_gate(5, 0, 0, 0, 0, 0, 16384), 2);
+    check_int("gate ring busy ctl",
+              intel_stage2_gate(7, 0, 0, 0, 0x3001, 0, 16384), 3);
+    check_int("gate ring busy base",
+              intel_stage2_gate(7, 0, 0, 0x4000000, 0, 0, 16384), 3);
+    check_int("gate execlist",
+              intel_stage2_gate(7, 0, 0, 0, 0, 1u << 15, 16384), 4);
+    {
+        u32 ring[8];
+        for (int i = 0; i < 8; i++)
+            ring[i] = 0xdeadbeefu;
+        int used = intel_ring_build_store_magic(
+            ring, 8, 0x4000000ull + 0x8000, INTEL_S2_MAGIC);
+        check_int("ring payload bytes", used, 16);
+        check_int("ring payload hdr", ring[0] == 0x10400002u, 1);
+        check_int("ring payload scratch addr",
+                  ring[1] == 0x4008000u, 1);
+        check_int("ring payload magic", ring[3] == 0x4d415353u, 1);
+        check_int("ring payload beyond untouched",
+                  ring[4] == 0xdeadbeefu, 1);
+        check_int("ring payload cap fail",
+                  intel_ring_build_store_magic(ring, 3, 0, 0), 0);
+        check_int("s2 layout scratch in cand",
+                  INTEL_S2_SCRATCH_PAGE < INTEL_S2_PAGES, 1);
+        check_int("s2 ring fits cand",
+                  INTEL_S2_RING_BYTES <= INTEL_S2_SCRATCH_PAGE * 4096, 1);
+    }
+
     printf(fails ? "%d FAILURES\n" : "all gpu checks passed\n", fails);
     return fails != 0;
 }
