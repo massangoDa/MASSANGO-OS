@@ -1899,6 +1899,30 @@ static int taskbar_center_x(void)
     int x = (g_design_w - group) / 2;
     return x < 8 ? 8 : x;
 }
+/* App icon i (0..4) x in the centered group; own-icon toggle
+ * hit tests must use this, not 1280x720-era constants. */
+static int taskbar_app_x(int i)
+{
+    return taskbar_center_x() + 48 +
+           (taskbar_search_shown() ? 128 : 0) + i * 48;
+}
+/* Tray volume wheel zone (matches taskbar_region_at region 8). */
+static int tray_volume_x0(void) { return g_design_w - 248 + 52; }
+static int tray_volume_x1(void) { return g_design_w - 248 + 86; }
+/* Context-menu (220x240) clamp: keep it on the logical desktop
+ * above the taskbar at any scale (1040/420 at 100%). */
+static int menu_clamp_x(int x)
+{
+    int max = g_design_w - 240;
+    if (max < 0) max = 0;
+    return x > max ? max : (x < 0 ? 0 : x);
+}
+static int menu_clamp_y(int y)
+{
+    int max = TASKBAR_Y - 252;
+    if (max < 0) max = 0;
+    return y > max ? max : (y < 0 ? 0 : y);
+}
 static void draw_taskbar_icon(int x, int kind, int active)
 {
     int y = TASKBAR_Y + 4;
@@ -5572,7 +5596,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.43)\r\n"
+                   "MASSANGO-Browser/1.15.44)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22176,7 +22200,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.43"
+#define MASSANGO_VERSION "1.15.44"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -23614,7 +23638,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.43 x86_64 uefi");
+        print_line("MASSANGO 1.15.44 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -24092,7 +24116,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.43 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.44 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -25400,8 +25424,8 @@ static void mouse_poll(void)
     {
         int wdx = (g_mouse_target_x - g_xoff) * 256 / g_scale256;
         int wdy = (g_mouse_target_y - g_yoff) * 256 / g_scale256;
-        if (wheel != 0 && wdy >= TASKBAR_Y && wdx >= 1084 &&
-            wdx < 1118 && !g_lock_open) {
+        if (wheel != 0 && wdy >= TASKBAR_Y && wdx >= tray_volume_x0() &&
+            wdx < tray_volume_x1() && !g_lock_open) {
             /* wheel over the tray: volume */
             set_volume(g_hda_volume + wheel * 5, 1);
             redraw_dock();
@@ -27498,8 +27522,8 @@ static void run_explorer(void)
                 int item = explorer_item_at(cx, cy);
                 if (item >= 0)
                     g_explorer_selected = item;
-                g_explorer_menu_x = cx > 1040 ? 1040 : cx;
-                g_explorer_menu_y = cy > 420 ? 420 : cy;
+                g_explorer_menu_x = menu_clamp_x(cx);
+                g_explorer_menu_y = menu_clamp_y(cy);
                 g_explorer_menu = 1;
             }
             draw_explorer();
@@ -27524,7 +27548,7 @@ static void run_explorer(void)
                 continue;
             }
             if (cy >= TASKBAR_Y) {
-                if (!(cx >= 704 && cx < 744)) {  /* own icon toggles */
+                if (!(cx >= taskbar_app_x(2) && cx < taskbar_app_x(2) + 40)) {  /* own icon toggles */
                     g_pending_click = 1;
                     g_pending_click_x = cx;
                     g_pending_click_y = cy;
@@ -28213,7 +28237,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.43 - Powered by MASSANGO - built from scratch");
+                            "v1.15.44 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -28372,7 +28396,7 @@ static void run_settings(void)
             int px = g_ui_click_x, py = g_ui_click_y;
             g_ui_click_pending = 0;
             if (py >= TASKBAR_Y) {
-                if (!(px >= 800 && px < 840)) {
+                if (!(px >= taskbar_app_x(4) && px < taskbar_app_x(4) + 40)) {
                     g_pending_click = 1;
                     g_pending_click_x = px;
                     g_pending_click_y = py;
@@ -29683,7 +29707,7 @@ static void run_browser_gui(const char *url)
             int cx = g_ui_click_x, cy = g_ui_click_y;
             g_ui_click_pending = 0;
             if (cy >= TASKBAR_Y) {
-                if (!(cx >= 752 && cx < 792)) {
+                if (!(cx >= taskbar_app_x(3) && cx < taskbar_app_x(3) + 40)) {
                     g_pending_click = 1;
                     g_pending_click_x = cx;
                     g_pending_click_y = cy;
@@ -30049,7 +30073,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.43  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.44  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
