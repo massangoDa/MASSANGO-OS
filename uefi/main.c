@@ -518,13 +518,26 @@ static u8 g_static_ip[4];
 static u8 g_static_mask[4] = {255, 255, 255, 0};
 static u8 g_static_gw[4];
 static u8 g_static_dns[4];
-/* Update server manifest URL (FS.DAT v5). Default is the public
- * update.massango.jp server (the LAN server fetch kept failing);
- * `update url <url>` changes it persistently, `update url
- * default` restores this. A saved copy of the old LAN default is
- * migrated to the new default on load; a custom URL is kept. */
-#define UPDATE_URL_DEFAULT "https://update.massango.jp/manifest.txt"
+/* Update manifest URL (FS.DAT v5). Default is GitHub Releases
+ * (mass 2026-12-18): CI publishes manifest.txt + BOOTX64.EFI per
+ * version, so plain `update` needs no self-hosted server. The
+ * latest/download URL redirects to a signed release-assets URL;
+ * the fetchers follow that. `update url <url>` changes it
+ * persistently, `update url default` (or `github`) restores this,
+ * `update url server` falls back to update.massango.jp. A saved
+ * copy of an old default (LAN / update.massango.jp) is migrated
+ * to the new default on load; a custom URL is kept. */
+#define UPDATE_URL_DEFAULT \
+    "https://github.com/massangoDa/MASSANGO-OS/releases/latest/" \
+    "download/manifest.txt"
 #define UPDATE_URL_OLD_LAN "http://10.100.0.3:8080/manifest.txt"
+#define UPDATE_URL_OLD_SERVER "https://update.massango.jp/manifest.txt"
+static int seq(const char *a, const char *b);
+static int update_url_is_old_default(const char *url)
+{
+    return seq(url, UPDATE_URL_OLD_LAN) ||
+           seq(url, UPDATE_URL_OLD_SERVER);
+}
 static char g_update_url[256] = UPDATE_URL_DEFAULT;
 
 static int ip4_is_zero(const u8 ip[4])
@@ -1886,6 +1899,33 @@ static int taskbar_center_x(void)
     int x = (g_design_w - group) / 2;
     return x < 8 ? 8 : x;
 }
+/* Left edge of app icon i (0 launcher .. 4 settings) in the
+ * centered group. App loops use this for their own-icon toggle:
+ * the old hardcoded 704/752/800 only matched at 100% scale, so at
+ * 125%/150% clicking the running app's icon reopened it instead
+ * of toggling, and clicks on the IME pill/clock were swallowed. */
+static int taskbar_app_x(int i)
+{
+    return taskbar_center_x() + 48 +
+           (taskbar_search_shown() ? 128 : 0) + i * 48;
+}
+/* Keep a w x h context menu inside the logical desktop (above the
+ * taskbar). Fixed 1280x720 clamps put menus partly or fully
+ * off-screen at 125%/150% display scale. */
+static int menu_clamp_x(int px, int w, int margin)
+{
+    int max = g_design_w - w - margin;
+    if (max < 0) max = 0;
+    if (px < 0) return 0;
+    return px > max ? max : px;
+}
+static int menu_clamp_y(int py, int h, int margin)
+{
+    int max = TASKBAR_Y - h - margin;
+    if (max < 0) max = 0;
+    if (py < 0) return 0;
+    return py > max ? max : py;
+}
 static void draw_taskbar_icon(int x, int kind, int active)
 {
     int y = TASKBAR_Y + 4;
@@ -3165,7 +3205,7 @@ static int fs_deserialize(const u8 *buf, int len)
         for (int i = 0; update_url[i]; i++)
             if (update_url[i] <= ' ' || update_url[i] >= 127)
                 ok = 0;
-        if (ok && !seq(update_url, UPDATE_URL_OLD_LAN))
+        if (ok && !update_url_is_old_default(update_url))
             copy_bounded(g_update_url, sizeof(g_update_url),
                          update_url);
     }
@@ -5559,7 +5599,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.41)\r\n"
+                   "MASSANGO-Browser/1.15.42)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -5638,7 +5678,7 @@ static int http_request(const u8 dst_ip[4], u16 dst_port,
     ack = peer_seq + 1;
     tcp_send_segment(dst_ip, src_port, dst_port, seq, ack, 0x10, NULL, 0);
 
-    static char request[4096];
+    static char request[6144];
     build_http_request(request, sizeof(request), 0, host, path,
                        post_body, referer);
     int req_len = slen(request);
@@ -6697,7 +6737,7 @@ static int https_request(const u8 dst_ip[4], u16 dst_port,
         if (!tls_connect(&tls, dst_ip, dst_port, host))
             return -1;
     }
-    static char request[4096];
+    static char request[6144];
     build_http_request(request, sizeof(request), 1, host, path,
                        post_body, referer);
     if (!tls_write(&tls, (const u8 *)request, slen(request)))
@@ -8296,54 +8336,114 @@ static void decode_chunked_inplace(char *body)
     *dst = 0;
 }
 /* --- subresource fetch (CSS/JS/iframe) --------------------------------- */
-static int fetch_url_raw(const char *url, char *out, int cap)
+/* HTTP status code of a response in g_http_buf, or 0 if unparsable. */
+static int http_status_code(const char *buf)
 {
-    const char *p = url;
-    int use_https = 1;
-    if (ci_starts(p, "http://")) { p += 7; use_https = 0; }
-    else if (ci_starts(p, "https://")) p += 8;
-    else
-        return -1;
-    char host[80], path[512];
-    int hi = 0;
-    while (*p && *p != '/' && *p != ':' && hi < 79)
-        host[hi++] = *p++;
-    host[hi] = 0;
-    int port = use_https ? 443 : 80;
-    if (*p == ':') {
-        p++;
-        port = 0;
-        while (*p >= '0' && *p <= '9')
-            port = port * 10 + (*p++ - '0');
-    }
-    copy_bounded(path, sizeof(path), *p ? p : "/");
-    if (!host[0] || !g_have_ip)
-        return -1;
-    u8 ip[4];
-    if (!parse_ip(host, ip) && !dns_resolve(host, ip))
-        return -1;
-    int n = use_https ? https_get(ip, (u16)port, host, path)
-                      : http_get(ip, (u16)port, host, path);
-    if (n <= 0)
-        return -1;
-    char *body = g_http_buf;
-    for (int i = 0; g_http_buf[i]; i++) {
-        if (g_http_buf[i] == '\r' && g_http_buf[i + 1] == '\n' &&
-            g_http_buf[i + 2] == '\r' && g_http_buf[i + 3] == '\n') {
-            body = g_http_buf + i + 4;
-            break;
-        }
-        if (g_http_buf[i] == '\n' && g_http_buf[i + 1] == '\n') {
-            body = g_http_buf + i + 2;
-            break;
+    if (!starts(buf, "HTTP/"))
+        return 0;
+    const char *sp = buf;
+    while (*sp && *sp != ' ')
+        sp++;
+    while (*sp == ' ')
+        sp++;
+    int status = 0;
+    while (*sp >= '0' && *sp <= '9')
+        status = status * 10 + (*sp++ - '0');
+    return status;
+}
+/* Copy the Location header (headers end at body_off) into out.
+ * GitHub release downloads redirect to signed URLs well over
+ * 512 chars, so callers pass >=1536-byte buffers. Returns 1 if
+ * a Location was found. */
+static int http_header_location(const char *buf, int body_off,
+                                char *out, int cap)
+{
+    out[0] = 0;
+    for (int i = 0; i < body_off; i++) {
+        if (ci_starts(buf + i, "\nLocation:")) {
+            const char *lp = buf + i + 10;
+            while (*lp == ' ' || *lp == '\t')
+                lp++;
+            int li = 0;
+            while (*lp && *lp != '\r' && *lp != '\n' &&
+                   li < cap - 1)
+                out[li++] = *lp++;
+            out[li] = 0;
         }
     }
-    for (int i = 0; g_http_buf[i] && g_http_buf + i < body; i++)
-        if (ci_starts(g_http_buf + i, "\nTransfer-Encoding:") &&
-            ci_starts(g_http_buf + i + 19, " chunked"))
-            decode_chunked_inplace(body);
-    copy_bounded(out, cap, body);
-    return slen(out);
+    return out[0] != 0;
+}
+/* Fetch a URL as text, following up to 4 redirects (GitHub
+ * Releases latest/download -> signed release-assets URL).
+ * Returns body length, or -1 on failure / non-200. */
+static int fetch_url_raw(const char *url_in, char *out, int cap)
+{
+    char url[1536];
+    copy_bounded(url, sizeof(url), url_in);
+    for (int hop = 0; hop < 5; hop++) {
+        const char *p = url;
+        int use_https = 1;
+        if (ci_starts(p, "http://")) { p += 7; use_https = 0; }
+        else if (ci_starts(p, "https://")) p += 8;
+        else
+            return -1;
+        char host[80], path[1408];
+        int hi = 0;
+        while (*p && *p != '/' && *p != ':' && hi < 79)
+            host[hi++] = *p++;
+        host[hi] = 0;
+        int port = use_https ? 443 : 80;
+        if (*p == ':') {
+            p++;
+            port = 0;
+            while (*p >= '0' && *p <= '9')
+                port = port * 10 + (*p++ - '0');
+        }
+        copy_bounded(path, sizeof(path), *p ? p : "/");
+        if (!host[0] || !g_have_ip)
+            return -1;
+        u8 ip[4];
+        if (!parse_ip(host, ip) && !dns_resolve(host, ip))
+            return -1;
+        int n = use_https ? https_get(ip, (u16)port, host, path)
+                          : http_get(ip, (u16)port, host, path);
+        if (n <= 0)
+            return -1;
+        char *body = NULL;
+        for (int i = 0; i + 1 < n && g_http_buf[i]; i++) {
+            if (g_http_buf[i] == '\r' && g_http_buf[i + 1] == '\n' &&
+                g_http_buf[i + 2] == '\r' && g_http_buf[i + 3] == '\n') {
+                body = g_http_buf + i + 4;
+                break;
+            }
+            if (g_http_buf[i] == '\n' && g_http_buf[i + 1] == '\n') {
+                body = g_http_buf + i + 2;
+                break;
+            }
+        }
+        if (!body)
+            return -1;
+        int status = http_status_code(g_http_buf);
+        if (status >= 300 && status < 400) {
+            char location[1536], next[1536];
+            if (!http_header_location(g_http_buf,
+                                      (int)(body - g_http_buf),
+                                      location, sizeof(location)))
+                return -1;
+            resolve_href(url, location, next, sizeof(next));
+            copy_bounded(url, sizeof(url), next);
+            continue;
+        }
+        if (status != 0 && status != 200)
+            return -1;
+        for (int i = 0; g_http_buf[i] && g_http_buf + i < body; i++)
+            if (ci_starts(g_http_buf + i, "\nTransfer-Encoding:") &&
+                ci_starts(g_http_buf + i + 19, " chunked"))
+                decode_chunked_inplace(body);
+        copy_bounded(out, cap, body);
+        return slen(out);
+    }
+    return -1;
 }
 
 
@@ -9649,20 +9749,21 @@ static int decode_chunked_binary(u8 *body, int len)
     }
     return dst;
 }
-/* Fetch a URL as bytes (images), following up to 3 redirects.
+/* Fetch a URL as bytes (images, update EFI), following up to 4
+ * redirects. Buffers fit GitHub's long signed release URLs.
  * Returns body length or -1. */
 static int fetch_url_binary(const char *url_in, u8 *out, int cap)
 {
-    char url[384];
+    char url[1536];
     copy_bounded(url, sizeof(url), url_in);
-    for (int hop = 0; hop < 4; hop++) {
+    for (int hop = 0; hop < 5; hop++) {
         const char *p = url;
         int use_https = 1;
         if (ci_starts(p, "http://")) { p += 7; use_https = 0; }
         else if (ci_starts(p, "https://")) p += 8;
         else
             return -1;
-        char host[80], path[512];
+        char host[80], path[1408];
         int hi = 0;
         while (*p && *p != '/' && *p != ':' && hi < 79)
             host[hi++] = *p++;
@@ -9694,34 +9795,12 @@ static int fetch_url_binary(const char *url_in, u8 *out, int cap)
         }
         if (body_off < 0)
             return -1;
-        int status = 0;
-        if (starts(g_http_buf, "HTTP/")) {
-            const char *sp = g_http_buf;
-            while (*sp && *sp != ' ')
-                sp++;
-            while (*sp == ' ')
-                sp++;
-            while (*sp >= '0' && *sp <= '9')
-                status = status * 10 + (*sp++ - '0');
-        }
+        int status = http_status_code(g_http_buf);
         if (status >= 300 && status < 400) {
-            char location[320];
-            location[0] = 0;
-            for (int i = 0; i < body_off; i++) {
-                if (ci_starts(g_http_buf + i, "\nLocation:")) {
-                    const char *lp = g_http_buf + i + 10;
-                    while (*lp == ' ')
-                        lp++;
-                    int li = 0;
-                    while (*lp && *lp != '\r' && *lp != '\n' &&
-                           li < 318)
-                        location[li++] = *lp++;
-                    location[li] = 0;
-                }
-            }
-            if (!location[0])
+            char location[1536], next[1536];
+            if (!http_header_location(g_http_buf, body_off,
+                                      location, sizeof(location)))
                 return -1;
-            char next[384];
             resolve_href(url, location, next, sizeof(next));
             copy_bounded(url, sizeof(url), next);
             continue;
@@ -22124,7 +22203,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.41"
+#define MASSANGO_VERSION "1.15.42"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -22277,20 +22356,18 @@ static void update_url_normalize(char *url, int cap)
         append_bounded(url, cap, "manifest.txt");
 }
 
-static int update_fetch_manifest(char *version, int vcap,
+/* Parse a manifest body (version/url/size/sha256 lines). Pure
+ * string work so tools/update_test.c can verify it. */
+static int parse_update_manifest(const char *manifest,
+                                 char *version, int vcap,
                                  char *url, int ucap,
                                  int *size, char *sha, int scap)
 {
-    static char manifest[2048];
-    update_url_normalize(g_update_url, sizeof(g_update_url));
-    int n = fetch_url_raw(g_update_url, manifest, sizeof(manifest));
-    if (n <= 0)
-        return 0;
     version[0] = url[0] = sha[0] = 0;
     *size = 0;
     const char *p = manifest;
     while (*p) {
-        char key[24], val[512];
+        char key[24], val[768];
         int ki = 0, vi = 0;
         while (*p && *p != '=' && *p != '\n' && ki < 23)
             key[ki++] = *p++;
@@ -22303,7 +22380,7 @@ static int update_fetch_manifest(char *version, int vcap,
             continue;
         }
         p++;
-        while (*p && *p != '\n' && *p != '\r' && vi < 511)
+        while (*p && *p != '\n' && *p != '\r' && vi < 767)
             val[vi++] = *p++;
         val[vi] = 0;
         while (*p && *p != '\n')
@@ -22326,6 +22403,19 @@ static int update_fetch_manifest(char *version, int vcap,
     return version[0] && url[0];
 }
 
+static int update_fetch_manifest(char *version, int vcap,
+                                 char *url, int ucap,
+                                 int *size, char *sha, int scap)
+{
+    static char manifest[2048];
+    update_url_normalize(g_update_url, sizeof(g_update_url));
+    int n = fetch_url_raw(g_update_url, manifest, sizeof(manifest));
+    if (n <= 0)
+        return 0;
+    return parse_update_manifest(manifest, version, vcap, url,
+                                 ucap, size, sha, scap);
+}
+
 static void do_update(const char *arg)
 {
     if (arg && ci_starts(arg, "url")) {
@@ -22333,9 +22423,12 @@ static void do_update(const char *arg)
         while (*u == ' ')
             u++;
         if (*u) {
-            if (seq(u, "default"))
+            if (seq(u, "default") || seq(u, "github"))
                 copy_bounded(g_update_url, sizeof(g_update_url),
                              UPDATE_URL_DEFAULT);
+            else if (seq(u, "server"))
+                copy_bounded(g_update_url, sizeof(g_update_url),
+                             UPDATE_URL_OLD_SERVER);
             else
                 copy_bounded(g_update_url, sizeof(g_update_url), u);
             if (fs_save_if_changed())
@@ -22356,7 +22449,7 @@ static void do_update(const char *arg)
                      "no network");
         return;
     }
-    char version[32], url[512], sha[80];
+    char version[32], url[768], sha[80];
     int size = 0;
     g_ui_pump = 1;
     int ok = update_fetch_manifest(version, sizeof(version),
@@ -23548,7 +23641,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.41 x86_64 uefi");
+        print_line("MASSANGO 1.15.42 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -24026,7 +24119,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.41 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.42 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -25026,7 +25119,7 @@ static void taskbar_tooltip_update(int dx, int dy)
     int w = text_width(1, 0, text) + 28;
     int x = dx - w / 2;
     if (x < 8) x = 8;
-    if (x + w > 1272) x = 1272 - w;
+    if (x + w > g_design_w - 8) x = g_design_w - 8 - w;
     int y = TASKBAR_Y - 54;
     mouse_hide();
     tooltip_save(x - 2, y - 2, w + 4, 48);
@@ -25326,8 +25419,9 @@ static void mouse_poll(void)
     {
         int wdx = (g_mouse_target_x - g_xoff) * 256 / g_scale256;
         int wdy = (g_mouse_target_y - g_yoff) * 256 / g_scale256;
-        if (wheel != 0 && wdy >= TASKBAR_Y && wdx >= 1084 &&
-            wdx < 1118 && !g_lock_open) {
+        if (wheel != 0 && wdy >= TASKBAR_Y &&
+            wdx >= g_design_w - 248 + 52 &&
+            wdx < g_design_w - 248 + 86 && !g_lock_open) {
             /* wheel over the tray: volume */
             set_volume(g_hda_volume + wheel * 5, 1);
             redraw_dock();
@@ -25432,8 +25526,8 @@ static void mouse_poll(void)
                            (!g_shell_open || px < g_win_x ||
                             px >= g_win_x + g_win_w || py < g_win_y ||
                             py >= g_win_y + g_win_h)) {
-                    open_popup(3, px > 1000 ? 1000 : px,
-                               py > 400 ? 400 : py);
+                    open_popup(3, menu_clamp_x(px, 270, 10),
+                               menu_clamp_y(py, 256, 16));
                 }
             }
             g_press_right_active = 0;
@@ -27426,8 +27520,8 @@ static void run_explorer(void)
                 int item = explorer_item_at(cx, cy);
                 if (item >= 0)
                     g_explorer_selected = item;
-                g_explorer_menu_x = cx > 1040 ? 1040 : cx;
-                g_explorer_menu_y = cy > 420 ? 420 : cy;
+                g_explorer_menu_x = menu_clamp_x(cx, 220, 20);
+                g_explorer_menu_y = menu_clamp_y(cy, 240, 12);
                 g_explorer_menu = 1;
             }
             draw_explorer();
@@ -27452,7 +27546,8 @@ static void run_explorer(void)
                 continue;
             }
             if (cy >= TASKBAR_Y) {
-                if (!(cx >= 704 && cx < 744)) {  /* own icon toggles */
+                if (!(cx >= taskbar_app_x(2) &&
+                      cx < taskbar_app_x(2) + 40)) {  /* own icon */
                     g_pending_click = 1;
                     g_pending_click_x = cx;
                     g_pending_click_y = cy;
@@ -28141,7 +28236,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.41 - Powered by MASSANGO - built from scratch");
+                            "v1.15.42 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -28300,7 +28395,8 @@ static void run_settings(void)
             int px = g_ui_click_x, py = g_ui_click_y;
             g_ui_click_pending = 0;
             if (py >= TASKBAR_Y) {
-                if (!(px >= 800 && px < 840)) {
+                if (!(px >= taskbar_app_x(4) &&
+                      px < taskbar_app_x(4) + 40)) {
                     g_pending_click = 1;
                     g_pending_click_x = px;
                     g_pending_click_y = py;
@@ -29611,7 +29707,8 @@ static void run_browser_gui(const char *url)
             int cx = g_ui_click_x, cy = g_ui_click_y;
             g_ui_click_pending = 0;
             if (cy >= TASKBAR_Y) {
-                if (!(cx >= 752 && cx < 792)) {
+                if (!(cx >= taskbar_app_x(3) &&
+                      cx < taskbar_app_x(3) + 40)) {
                     g_pending_click = 1;
                     g_pending_click_x = cx;
                     g_pending_click_y = cy;
@@ -29977,7 +30074,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.41  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.42  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent

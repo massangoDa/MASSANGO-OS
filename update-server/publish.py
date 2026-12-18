@@ -4,8 +4,13 @@
 Usage:
   python3 publish.py <version> <base-url> [path-to-BOOTX64.EFI]
 
-Example (production update server):
-  python3 publish.py 1.15.14 https://update.massango.jp
+Example (GitHub Releases, what CI does - base is the pinned
+per-version download URL so the manifest hash matches that
+release, never "latest"):
+  python3 publish.py 1.15.42 https://github.com/massangoDa/MASSANGO-OS/releases/download/v1.15.42
+
+Example (self-hosted update server, fallback):
+  python3 publish.py 1.15.42 https://update.massango.jp
   # then upload public/ contents to that directory
 
 Example (self-hosted):

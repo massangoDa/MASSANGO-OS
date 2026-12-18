@@ -62,7 +62,52 @@ int main(void)
                  "%d%% browser window fits", pcts[i]);
         check(label, x >= 0 && y >= 42 && x + w <= g_design_w &&
                      y + h <= TASKBAR_Y);
+        /* Own-icon toggle / tooltip hit tests must agree with the
+         * drawn icons at every scale (hardcoded 704/752/800 only
+         * matched at 100%). */
+        int icons_ok = 1;
+        for (int a = 0; a < 5; a++) {
+            int ax = taskbar_app_x(a);
+            if (ax < 0 || ax + 40 > g_design_w)
+                icons_ok = 0;
+            if (taskbar_region_at(ax + 20, TASKBAR_Y + 24) != 2 + a)
+                icons_ok = 0;
+        }
+        snprintf(label, sizeof(label),
+                 "%d%% taskbar app icons hit-test where drawn",
+                 pcts[i]);
+        check(label, icons_ok);
+        /* Tray volume wheel zone (design_w-248+52..+86) must be
+         * on-screen; the old fixed 1084..1118 was off-design at
+         * 125%/150%. */
+        snprintf(label, sizeof(label),
+                 "%d%% tray volume zone on-screen", pcts[i]);
+        check(label, g_design_w - 248 + 52 >= 0 &&
+                     g_design_w - 248 + 86 <= g_design_w &&
+                     taskbar_region_at(g_design_w - 248 + 69,
+                                       TASKBAR_Y + 24) == 8);
+        /* Context menus clamped inside the desktop, above taskbar. */
+        snprintf(label, sizeof(label),
+                 "%d%% context menus clamp on-screen", pcts[i]);
+        check(label,
+              menu_clamp_x(g_design_w, 270, 10) + 270 <= g_design_w &&
+              menu_clamp_y(g_design_h, 256, 16) + 256 <= TASKBAR_Y &&
+              menu_clamp_x(g_design_w, 220, 20) + 220 <= g_design_w &&
+              menu_clamp_y(g_design_h, 240, 12) + 240 <= TASKBAR_Y &&
+              menu_clamp_x(-50, 270, 10) == 0 &&
+              menu_clamp_y(-50, 256, 16) == 0);
     }
+    /* 100% geometry unchanged from the old hardcoded values. */
+    g_ui_scale_pct = 100;
+    compute_display_scale();
+    check("100% explorer/browser/settings icons at 704/752/800",
+          taskbar_app_x(2) == 704 && taskbar_app_x(3) == 752 &&
+          taskbar_app_x(4) == 800);
+    check("100% menu clamps match old 1000/400 and 1040/420",
+          menu_clamp_x(9999, 270, 10) == 1000 &&
+          menu_clamp_y(9999, 256, 16) == 400 &&
+          menu_clamp_x(9999, 220, 20) == 1040 &&
+          menu_clamp_y(9999, 240, 12) == 420);
     check("100% design is 1280x720",
           (g_ui_scale_pct = 100, compute_display_scale(),
            g_design_w == 1280 && g_design_h == 720));

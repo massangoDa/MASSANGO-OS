@@ -1215,9 +1215,10 @@ int main(void)
     check_str("bad url rejected", g_update_url, UPDATE_URL_DEFAULT);
 
     /* old LAN default saved in FS.DAT migrates to the new
-     * https://update.massango.jp default; custom URLs kept */
-    check_str("default is update.massango.jp", UPDATE_URL_DEFAULT,
-              "https://update.massango.jp/manifest.txt");
+     * GitHub Releases default; custom URLs kept */
+    check_str("default is github releases", UPDATE_URL_DEFAULT,
+              "https://github.com/massangoDa/MASSANGO-OS/"
+              "releases/latest/download/manifest.txt");
     copy_bounded(g_update_url, sizeof(g_update_url),
                  UPDATE_URL_OLD_LAN);
     len = fs_serialize();
