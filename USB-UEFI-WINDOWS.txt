@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.43 - UEFI USB boot image
+MASSANGO OS v1.15.44 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -549,6 +549,22 @@ v1.15.37 notes:
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.44 notes:
+- Merged dev-muse bug patrol a44d24a: taskbar/menu hit geometry
+  at non-100% display scale. Explorer/Browser/Settings own-icon
+  toggles, the tray volume wheel zone, and the Explorer context
+  menu clamp used hardcoded 1280x720 coordinates, so they missed
+  (or sat off-screen) at 125%/150%. They now derive from the
+  actual icon/tray positions; 100% geometry is unchanged.
+- Please test at 125%/150%: click the Explorer/Browser/Settings
+  taskbar icons while each app is open (should toggle/close),
+  wheel over the tray speaker icon (volume), and right-click
+  near the Explorer window's bottom-right (menu stays on screen).
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.43 notes:
 - Merged dev-muse bug patrol 54ea4f7: drawing is clipped to the
