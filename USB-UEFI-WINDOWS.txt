@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.54 - UEFI USB boot image
+MASSANGO OS v1.15.55 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -600,6 +600,23 @@ v1.15.54 notes:
   clear a line, try C hold and P pause. Quit and reopen and
   check the best score is still there (after a reboot too =
   FS.DAT persistence check).
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.55 notes:
+- New Calendar app (launcher / `calendar` command): full month
+  view with today highlighted, Sundays/Saturdays colored, and a
+  per-day memo. Arrows or H/J/K/L move the selected day (the view
+  follows across months), N/P switch month, T jumps to today,
+  Enter/E edits the day's memo (Enter saves, Esc cancels, an
+  empty memo deletes it). Memo days get a gold dot and a preview
+  in the cell. Memos are saved to ~/calendar.txt. In the plain
+  shell, `calendar` prints a text month instead.
+- Please test: open Calendar, check today is highlighted and the
+  weekday columns line up, add a memo to a day, quit and reopen
+  (after a reboot too = FS.DAT persistence check).
 - Still unverified on hardware: FS.DAT persistence (`storage`,
   change a setting, reboot), GitHub Releases `update`, usbmouse,
   battery %, audio.
