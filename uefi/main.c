@@ -4225,6 +4225,208 @@ static int do_gpu_amd(void)
     return found;
 }
 
+
+/* Intel Gen9 (UHD Graphics 630, 8086:9b41) Vulkan path, stage 1:
+ * read-only probe. Config-space decode (BARs, stolen memory, GGC)
+ * plus MMIO register reads through BAR0 (GTTMMADR: MMIO in the low
+ * 8MB, GGTT PTE window at +8MB) when firmware left memory decode
+ * on. No writes anywhere: no forcewake, no ring programming, GOP
+ * present path untouched. The dump is what stage 2 (GTT + ring
+ * submission) gets designed against, so raw values are printed
+ * alongside the decoded ones. Reference: Kaby Lake PRM Vol 5
+ * (memory views), i915 register naming. */
+static const char *intel_gpu_name(int device)
+{
+    switch (device) {
+    case 0x9b41: return "UHD Graphics 630 (Gen9)";
+    case 0x3e92: return "UHD Graphics 630 (Gen9)";
+    case 0x3e9b: return "UHD Graphics 630 (Gen9)";
+    default: return 0;
+    }
+}
+
+/* Combine a 64-bit memory BAR pair, flag bits masked off. */
+static u64 pci_bar64_base(u32 lo, u32 hi)
+{
+    return ((u64)hi << 32) | (u64)(lo & ~0xfu);
+}
+
+/* BDSM (config 0x5c): base of data stolen memory, 1MB aligned. */
+static u32 intel_bdsm_base(u32 v)
+{
+    return v & ~0xfffffu;
+}
+
+/* GGC (host bridge config 0x50): GMS bits 15:8 count 32MB units of
+ * data stolen memory; GGMS bits 7:6 select GTT stolen size
+ * 0/2/4/8MB. */
+static int intel_gms_mb(u32 ggc)
+{
+    return (int)((ggc >> 8) & 0xff) * 32;
+}
+
+static int intel_ggms_mb(u32 ggc)
+{
+    int ggms = (int)((ggc >> 6) & 3);
+    return ggms ? (1 << ggms) : 0;
+}
+
+/* Gen8+ GGTT PTE: bit 0 = present/valid. */
+static int intel_gtt_pte_present(u32 pte_lo)
+{
+    return (pte_lo & 1) != 0;
+}
+
+static void gpu_line_hex64(char *line, const char *label, u64 v)
+{
+    scopy(line, label);
+    fmt_hex(line, LINE_LEN, (int)(v >> 32), 8);
+    sappend(line, "_");
+    fmt_hex(line, LINE_LEN, (int)v, 8);
+}
+
+/* Print the first Intel display device in detail; returns 1 if
+ * found. Read-only (see stage-1 note above). */
+static int do_gpu_intel(void)
+{
+    for (int bus = 0; bus < 256; bus++)
+        for (int dev = 0; dev < 32; dev++)
+            for (int fn = 0; fn < 8; fn++) {
+                u32 id = pci_read32(bus, dev, fn, 0);
+                if ((id & 0xffff) != 0x8086)
+                    continue;
+                u32 cls = pci_read32(bus, dev, fn, 8);
+                if ((cls >> 16) != 0x0300)
+                    continue;
+                int device = (id >> 16) & 0xffff;
+                char line[LINE_LEN];
+                scopy(line, "gpu: Intel ");
+                fmt_hex(line, LINE_LEN, device, 4);
+                sappend(line, " rev ");
+                fmt_hex(line, LINE_LEN, (int)(cls & 0xff), 2);
+                sappend(line, " at ");
+                fmt_hex(line, LINE_LEN, bus, 2);
+                sappend(line, ":");
+                fmt_hex(line, LINE_LEN, dev, 2);
+                sappend(line, ".");
+                fmt_num(line, LINE_LEN, fn);
+                const char *name = intel_gpu_name(device);
+                if (name) {
+                    sappend(line, " ");
+                    sappend(line, name);
+                }
+                print_line(line);
+                u32 cmd = pci_read32(bus, dev, fn, 4);
+                u32 sub = pci_read32(bus, dev, fn, 0x2c);
+                scopy(line, "gpu: subsystem ");
+                fmt_hex(line, LINE_LEN, (int)(sub & 0xffff), 4);
+                sappend(line, ":");
+                fmt_hex(line, LINE_LEN, (int)(sub >> 16), 4);
+                sappend(line, " cmd/status ");
+                fmt_hex(line, LINE_LEN, (int)cmd, 8);
+                sappend(line, (cmd & 1) ? " io" : "");
+                sappend(line, (cmd & 2) ? " mem" : "");
+                sappend(line, (cmd & 4) ? " busmaster" : "");
+                print_line(line);
+                u64 bar0 = 0, bar2 = 0;
+                int bar_high = 0;
+                for (int bar = 0; bar < 6; bar++) {
+                    u32 v = pci_read32(bus, dev, fn, 0x10 + bar * 4);
+                    scopy(line, "gpu: BAR");
+                    fmt_num(line, LINE_LEN, bar);
+                    sappend(line, " ");
+                    fmt_hex(line, LINE_LEN, (int)v, 8);
+                    sappend(line, " ");
+                    sappend(line, bar_high ? "(high dword)"
+                                           : pci_bar_kind(v));
+                    if (bar == 0 && pci_bar_is_mem64(v))
+                        sappend(line, " GTTMMADR");
+                    if (bar == 2 && pci_bar_is_mem64(v))
+                        sappend(line, " GMADR aperture");
+                    print_line(line);
+                    bar_high = !bar_high && pci_bar_is_mem64(v);
+                }
+                bar0 = pci_bar64_base(pci_read32(bus, dev, fn, 0x10),
+                                      pci_read32(bus, dev, fn, 0x14));
+                bar2 = pci_bar64_base(pci_read32(bus, dev, fn, 0x18),
+                                      pci_read32(bus, dev, fn, 0x1c));
+                gpu_line_hex64(line, "gpu: GTTMMADR base ", bar0);
+                sappend(line, " aperture base ");
+                fmt_hex(line, LINE_LEN, (int)(bar2 >> 32), 8);
+                sappend(line, "_");
+                fmt_hex(line, LINE_LEN, (int)bar2, 8);
+                print_line(line);
+                u32 bdsm = pci_read32(bus, dev, fn, 0x5c);
+                scopy(line, "gpu: BDSM ");
+                fmt_hex(line, LINE_LEN, (int)bdsm, 8);
+                sappend(line, " stolen base ");
+                fmt_hex(line, LINE_LEN, (int)intel_bdsm_base(bdsm), 8);
+                print_line(line);
+                if (bus == 0) {
+                    u32 ggc = pci_read32(0, 0, 0, 0x50);
+                    scopy(line, "gpu: GGC ");
+                    fmt_hex(line, LINE_LEN, (int)ggc, 8);
+                    sappend(line, " data stolen ");
+                    fmt_num(line, LINE_LEN, intel_gms_mb(ggc));
+                    sappend(line, "MB gtt stolen ");
+                    fmt_num(line, LINE_LEN, intel_ggms_mb(ggc));
+                    sappend(line, "MB");
+                    print_line(line);
+                }
+                if (!(cmd & 2) || !bar0) {
+                    print_line("gpu: MMIO decode off; register dump skipped (stage1 read-only)");
+                    return 1;
+                }
+                volatile u32 *mmio = (volatile u32 *)(u64)bar0;
+                /* Engine ring registers: TAIL/HEAD/BASE/CTL at
+                 * engine_base+0x30..0x3c. RCS 0x2000, VCS 0x12000,
+                 * VECS 0x1a000, BCS 0x22000. */
+                static const struct { const char *n; u32 base; } eng[4] = {
+                    { "RCS ", 0x2000 }, { "VCS ", 0x12000 },
+                    { "VECS", 0x1a000 }, { "BCS ", 0x22000 },
+                };
+                for (int e = 0; e < 4; e++) {
+                    scopy(line, "gpu: ");
+                    sappend(line, eng[e].n);
+                    sappend(line, " tail ");
+                    fmt_hex(line, LINE_LEN,
+                            (int)mmio[(eng[e].base + 0x30) / 4], 8);
+                    sappend(line, " head ");
+                    fmt_hex(line, LINE_LEN,
+                            (int)mmio[(eng[e].base + 0x34) / 4], 8);
+                    sappend(line, " base ");
+                    fmt_hex(line, LINE_LEN,
+                            (int)mmio[(eng[e].base + 0x38) / 4], 8);
+                    sappend(line, " ctl ");
+                    fmt_hex(line, LINE_LEN,
+                            (int)mmio[(eng[e].base + 0x3c) / 4], 8);
+                    print_line(line);
+                }
+                scopy(line, "gpu: GDRST ");
+                fmt_hex(line, LINE_LEN, (int)mmio[0x941c / 4], 8);
+                sappend(line, " (reset status, read-only)");
+                print_line(line);
+                /* First GGTT PTEs via the +8MB window: shows what
+                 * firmware mapped (usually the GOP framebuffer). */
+                for (int i = 0; i < 4; i++) {
+                    u32 lo = mmio[(0x800000 + i * 8) / 4];
+                    u32 hi = mmio[(0x800000 + i * 8 + 4) / 4];
+                    scopy(line, "gpu: GGTT PTE[");
+                    fmt_num(line, LINE_LEN, i);
+                    sappend(line, "] ");
+                    fmt_hex(line, LINE_LEN, (int)hi, 8);
+                    sappend(line, "_");
+                    fmt_hex(line, LINE_LEN, (int)lo, 8);
+                    sappend(line, intel_gtt_pte_present(lo)
+                                      ? " present" : " empty");
+                    print_line(line);
+                }
+                print_line("note: Vulkan stage1 probe (read-only); stage2 = GTT + ring submission");
+                return 1;
+            }
+    return 0;
+}
+
 static void do_lspci(void)
 {
     int shown = 0;
@@ -5775,7 +5977,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.55)\r\n"
+                   "MASSANGO-Browser/1.15.56)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22482,7 +22684,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.55"
+#define MASSANGO_VERSION "1.15.56"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -27696,7 +27898,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.55 x86_64 uefi");
+        print_line("MASSANGO 1.15.56 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28172,34 +28374,7 @@ static void execute(const char *cmdline)
         do_play(arg);
     } else if (seq(cmd, "gpu")) {
         int found = do_gpu_amd();
-        int intel_found = 0;
-        for (int bus = 0; bus < 256 && !intel_found; bus++)
-            for (int dev = 0; dev < 32 && !intel_found; dev++)
-                for (int fn = 0; fn < 8; fn++) {
-                    u32 id = pci_read32(bus, dev, fn, 0);
-                    if ((id & 0xffff) == 0x8086 &&
-                        (pci_read32(bus, dev, fn, 8) >> 16) == 0x0300) {
-                        char line[LINE_LEN];
-                        scopy(line, "gpu: Intel ");
-                        fmt_hex(line, LINE_LEN, id >> 16, 4);
-                        sappend(line, " rev ");
-                        fmt_hex(line, LINE_LEN,
-                                pci_read32(bus, dev, fn, 8) & 0xff, 2);
-                        sappend(line, " BAR0 ");
-                        fmt_hex(line, LINE_LEN,
-                                pci_read32(bus, dev, fn, 0x10), 8);
-                        print_line(line);
-                        scopy(line, "gpu: aperture BAR2 ");
-                        fmt_hex(line, LINE_LEN,
-                                pci_read32(bus, dev, fn, 0x18), 8);
-                        sappend(line, " stolen BDSM ");
-                        fmt_hex(line, LINE_LEN,
-                                pci_read32(bus, dev, fn, 0x5c), 8);
-                        print_line(line);
-                        intel_found = 1;
-                        break;
-                    }
-                }
+        int intel_found = do_gpu_intel();
         if (!found && !intel_found)
             print_line("gpu: no AMD or Intel display device found");
         char line[LINE_LEN];
@@ -28213,7 +28388,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.55 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.56 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -32342,7 +32517,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.55 - Powered by MASSANGO - built from scratch");
+                            "v1.15.56 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34178,7 +34353,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.55  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.56  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
