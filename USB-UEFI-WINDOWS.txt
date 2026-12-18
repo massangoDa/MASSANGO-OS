@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.50 - UEFI USB boot image
+MASSANGO OS v1.15.51 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -549,6 +549,29 @@ v1.15.37 notes:
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.51 notes:
+- Collaborator PR #1 (anishimura0718-ks) merged by transplant:
+  the PR branch predated 2048/Paint, so its AMD GPU detection was
+  ported onto the current tree instead of merging as-is (which
+  would have deleted those apps).
+- `gpu` now also detects AMD display devices read-only over PCI
+  config space: device/revision, subsystem IDs, command/status
+  (io/mem/busmaster bits), and BAR0-BAR5 with each BAR decoded
+  (io / mem32 / mem64 / prefetch, high dword marked). Radeon
+  RX 9070 / 9070 XT / 9070 GRE (1002:7550, told apart by revision
+  c3/c0/c2) are named, also in `lspci`. No MMIO enable, no bus
+  mastering, no BAR sizing, no register writes; display still
+  goes through UEFI GOP. Dual-GPU machines show AMD and Intel.
+- docs/amd-rdna4-driver.md (from the PR) stages the real RDNA 4
+  driver: ExitBootServices, PSP/SMU firmware, GPUVM, command
+  submission, shader compiler, Vulkan, then Steam.
+- Please test: run `gpu` (and `lspci`) and send a photo of the
+  output, especially on an RX 9070 machine if available.
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.50 notes:
 - New GUI app: Paint. Launch from the launcher (search "paint")
