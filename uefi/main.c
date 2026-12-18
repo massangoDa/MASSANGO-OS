@@ -404,19 +404,16 @@ static int g_fps_target;
 static u64 g_last_present_tsc;
 static void present(void)
 {
-    if (!g_back || !g_fb || g_dirty_x1 <= g_dirty_x0 || g_no_present)
-        return;
-    /* Belt and braces: some callers set the dirty rect directly.
-     * Clamp to the framebuffer so the Blt/CPU copy below can never
-     * touch memory outside the backbuffer/framebuffer. */
+    /* Clamp even a dirty rect set directly by legacy callers: copying
+     * outside the buffers is never acceptable. */
     if (g_dirty_x0 < 0) g_dirty_x0 = 0;
     if (g_dirty_y0 < 0) g_dirty_y0 = 0;
     if (g_dirty_x1 > (int)g_fb_w) g_dirty_x1 = (int)g_fb_w;
     if (g_dirty_y1 > (int)g_fb_h) g_dirty_y1 = (int)g_fb_h;
-    if (g_dirty_x1 <= g_dirty_x0 || g_dirty_y1 <= g_dirty_y0) {
+    if (g_dirty_x1 <= g_dirty_x0 || g_dirty_y1 <= g_dirty_y0)
         g_dirty_x0 = g_dirty_y0 = g_dirty_x1 = g_dirty_y1 = 0;
+    if (!g_back || !g_fb || g_dirty_x1 <= g_dirty_x0 || g_no_present)
         return;
-    }
     /* Frame pacing: hold presents to the target rate (30/60/120) so
      * animation and cursor motion are even instead of bursty. The
      * wait is bounded by one frame interval. */
@@ -677,29 +674,41 @@ static void apply_layout(void)
         g_win_h = g_design_h - 120;
     }
 }
-/* Keep a free window fully inside the logical desktop: shrink it
- * first, then clamp the position (the old drag clamp did position
- * only, so an oversized window at 125%/150% display scale got a
- * negative y and its titlebar vanished above the top bar). */
-static void clamp_window_rect(int *x, int *y, int *w, int *h)
+/* Keep the shell window (and remembered free geometry) on the
+ * logical desktop at any display scale. The 1280x720-era default
+ * (160,64,1056,560) sat partly off the 853x480 desktop at 150%
+ * with caption buttons unreachable. Merged from dev-muse 54ea4f7. */
+static void clamp_one_geometry(int *x, int *y, int *w, int *h)
 {
-    if (*w > g_design_w - 32) *w = g_design_w - 32;
-    if (*h > g_design_h - 120) *h = g_design_h - 120;
+    int max_w = g_design_w - 16;
+    int max_h = g_design_h - 48 - 40;   /* top bar .. taskbar */
+    if (max_w < 200) max_w = g_design_w;
+    if (max_h < 160) max_h = g_design_h - 48;
+    if (*w > max_w) *w = max_w;
+    if (*h > max_h) *h = max_h;
+    if (*w < 200) *w = 200;
+    if (*h < 160) *h = 160;
+    if (*x < 0) *x = 0;
     if (*x + *w > g_design_w) *x = g_design_w - *w;
     if (*x < 0) *x = 0;
+    if (*y < 40) *y = 40;
     if (*y + *h > g_design_h - 48) *y = g_design_h - 48 - *h;
     if (*y < 40) *y = 40;
 }
 static void clamp_shell_geometry(void)
 {
+    if (g_free_valid)
+        clamp_one_geometry(&g_free_x, &g_free_y, &g_free_w, &g_free_h);
+    if (g_tiling) {
+        apply_layout();
+        return;
+    }
     if (g_win_max) {
         g_win_x = 16; g_win_y = 54;
         g_win_w = g_design_w - 32; g_win_h = g_design_h - 120;
-    } else if (!g_tiling) {
-        clamp_window_rect(&g_win_x, &g_win_y, &g_win_w, &g_win_h);
+        return;
     }
-    if (g_free_valid)
-        clamp_window_rect(&g_free_x, &g_free_y, &g_free_w, &g_free_h);
+    clamp_one_geometry(&g_win_x, &g_win_y, &g_win_w, &g_win_h);
 }
 static int g_dock_active = -1;
 static int g_have_ip;
@@ -742,6 +751,12 @@ static void mouse_hide(void);
 static void mouse_show(void);
 static void mark_dirty(int x, int y, int w, int h)
 {
+    if (w <= 0 || h <= 0)
+        return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > (int)g_fb_w) w = (int)g_fb_w - x;
+    if (y + h > (int)g_fb_h) h = (int)g_fb_h - y;
     if (w <= 0 || h <= 0)
         return;
     if (g_dirty_x1 <= g_dirty_x0) {
@@ -838,11 +853,14 @@ static void fill_rect_px(int x, int y, int w, int h, u32 rgb)
  * size still paints at least 1px so hairlines survive at 50%. */
 static void rect(int x, int y, int w, int h, u32 rgb)
 {
+    if (w <= 0 || h <= 0)
+        return;
+    /* Size from scaled edges so adjacent rects tile exactly with no
+     * 1px seam (sw(w) alone can be a pixel short); keep a 1px
+     * minimum so thin lines survive below 100% scale. */
     int pw = sx(x + w) - sx(x);
     int ph = sy(y + h) - sy(y);
-    if (w > 0 && pw < 1) pw = 1;
-    if (h > 0 && ph < 1) ph = 1;
-    fill_rect_px(sx(x), sy(y), pw, ph, rgb);
+    fill_rect_px(sx(x), sy(y), pw < 1 ? 1 : pw, ph < 1 ? 1 : ph, rgb);
 }
 
 static void frame(int x, int y, int w, int h, int t, u32 rgb)
@@ -968,13 +986,11 @@ static void rounded_rect_alpha(int x, int y, int w, int h, int radius,
     int r = sw(radius);
     if (r > (x1 - x0) / 2) r = (x1 - x0) / 2;
     if (r > (y1 - y0) / 2) r = (y1 - y0) / 2;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int)g_fb_w) x1 = (int)g_fb_w;
-    if (y1 > (int)g_fb_h) y1 = (int)g_fb_h;
     if (cursor_overlaps(x0, y0, x1 - x0, y1 - y0))
         mouse_hide();
-    for (int py = y0; py < y1; py++) {
+    int py0 = y0 < 0 ? 0 : y0;
+    int py1 = y1 > (int)g_fb_h ? (int)g_fb_h : y1;
+    for (int py = py0; py < py1; py++) {
         int inset = corner_inset(py, y0, y1, r);
         blend_span(x0 + inset, py, (x1 - x0) - inset * 2, rgb, alpha);
         if (inset > 0) {
@@ -999,13 +1015,11 @@ static void rounded_frame_alpha(int x, int y, int w, int h, int radius,
     int r = sw(radius);
     if (r > (x1 - x0) / 2) r = (x1 - x0) / 2;
     if (r > (y1 - y0) / 2) r = (y1 - y0) / 2;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int)g_fb_w) x1 = (int)g_fb_w;
-    if (y1 > (int)g_fb_h) y1 = (int)g_fb_h;
     if (cursor_overlaps(x0, y0, x1 - x0, y1 - y0))
         mouse_hide();
-    for (int py = y0; py < y1; py++) {
+    int py0 = y0 < 0 ? 0 : y0;
+    int py1 = y1 > (int)g_fb_h ? (int)g_fb_h : y1;
+    for (int py = py0; py < py1; py++) {
         int inset = corner_inset(py, y0, y1, r);
         int inner_inset = corner_inset(py, y0 + 1, y1 - 1,
                                        r > 0 ? r - 1 : 0);
@@ -1926,6 +1940,9 @@ static int menu_clamp_y(int py, int h, int margin)
     if (py < 0) return 0;
     return py > max ? max : py;
 }
+/* Tray volume wheel zone (matches taskbar_region_at region 8). */
+static int tray_volume_x0(void) { return g_design_w - 248 + 52; }
+static int tray_volume_x1(void) { return g_design_w - 248 + 86; }
 static void draw_taskbar_icon(int x, int kind, int active)
 {
     int y = TASKBAR_Y + 4;
@@ -5599,7 +5616,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.42)\r\n"
+                   "MASSANGO-Browser/1.15.44)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -20851,6 +20868,7 @@ static u64 *g_xhci_dcbaa;
 static int g_xhci_running;
 static int g_usb_mouse_slot;
 static int g_usb_mouse_ep;              /* endpoint index (DCI) */
+static int g_usb_mouse_report_id = -1;  /* 0 = none, >0 = ID, -1 = unknown */
 static xhci_ring g_usb_mouse_ring;
 static u8 *g_usb_mouse_buf;
 static int g_usb_left, g_usb_right;
@@ -21011,6 +21029,113 @@ static u32 *ctx_at(u8 *base, int index)
 {
     return (u32 *)(base + index * g_xhci_ctx_size);
 }
+/* Report ID of the mouse collection in a HID report descriptor:
+ * 0 when the mouse report has no ID prefix, >0 for its ID, -1 when
+ * the descriptor has no mouse (Generic Desktop page, Mouse usage)
+ * collection at all. The ID may be declared before the collection
+ * or inside it, and other collections (keyboard, consumer, ...)
+ * on a composite receiver may carry their own IDs first, so walk
+ * the short items properly instead of pattern-matching bytes. */
+static int hid_mouse_report_id(const u8 *report, int len)
+{
+    int usage_page = 0, report_id = 0;
+    int local_mouse = 0, usage_min = -1;
+    int depth = 0, mouse_depth = -1, mouse_id = 0;
+    for (int i = 0; i < len;) {
+        int prefix = report[i];
+        if (prefix == 0xfe) {           /* long item */
+            if (i + 2 > len)
+                break;
+            i += 3 + report[i + 1];
+            continue;
+        }
+        int size_code = prefix & 3;
+        int size = size_code == 3 ? 4 : size_code;
+        int type = (prefix >> 2) & 3;
+        int tag = (prefix >> 4) & 0x0f;
+        if (i + 1 + size > len)
+            break;
+        int value = 0;
+        for (int b = size - 1; b >= 0; b--)
+            value = (value << 8) | report[i + 1 + b];
+        if (type == 1) {                /* global */
+            if (tag == 0)
+                usage_page = value;
+            else if (tag == 8) {        /* Report ID */
+                report_id = value;
+                if (mouse_depth >= 0 && depth >= mouse_depth)
+                    mouse_id = value;
+            }
+        } else if (type == 2) {         /* local */
+            if (tag == 0) {             /* Usage */
+                int page = usage_page, usage = value;
+                if (size == 4) {        /* extended usage */
+                    page = value >> 16;
+                    usage = value & 0xffff;
+                }
+                if (page == 1 && usage == 2)
+                    local_mouse = 1;
+            } else if (tag == 1) {      /* Usage Minimum */
+                usage_min = value;
+            } else if (tag == 2) {      /* Usage Maximum */
+                if (usage_page == 1 && usage_min >= 0 &&
+                    usage_min <= 2 && value >= 2)
+                    local_mouse = 1;
+            }
+        } else if (type == 0) {         /* main */
+            if (tag == 10) {            /* Collection */
+                depth++;
+                if (local_mouse && mouse_depth < 0) {
+                    mouse_depth = depth;
+                    mouse_id = report_id;
+                }
+            } else if (tag == 12) {     /* End Collection */
+                if (mouse_depth >= 0 && depth == mouse_depth)
+                    return mouse_id;
+                if (depth > 0)
+                    depth--;
+            } else if (tag == 8) {      /* Input */
+                if (mouse_depth >= 0 && depth >= mouse_depth)
+                    return mouse_id;
+            }
+            local_mouse = 0;
+            usage_min = -1;
+        }
+        i += 1 + size;
+    }
+    return mouse_depth >= 0 ? mouse_id : -1;
+}
+/* Decode one mouse report (buttons, dx, dy, optional wheel).
+ * report_id is the expected ID prefix: 0 = none (boot protocol or
+ * an ID-less report), >0 = that ID (reports carrying a different
+ * ID on a multiplexed endpoint are not mouse reports and are
+ * dropped), -1 = format unknown, where the old guess is kept as a
+ * last resort. Guessing when the format is known is wrong: a
+ * 5-byte boot report for "left button held, dx = 3" starts with
+ * bytes 01 03 and was misread as report ID 1, losing the click
+ * and swapping the axes. Returns 1 when a report was decoded. */
+static int usb_mouse_parse_report(const u8 *r, int got, int report_id,
+                                  int *left, int *right,
+                                  int *dx, int *dy, int *wheel)
+{
+    int off = 0;
+    if (report_id > 0) {
+        if (got < 1 || r[0] != report_id)
+            return 0;
+        off = 1;
+    } else if (report_id < 0 && got >= 5 &&
+               (r[0] == 1 || r[0] == 2) && (r[1] & 0xf8) == 0) {
+        off = 1;
+    }
+    if (got < off + 3)
+        return 0;
+    *left = r[off] & 0x01;
+    *right = (r[off] >> 1) & 0x01;
+    *dx = (signed char)r[off + 1];
+    *dy = (signed char)r[off + 2];
+    *wheel = got >= off + 4 ? (signed char)r[off + 3] : 0;
+    return 1;
+}
 static int xhci_enumerate_port(int port)
 {
     u32 portsc = xhci_op_read(0x400 + port * 16);
@@ -21124,6 +21249,8 @@ static int xhci_enumerate_port(int port)
     /* Parse interfaces/endpoints for a HID boot mouse */
     int mouse_iface = -1, mouse_ep_addr = 0, mouse_ep_mps = 0;
     int mouse_interval = 10;
+    int mouse_boot = 0;                 /* boot subclass interface */
+    int mouse_report_id = -1;           /* -1 until determined */
     int hid_ifaces[8], hid_eps[8], hid_mps[8], hid_int[8], hid_count = 0;
     int cur_iface = -1, cur_class = 0, cur_sub = 0, cur_proto = 0;
     int first_class = -1;
@@ -21151,6 +21278,7 @@ static int xhci_enumerate_port(int port)
                     mouse_ep_addr = addr;
                     mouse_ep_mps = mps;
                     mouse_interval = interval;
+                    mouse_boot = 1;
                 } else if (hid_count < 8) {
                     hid_ifaces[hid_count] = cur_iface;
                     hid_eps[hid_count] = addr;
@@ -21196,21 +21324,13 @@ static int xhci_enumerate_port(int port)
                 xhci_command(14, 0, slot, (1u << 16), NULL);
                 continue;
             }
-            for (int i = 0; i + 3 < rn; i++) {
-                int usage_page = report[i] == 0x05 &&
-                                 report[i + 1] == 0x01;
-                int usage = (report[i + 2] == 0x09 &&
-                             report[i + 3] == 0x02) ||
-                            (report[i + 2] == 0x0a &&
-                             report[i + 3] == 0x02 &&
-                             report[i + 4] == 0x00);
-                if (usage_page && usage) {
-                    mouse_iface = hid_ifaces[h];
-                    mouse_ep_addr = hid_eps[h];
-                    mouse_ep_mps = hid_mps[h];
-                    mouse_interval = hid_int[h];
-                    break;
-                }
+            int rid = hid_mouse_report_id(report, rn);
+            if (rid >= 0) {
+                mouse_iface = hid_ifaces[h];
+                mouse_ep_addr = hid_eps[h];
+                mouse_ep_mps = hid_mps[h];
+                mouse_interval = hid_int[h];
+                mouse_report_id = rid;
             }
         }
     }
@@ -21227,12 +21347,37 @@ static int xhci_enumerate_port(int port)
         return 0;
     xhci_control_transfer(slot, &ep0, 0x00, 9, (u16)config_value, 0,
                           NULL, 0, 0);
-    /* SET_PROTOCOL boot, SET_IDLE 0 (may stall on report-only mice) */
-    if (xhci_control_transfer(slot, &ep0, 0x21, 0x0b, 0,
-                              (u16)mouse_iface, NULL, 0, 0) < 0)
-        /* Stalled EP0 stays halted in the xHC until Reset Endpoint;
-         * without this every later control transfer times out. */
-        xhci_command(14, 0, slot, (1u << 16), NULL);
+    /* SET_PROTOCOL boot is only defined for boot-subclass
+     * interfaces; a report-only receiver stays in report protocol
+     * and its reports keep the descriptor's report ID. When the
+     * boot switch succeeds the format is the fixed boot report
+     * with no ID prefix, whatever the descriptor says. */
+    if (mouse_boot) {
+        if (xhci_control_transfer(slot, &ep0, 0x21, 0x0b, 0,
+                                  (u16)mouse_iface, NULL, 0, 0) >= 0)
+            mouse_report_id = 0;
+        else
+            /* Stalled EP0 stays halted in the xHC until Reset
+             * Endpoint; without this every later control transfer
+             * times out. */
+            xhci_command(14, 0, slot, (1u << 16), NULL);
+    }
+    if (mouse_report_id < 0) {
+        /* Report protocol with the ID still unknown (boot switch
+         * refused): read it from the report descriptor. */
+        static u8 report[512];
+        int rn = xhci_control_transfer(
+            slot, &ep0, 0x81, 6, 0x2200, (u16)mouse_iface,
+            report, (int)sizeof(report), 1);
+        if (rn >= 0) {
+            int rid = hid_mouse_report_id(report, rn);
+            if (rid >= 0)
+                mouse_report_id = rid;
+        } else {
+            xhci_command(14, 0, slot, (1u << 16), NULL);
+        }
+    }
+    /* SET_IDLE 0 (may stall on some mice) */
     if (xhci_control_transfer(slot, &ep0, 0x21, 0x0a, 0,
                               (u16)mouse_iface, NULL, 0, 0) < 0)
         xhci_command(14, 0, slot, (1u << 16), NULL);
@@ -21276,12 +21421,22 @@ static int xhci_enumerate_port(int port)
     }
     g_usb_mouse_slot = slot;
     g_usb_mouse_ep = dci;
+    g_usb_mouse_report_id = mouse_report_id;
     g_usb_mouse_ready = 1;
     /* Queue first interrupt transfer */
     ring_push(&g_usb_mouse_ring, (u64)g_usb_mouse_buf, 8,
               (1u << 10) | (1u << 5));
     g_xhci_db[slot] = (u32)dci;
-    xhci_log("usb: HID mouse ready (receiver supported)");
+    if (mouse_report_id > 0) {
+        scopy(line, "usb: HID mouse ready (report id ");
+        fmt_num(line, sizeof(line), mouse_report_id);
+        sappend(line, ")");
+    } else if (mouse_report_id == 0) {
+        scopy(line, "usb: HID mouse ready (no report id)");
+    } else {
+        scopy(line, "usb: HID mouse ready (report format unknown)");
+    }
+    xhci_log(line);
     return 1;
 }
 static int usb_mouse_init(void)
@@ -21449,18 +21604,17 @@ static void usb_mouse_poll(int *wheel)
             int remaining = (int)(status & 0xffffff);
             int got = 8 - remaining;
             if ((code == 1 || code == 13) && got >= 3) {
-                u8 *r = g_usb_mouse_buf;
-                int off = 0;
-                /* Some receivers prefix a report ID in report mode */
-                if (got >= 5 && (r[0] == 1 || r[0] == 2) &&
-                    (r[1] & 0xf8) == 0)
-                    off = 1;
-                g_usb_left = r[off] & 0x01;
-                g_usb_right = (r[off] >> 1) & 0x01;
-                int dx = (signed char)r[off + 1];
-                int dy = (signed char)r[off + 2];
-                if (got >= off + 4)
-                    *wheel += (signed char)r[off + 3];
+                int left, right, dx, dy, report_wheel;
+                if (usb_mouse_parse_report(g_usb_mouse_buf, got,
+                                           g_usb_mouse_report_id,
+                                           &left, &right,
+                                           &dx, &dy, &report_wheel)) {
+                    g_usb_left = left;
+                    g_usb_right = right;
+                    *wheel += report_wheel;
+                } else {
+                    dx = dy = 0;
+                }
                 if (dx || dy) {
                     g_usb_frac_x += dx;
                     g_usb_frac_y += dy;
@@ -22203,7 +22357,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.42"
+#define MASSANGO_VERSION "1.15.44"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -23641,7 +23795,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.42 x86_64 uefi");
+        print_line("MASSANGO 1.15.44 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -24119,7 +24273,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.42 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.44 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -24419,17 +24573,22 @@ static void do_dhcp(void);
 
 static void popup_rect(int *x, int *y, int *w, int *h)
 {
-    if (g_popup == 1) { *w = 360; *h = 316; }       /* calendar */
-    else if (g_popup == 2) { *w = 380; *h = 472; }  /* quick settings */
-    else { *x = g_popup_x; *y = g_popup_y; *w = 270; *h = 256; return; }
-    /* Anchor to the bottom-right of the logical desktop, above the
-     * taskbar. The old fixed 1280x720 coordinates put both popups
-     * fully off-screen at 125%/150% display scale (and floating
-     * mid-screen at 50%); at 100% this reproduces them exactly. */
-    *x = g_design_w - *w - 16;
-    *y = TASKBAR_Y - *h - 14;
+    /* Calendar / quick-settings anchor bottom-right above the
+     * taskbar (identical to the old fixed 1280x720 spots at 100%);
+     * fixed coordinates landed fully off-screen at 125%/150%. */
+    if (g_popup == 1) { *w = 360; *h = 316; }
+    else if (g_popup == 2) { *w = 380; *h = 472; }
+    else { *x = g_popup_x; *y = g_popup_y; *w = 270; *h = 256;
+           if (*x + *w > g_design_w) *x = g_design_w - *w;
+           if (*y + *h > g_design_h) *y = g_design_h - *h;
+           if (*x < 0) *x = 0;
+           if (*y < 0) *y = 0;
+           return; }
+    if (*w > g_design_w - 32) *w = g_design_w - 32;
+    if (*h > g_design_h - 62) *h = g_design_h - 62;
+    *x = g_design_w - 16 - *w;
+    *y = g_design_h - 62 - *h;
     if (*x < 0) *x = 0;
-    if (*y > g_design_h - *h) *y = g_design_h - *h;
     if (*y < 0) *y = 0;
 }
 /* Slider drag: draw sites register their rect + kind; mouse_poll
@@ -25120,6 +25279,7 @@ static void taskbar_tooltip_update(int dx, int dy)
     int x = dx - w / 2;
     if (x < 8) x = 8;
     if (x + w > g_design_w - 8) x = g_design_w - 8 - w;
+    if (x < 8) x = 8;
     int y = TASKBAR_Y - 54;
     mouse_hide();
     tooltip_save(x - 2, y - 2, w + 4, 48);
@@ -25264,6 +25424,10 @@ static void mouse_poll(void)
     int poll_gen = ++g_mouse_poll_gen;
     int raw_left = 0;
     int raw_right = 0;
+    /* Wheel convention for every source below: positive = wheel
+     * rolled up/away from the user (USB HID wheel usage and PS/2
+     * IntelliMouse Z both report it that way). Consumers: tray
+     * volume up, shell scrolls up, browser scrolls up. */
     int wheel = 0;
 
     for (int i = 0; i < g_simple_pointer_count; i++) {
@@ -25419,9 +25583,8 @@ static void mouse_poll(void)
     {
         int wdx = (g_mouse_target_x - g_xoff) * 256 / g_scale256;
         int wdy = (g_mouse_target_y - g_yoff) * 256 / g_scale256;
-        if (wheel != 0 && wdy >= TASKBAR_Y &&
-            wdx >= g_design_w - 248 + 52 &&
-            wdx < g_design_w - 248 + 86 && !g_lock_open) {
+        if (wheel != 0 && wdy >= TASKBAR_Y && wdx >= tray_volume_x0() &&
+            wdx < tray_volume_x1() && !g_lock_open) {
             /* wheel over the tray: volume */
             set_volume(g_hda_volume + wheel * 5, 1);
             redraw_dock();
@@ -25887,7 +26050,7 @@ int g_explorer_open;
 int g_launcher_open;
 int g_settings_open;
 int g_browser_open;
-int g_ui_wheel;
+int g_ui_wheel;                 /* pending wheel notches, + = up */
 int g_ui_click_pending, g_ui_click_x, g_ui_click_y;
 int g_ui_right_click_pending, g_ui_right_click_x, g_ui_right_click_y;
 static int g_pending_super;
@@ -27546,8 +27709,7 @@ static void run_explorer(void)
                 continue;
             }
             if (cy >= TASKBAR_Y) {
-                if (!(cx >= taskbar_app_x(2) &&
-                      cx < taskbar_app_x(2) + 40)) {  /* own icon */
+                if (!(cx >= taskbar_app_x(2) && cx < taskbar_app_x(2) + 40)) {  /* own icon toggles */
                     g_pending_click = 1;
                     g_pending_click_x = cx;
                     g_pending_click_y = cy;
@@ -28236,7 +28398,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.42 - Powered by MASSANGO - built from scratch");
+                            "v1.15.44 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -28395,8 +28557,7 @@ static void run_settings(void)
             int px = g_ui_click_x, py = g_ui_click_y;
             g_ui_click_pending = 0;
             if (py >= TASKBAR_Y) {
-                if (!(px >= taskbar_app_x(4) &&
-                      px < taskbar_app_x(4) + 40)) {
+                if (!(px >= taskbar_app_x(4) && px < taskbar_app_x(4) + 40)) {
                     g_pending_click = 1;
                     g_pending_click_x = px;
                     g_pending_click_y = py;
@@ -29692,7 +29853,11 @@ static void run_browser_gui(const char *url)
         int wx, wy, ww, wh;
         browser_geom(&wx, &wy, &ww, &wh);
         if (g_ui_wheel) {
-            g_browser_scroll += g_ui_wheel * g_scroll_lines * 27;
+            /* + = wheel up, so the page scrolls up (offset down);
+             * this used to add, scrolling the page down on wheel
+             * up while the shell and tray volume went the other
+             * way for the same notches. */
+            g_browser_scroll -= g_ui_wheel * g_scroll_lines * 27;
             if (g_browser_scroll < 0)
                 g_browser_scroll = 0;
             g_ui_wheel = 0;
@@ -29707,8 +29872,7 @@ static void run_browser_gui(const char *url)
             int cx = g_ui_click_x, cy = g_ui_click_y;
             g_ui_click_pending = 0;
             if (cy >= TASKBAR_Y) {
-                if (!(cx >= taskbar_app_x(3) &&
-                      cx < taskbar_app_x(3) + 40)) {
+                if (!(cx >= taskbar_app_x(3) && cx < taskbar_app_x(3) + 40)) {
                     g_pending_click = 1;
                     g_pending_click_x = cx;
                     g_pending_click_y = cy;
@@ -30074,7 +30238,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.42  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.44  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent

@@ -131,6 +131,42 @@ int main(void)
     check("1366x768 125% chrome on-screen",
           sy(0) >= 0 && sy(TASKBAR_Y + TASKBAR_H) <= 768 &&
           sx(0) >= 0 && sx(g_design_w) <= 1366);
+    /* taskbar hit geometry follows the icons at every scale
+     * (dev-muse a44d24a): own-icon x, tray volume zone, menu clamp */
+    g_fb_w = 1920; g_fb_h = 1080;
+    for (int i = 0; i < 5; i++) {
+        g_ui_scale_pct = pcts[i];
+        compute_display_scale();
+        char label[96];
+        snprintf(label, sizeof(label),
+                 "%d%% app icons hit-test on-screen", pcts[i]);
+        int ok = 1;
+        for (int a = 0; a < 5; a++) {
+            int ax = taskbar_app_x(a);
+            if (ax < 0 || ax + 40 > g_design_w) ok = 0;
+            if (taskbar_region_at(ax + 20, TASKBAR_Y + 24) != 2 + a)
+                ok = 0;
+        }
+        check(label, ok);
+        snprintf(label, sizeof(label),
+                 "%d%% tray volume zone matches region 8", pcts[i]);
+        check(label,
+              taskbar_region_at(tray_volume_x0() + 2, TASKBAR_Y + 24) == 8 &&
+              taskbar_region_at(tray_volume_x1() - 2, TASKBAR_Y + 24) == 8);
+        snprintf(label, sizeof(label),
+                 "%d%% menu clamp keeps 220x240 on desktop", pcts[i]);
+        check(label, menu_clamp_x(99999, 220, 20) + 220 <= g_design_w &&
+                     menu_clamp_y(99999, 240, 12) + 240 <= TASKBAR_Y &&
+                     menu_clamp_x(-5, 220, 20) == 0 &&
+                     menu_clamp_y(-5, 240, 12) == 0);
+    }
+    g_ui_scale_pct = 100;
+    compute_display_scale();
+    check("100% hit geometry unchanged (704/752/800, tray, menu)",
+          taskbar_app_x(2) == 704 && taskbar_app_x(3) == 752 &&
+          taskbar_app_x(4) == 800 && tray_volume_x0() == 1084 &&
+          tray_volume_x1() == 1118 && menu_clamp_x(9999, 220, 20) == 1040 &&
+          menu_clamp_y(9999, 240, 12) == 420);
     printf(fails ? "%d FAILURES\n" : "all ok\n", fails);
     return fails != 0;
 }
