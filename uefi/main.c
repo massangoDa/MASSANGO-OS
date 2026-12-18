@@ -1844,6 +1844,18 @@ static void draw_app_icon(int cx, int cy, int s, int kind)
                          cy + byp[i] * (s * 2 / 3) - s / 3 + 1,
                          s * 2 / 3 - 2, s * 2 / 3 - 2, 2, bcol[i]);
         rect(cx - s, cy + s - 2, s * 2, 3, 0x9fb0c0);
+    } else if (kind == 24) {            /* calendar page */
+        rounded_rect(cx - s, cy - s, s * 2, s * 2, 3, 0xe8edf2);
+        rounded_rect(cx - s, cy - s, s * 2, s * 2 / 3, 3, 0xe5484d);
+        rect(cx - s, cy - s / 3, s * 2, 2, 0xe5484d);
+        rounded_rect(cx - s / 2 - 1, cy - s - s / 4, 3, s / 2, 1,
+                     0x9fb0c0);
+        rounded_rect(cx + s / 2 - 1, cy - s - s / 4, 3, s / 2, 1,
+                     0x9fb0c0);
+        for (int i = 0; i < 6; i++)
+            circle_aa(cx - s / 2 + (i % 3) * s / 2,
+                      cy + (i / 3) * s / 2, 2,
+                      i == 4 ? 0xe5484d : 0x55636f, 255);
     } else {                            /* settings gear */
         for (int i = 0; i < 8; i++) {
             static const int dx8[8] = {0, 7, 10, 7, 0, -7, -10, -7};
@@ -3817,7 +3829,7 @@ static const char *const g_commands[] = {
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
     "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
-    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048", "paint", "monitor", "music", "blocks",
+    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048", "paint", "monitor", "music", "blocks", "calendar", "calendar",
     NULL
 };
 
@@ -5763,7 +5775,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.54)\r\n"
+                   "MASSANGO-Browser/1.15.55)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22470,7 +22482,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.54"
+#define MASSANGO_VERSION "1.15.55"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -27141,6 +27153,481 @@ static void run_music(void)
 }
 
 
+
+/* --- Calendar: month view with per-day memos --------------------------
+ * Arrows/hjkl move the selected day (view follows across months),
+ * N/P switch month, T jumps to today, Enter/E edits the day's memo
+ * (Enter saves, Esc cancels; empty memo deletes). Memos persist in
+ * ~/calendar.txt as "YYYY-MM-DD text" lines via the mutable FS.
+ * Pure core (leap years, weekday, day/month moves, memo parse /
+ * serialize / set / delete) is host-tested in tools/calendar_test.c. */
+#define CAL_MEMO_MAX 128
+#define CAL_MEMO_LEN 48
+typedef struct {
+    int y, m, d;
+    char text[CAL_MEMO_LEN];
+} cal_memo;
+typedef struct {
+    int count;
+    cal_memo items[CAL_MEMO_MAX];
+} cal_store;
+
+static int cal_is_leap(int y)
+{
+    return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+static int cal_days_in_month(int y, int m)
+{
+    static const int mdays[12] = {31,28,31,30,31,30,
+                                  31,31,30,31,30,31};
+    if (m < 1 || m > 12)
+        return 30;
+    return mdays[m - 1] + (m == 2 && cal_is_leap(y) ? 1 : 0);
+}
+static int cal_valid_date(int y, int m, int d)
+{
+    return y >= 1970 && y <= 2100 && m >= 1 && m <= 12 &&
+           d >= 1 && d <= cal_days_in_month(y, m);
+}
+/* Weekday 0=Sunday..6=Saturday; 2000-01-01 was a Saturday. */
+static int cal_weekday(int y, int m, int d)
+{
+    long total = 0;
+    if (y >= 2000) {
+        for (int yy = 2000; yy < y; yy++)
+            total += cal_is_leap(yy) ? 366 : 365;
+    } else {
+        for (int yy = y; yy < 2000; yy++)
+            total -= cal_is_leap(yy) ? 366 : 365;
+    }
+    for (int mm = 1; mm < m; mm++)
+        total += cal_days_in_month(y, mm);
+    total += d - 1;
+    int wd = (int)((6 + total) % 7);
+    return wd < 0 ? wd + 7 : wd;
+}
+/* Move a date by delta days (any sign), normalizing month/year. */
+static void cal_move_day(int *y, int *m, int *d, int delta)
+{
+    *d += delta;
+    while (*d > cal_days_in_month(*y, *m)) {
+        *d -= cal_days_in_month(*y, *m);
+        if (++*m > 12) { *m = 1; (*y)++; }
+    }
+    while (*d < 1) {
+        if (--*m < 1) { *m = 12; (*y)--; }
+        *d += cal_days_in_month(*y, *m);
+    }
+    if (*y < 1970) { *y = 1970; *m = 1; *d = 1; }
+    if (*y > 2100) { *y = 2100; *m = 12; *d = 31; }
+}
+/* Shift year/month by delta months; day clamps to the month length. */
+static void cal_add_months(int *y, int *m, int *d, int delta)
+{
+    int idx = (*y * 12 + (*m - 1)) + delta;
+    *y = idx / 12;
+    *m = idx % 12 + 1;
+    if (*y < 1970) { *y = 1970; *m = 1; }
+    if (*y > 2100) { *y = 2100; *m = 12; }
+    int dim = cal_days_in_month(*y, *m);
+    if (*d > dim)
+        *d = dim;
+    if (*d < 1)
+        *d = 1;
+}
+static const char *cal_month_name(int m)
+{
+    static const char *names[12] = {
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November",
+        "December"
+    };
+    return (m >= 1 && m <= 12) ? names[m - 1] : "?";
+}
+static int cal_date_cmp(int y1, int m1, int d1, int y2, int m2, int d2)
+{
+    if (y1 != y2) return y1 < y2 ? -1 : 1;
+    if (m1 != m2) return m1 < m2 ? -1 : 1;
+    if (d1 != d2) return d1 < d2 ? -1 : 1;
+    return 0;
+}
+static const char *cal_get(const cal_store *st, int y, int m, int d)
+{
+    for (int i = 0; i < st->count; i++)
+        if (st->items[i].y == y && st->items[i].m == m &&
+            st->items[i].d == d)
+            return st->items[i].text;
+    return 0;
+}
+/* Set/replace a memo (kept sorted by date); empty text deletes.
+ * Returns 1 when the store changed. */
+static int cal_set(cal_store *st, int y, int m, int d, const char *text)
+{
+    if (!cal_valid_date(y, m, d))
+        return 0;
+    int pos = 0;
+    while (pos < st->count &&
+           cal_date_cmp(st->items[pos].y, st->items[pos].m,
+                        st->items[pos].d, y, m, d) < 0)
+        pos++;
+    int exists = pos < st->count && st->items[pos].y == y &&
+                 st->items[pos].m == m && st->items[pos].d == d;
+    if (!text || !text[0]) {
+        if (!exists)
+            return 0;
+        for (int i = pos; i + 1 < st->count; i++)
+            st->items[i] = st->items[i + 1];
+        st->count--;
+        return 1;
+    }
+    if (!exists) {
+        if (st->count >= CAL_MEMO_MAX)
+            return 0;
+        for (int i = st->count; i > pos; i--)
+            st->items[i] = st->items[i - 1];
+        st->count++;
+        st->items[pos].y = y;
+        st->items[pos].m = m;
+        st->items[pos].d = d;
+    }
+    copy_bounded(st->items[pos].text, CAL_MEMO_LEN, text);
+    return 1;
+}
+/* Parse "YYYY-MM-DD text" lines; malformed lines are skipped. */
+static void cal_parse(cal_store *st, const char *content)
+{
+    st->count = 0;
+    if (!content)
+        return;
+    const char *p = content;
+    while (*p) {
+        const char *line = p;
+        while (*p && *p != '\n')
+            p++;
+        int len = (int)(p - line);
+        if (*p == '\n')
+            p++;
+        if (len < 12 || line[4] != '-' || line[7] != '-' ||
+            line[10] != ' ')
+            continue;
+        int ok = 1, y = 0, m = 0, d = 0;
+        for (int i = 0; i < 4; i++) {
+            if (line[i] < '0' || line[i] > '9') ok = 0;
+            else y = y * 10 + (line[i] - '0');
+        }
+        for (int i = 5; i < 7; i++) {
+            if (line[i] < '0' || line[i] > '9') ok = 0;
+            else m = m * 10 + (line[i] - '0');
+        }
+        for (int i = 8; i < 10; i++) {
+            if (line[i] < '0' || line[i] > '9') ok = 0;
+            else d = d * 10 + (line[i] - '0');
+        }
+        if (!ok || !cal_valid_date(y, m, d))
+            continue;
+        char text[CAL_MEMO_LEN];
+        int tl = len - 11;
+        if (tl > CAL_MEMO_LEN - 1)
+            tl = CAL_MEMO_LEN - 1;
+        for (int i = 0; i < tl; i++)
+            text[i] = line[11 + i] == '\r' ? 0 : line[11 + i];
+        text[tl] = 0;
+        if (text[0])
+            cal_set(st, y, m, d, text);
+    }
+}
+static void cal_fmt_date(char *buf, int cap, int y, int m, int d)
+{
+    /* YYYY-MM-DD with zero padding, appended to an empty buffer. */
+    char tmp[16];
+    int n = 0;
+    tmp[n++] = (char)('0' + (y / 1000) % 10);
+    tmp[n++] = (char)('0' + (y / 100) % 10);
+    tmp[n++] = (char)('0' + (y / 10) % 10);
+    tmp[n++] = (char)('0' + y % 10);
+    tmp[n++] = '-';
+    tmp[n++] = (char)('0' + (m / 10) % 10);
+    tmp[n++] = (char)('0' + m % 10);
+    tmp[n++] = '-';
+    tmp[n++] = (char)('0' + (d / 10) % 10);
+    tmp[n++] = (char)('0' + d % 10);
+    tmp[n] = 0;
+    copy_bounded(buf, cap, tmp);
+}
+/* Serialize the store back to "YYYY-MM-DD text" lines. */
+static void cal_serialize(const cal_store *st, char *buf, int cap)
+{
+    if (cap <= 0)
+        return;
+    buf[0] = 0;
+    for (int i = 0; i < st->count; i++) {
+        char date[16];
+        cal_fmt_date(date, sizeof(date), st->items[i].y,
+                     st->items[i].m, st->items[i].d);
+        append_bounded(buf, cap, date);
+        append_bounded(buf, cap, " ");
+        append_bounded(buf, cap, st->items[i].text);
+        append_bounded(buf, cap, "\n");
+    }
+}
+
+typedef struct {
+    int view_y, view_m;
+    int sel_y, sel_m, sel_d;
+    int today_y, today_m, today_d, have_today;
+    int editing;
+    char edit[CAL_MEMO_LEN];
+    cal_store store;
+} cal_state;
+
+static void calendar_draw(const cal_state *st)
+{
+    int ww = g_design_w - 32 < 880 ? g_design_w - 32 : 880;
+    int wh = g_design_h - 110 < 560 ? g_design_h - 110 : 560;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Calendar");
+    char title[48];
+    scopy(title, cal_month_name(st->view_m));
+    sappend(title, " ");
+    fmt_num(title, (int)sizeof(title), st->view_y);
+    draw_text(wx + ww - 28 - text_width(2, 0, title), wy + 22, 2, 0,
+              COL_ACCENT, title);
+
+    int gx = wx + 28, gw = ww - 56;
+    int cell_w = gw / 7;
+    static const char *wd[7] = {"Sun", "Mon", "Tue", "Wed",
+                                "Thu", "Fri", "Sat"};
+    for (int i = 0; i < 7; i++) {
+        u32 col = i == 0 ? 0xff9a9a : (i == 6 ? 0x7fb2e8 : COL_DIM);
+        draw_text(gx + i * cell_w + 10, wy + 66, 1, 0, col, wd[i]);
+    }
+    int top = wy + 92;
+    int grid_bottom = wy + wh - 118;
+    int cell_h = (grid_bottom - top) / 6;
+    if (cell_h < 30)
+        cell_h = 30;
+    int first_wd = cal_weekday(st->view_y, st->view_m, 1);
+    int days = cal_days_in_month(st->view_y, st->view_m);
+    for (int d = 1; d <= days; d++) {
+        int cell = first_wd + d - 1;
+        int cx = gx + (cell % 7) * cell_w;
+        int cy = top + (cell / 7) * cell_h;
+        int is_today = st->have_today && st->today_y == st->view_y &&
+                       st->today_m == st->view_m && st->today_d == d;
+        int is_sel = st->sel_y == st->view_y &&
+                     st->sel_m == st->view_m && st->sel_d == d;
+        if (is_today)
+            rounded_rect(cx + 2, cy + 2, cell_w - 4, cell_h - 4, 10,
+                         COL_ACCENT);
+        else
+            rounded_rect_alpha(cx + 2, cy + 2, cell_w - 4,
+                               cell_h - 4, 10, 0xffffff, 14);
+        if (is_sel)
+            rounded_frame_alpha(cx + 2, cy + 2, cell_w - 4,
+                                cell_h - 4, 10,
+                                is_today ? COL_TEXT : COL_ACCENT, 220);
+        char num[4];
+        num[0] = 0;
+        fmt_num(num, sizeof(num), d);
+        int wday = (first_wd + d - 1) % 7;
+        u32 ncol = is_today ? COL_BG_TOP
+                   : wday == 0 ? 0xff9a9a
+                   : wday == 6 ? 0x7fb2e8 : COL_TEXT;
+        draw_text(cx + 10, cy + 8, 1, 0, ncol, num);
+        const char *memo = cal_get(&st->store, st->view_y,
+                                   st->view_m, d);
+        if (memo) {
+            circle_aa(cx + cell_w - 14, cy + 14, 3,
+                      is_today ? COL_BG_TOP : COL_GOLD, 255);
+            if (cell_h >= 48)
+                draw_text_clipped(cx + 10, cy + cell_h - 24,
+                                  cell_w - 18,
+                                  is_today ? COL_BG_TOP : COL_DIM,
+                                  memo);
+        }
+    }
+
+    /* Selected-day memo panel. */
+    int py = grid_bottom + 12;
+    rounded_rect(wx + 28, py, ww - 56, 52, 12, 0x0d141f);
+    char date[16];
+    cal_fmt_date(date, sizeof(date), st->sel_y, st->sel_m, st->sel_d);
+    draw_text(wx + 48, py + 8, 1, 0, COL_ACCENT, date);
+    if (st->editing) {
+        char line[CAL_MEMO_LEN + 4];
+        scopy(line, st->edit);
+        sappend(line, "_");
+        draw_text_clipped(wx + 48, py + 30, ww - 96, COL_TEXT, line);
+        const char *hint = "Enter save   Esc cancel   "
+                           "(empty memo deletes)";
+        draw_text(wx + ww - 48 - text_width(1, 0, hint), py + 8, 1,
+                  0, COL_FAINT, hint);
+    } else {
+        const char *memo = cal_get(&st->store, st->sel_y, st->sel_m,
+                                   st->sel_d);
+        draw_text_clipped(wx + 48, py + 30, ww - 96,
+                          memo ? COL_TEXT : COL_FAINT,
+                          memo ? memo : "no memo - Enter to add one");
+    }
+    const char *foot = st->editing
+        ? "type memo   Backspace delete   Enter save   Esc cancel"
+        : "arrows/hjkl day   N/P month   T today   Enter memo   "
+          "Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+
+static void run_calendar(void)
+{
+    efi_time now;
+    int have_time = get_time(&now) == 0;
+    if (!g_graphics) {
+        /* Text month for the plain shell. */
+        int y = have_time ? now.year : 2026;
+        int m = have_time ? now.month : 1;
+        char line[96];
+        scopy(line, cal_month_name(m));
+        sappend(line, " ");
+        fmt_num(line, (int)sizeof(line), y);
+        print_line(line);
+        print_line("Su Mo Tu We Th Fr Sa");
+        int first_wd = cal_weekday(y, m, 1);
+        int days = cal_days_in_month(y, m);
+        line[0] = 0;
+        for (int i = 0; i < first_wd; i++)
+            sappend(line, "   ");
+        for (int d = 1; d <= days; d++) {
+            if (d < 10)
+                sappend(line, " ");
+            fmt_num(line, (int)sizeof(line), d);
+            int today = have_time && now.day == d;
+            sappend(line, today ? "*" : " ");
+            if ((first_wd + d) % 7 == 0 || d == days) {
+                print_line(line);
+                line[0] = 0;
+            }
+        }
+        return;
+    }
+    static cal_state st;
+    st.have_today = have_time;
+    st.today_y = have_time ? now.year : 2026;
+    st.today_m = have_time ? now.month : 1;
+    st.today_d = have_time ? now.day : 1;
+    st.view_y = st.sel_y = st.today_y;
+    st.view_m = st.sel_m = st.today_m;
+    st.sel_d = st.today_d;
+    st.editing = 0;
+    st.edit[0] = 0;
+    st.store.count = 0;
+    int node = fs_resolve("~/calendar.txt");
+    if (node >= 0 && !g_nodes[node].is_dir)
+        cal_parse(&st.store, g_nodes[node].content);
+    calendar_draw(&st);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* keys must stay ASCII */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (st.editing) {
+                if (key.scan_code == 0x17) {        /* Esc cancel */
+                    st.editing = 0;
+                    calendar_draw(&st);
+                } else if (ch == '\r' || ch == '\n') {
+                    if (cal_set(&st.store, st.sel_y, st.sel_m,
+                                st.sel_d, st.edit)) {
+                        static char buf[CAL_MEMO_MAX *
+                                        (CAL_MEMO_LEN + 12)];
+                        cal_serialize(&st.store, buf, sizeof(buf));
+                        if (fs_write_file("~/calendar.txt", buf))
+                            fs_save_if_changed();
+                    }
+                    st.editing = 0;
+                    calendar_draw(&st);
+                } else if (ch == 8 || ch == 127) {
+                    int len = slen(st.edit);
+                    if (len > 0) {
+                        st.edit[len - 1] = 0;
+                        calendar_draw(&st);
+                    }
+                } else if (ch >= 32 && ch < 127) {
+                    int len = slen(st.edit);
+                    if (len < CAL_MEMO_LEN - 1) {
+                        st.edit[len] = (char)ch;
+                        st.edit[len + 1] = 0;
+                        calendar_draw(&st);
+                    }
+                }
+            } else if (key.scan_code == 0x17 || ch == 'q' ||
+                       ch == 'Q' ||
+                       (key.scan_code == 14 && g_ps2_alt)) {
+                break;                  /* Esc / q / Alt+F4 */
+            } else {
+                int moved = 0;
+                if (key.scan_code == 4 || ch == 'h' || ch == 'H') {
+                    cal_move_day(&st.sel_y, &st.sel_m, &st.sel_d, -1);
+                    moved = 1;
+                } else if (key.scan_code == 3 || ch == 'l' ||
+                           ch == 'L') {
+                    cal_move_day(&st.sel_y, &st.sel_m, &st.sel_d, 1);
+                    moved = 1;
+                } else if (key.scan_code == 1 || ch == 'k' ||
+                           ch == 'K') {
+                    cal_move_day(&st.sel_y, &st.sel_m, &st.sel_d, -7);
+                    moved = 1;
+                } else if (key.scan_code == 2 || ch == 'j' ||
+                           ch == 'J') {
+                    cal_move_day(&st.sel_y, &st.sel_m, &st.sel_d, 7);
+                    moved = 1;
+                } else if (ch == 'n' || ch == 'N') {
+                    cal_add_months(&st.sel_y, &st.sel_m, &st.sel_d, 1);
+                    moved = 1;
+                } else if (ch == 'p' || ch == 'P') {
+                    cal_add_months(&st.sel_y, &st.sel_m, &st.sel_d,
+                                   -1);
+                    moved = 1;
+                } else if (ch == 't' || ch == 'T') {
+                    st.sel_y = st.today_y;
+                    st.sel_m = st.today_m;
+                    st.sel_d = st.today_d;
+                    moved = 1;
+                } else if (ch == '\r' || ch == '\n' || ch == 'e' ||
+                           ch == 'E') {
+                    const char *memo = cal_get(&st.store, st.sel_y,
+                                               st.sel_m, st.sel_d);
+                    copy_bounded(st.edit, CAL_MEMO_LEN,
+                                 memo ? memo : "");
+                    st.editing = 1;
+                    calendar_draw(&st);
+                }
+                if (moved) {
+                    st.view_y = st.sel_y;
+                    st.view_m = st.sel_m;
+                    calendar_draw(&st);
+                }
+            }
+        }
+        stall_ms(4);
+    }
+    print_line("calendar: quit");
+    redraw_shell_full();
+}
+
 static void execute(const char *cmdline)
 {
     fs_init();
@@ -27181,6 +27668,7 @@ static void execute(const char *cmdline)
         print_line("apps: monitor  (live memory/battery/network, Esc quit)");
         print_line("apps: music  (built-in tracks; Space play, N/P skip, L loop)");
         print_line("games: blocks (falling blocks; Space hard drop, C hold, P pause)");
+        print_line("apps: calendar (month view; arrows day, N/P month, Enter memo)");
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
@@ -27208,7 +27696,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.54 x86_64 uefi");
+        print_line("MASSANGO 1.15.55 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -27648,6 +28136,8 @@ static void execute(const char *cmdline)
         run_music();
     } else if (seq(cmd, "blocks")) {
         run_blocks();
+    } else if (seq(cmd, "calendar")) {
+        run_calendar();
     } else if (seq(cmd, "uptime")) {
         char line[LINE_LEN];
         scopy(line, "up ");
@@ -27723,7 +28213,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.54 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.55 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -30271,6 +30761,7 @@ static const launcher_app g_launcher_all[] = {
     {"Monitor", "Memory / battery / network", "monitor", 21, 0x173a2a, 0},
     {"Music", "Built-in track player", "music", 22, 0x2a2438, 0},
     {"Blocks", "Falling-block puzzle", "blocks", 23, 0x173a36, 0},
+    {"Calendar", "Month view + day memos", "calendar", 24, 0x3a2a2a, 0},
     {"Help", "Command list", "help", 8, 0x2a3648, 1},
     {"IP address", "Network status", "ip", 9, 0x173a36, 1},
     {"DHCP", "Get an IP address", "dhcp", 9, 0x173a36, 1},
@@ -31851,7 +32342,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.54 - Powered by MASSANGO - built from scratch");
+                            "v1.15.55 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -33687,7 +34178,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.54  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.55  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
