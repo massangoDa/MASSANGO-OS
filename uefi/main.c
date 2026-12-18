@@ -655,22 +655,44 @@ static int static_ip_valid(const u8 ip[4], const u8 mask[4],
 }
 static int g_brightness = 80;   /* 0..100, applied via ACPI _BCM */
 static int g_tiling;
+static int g_fullscreen;        /* Win+F: shell covers whole design area */
 static int g_shell_open;
-static int g_split_permille = 620;
 static int g_win_x = 160, g_win_y = 64, g_win_w = 1056, g_win_h = 560;
 static int g_free_x, g_free_y, g_free_w, g_free_h, g_free_valid;
 static int g_win_max;
 static int g_popup;             /* 1 calendar, 2 quick settings, 3 context menu */
 static int g_popup_x, g_popup_y;
 static int g_lock_open;
+/* Fullscreen rect = whole logical desktop (no top bar / dock /
+ * status pane). Pure, host-tested in tools/shell_test.c. */
+static void fullscreen_rect(int dw, int dh, int *x, int *y, int *w, int *h)
+{
+    *x = 0; *y = 0;
+    *w = dw > 0 ? dw : 1;
+    *h = dh > 0 ? dh : 1;
+}
+/* PgUp/PgDn scrollback page step: dir > 0 = older, dir < 0 = newer.
+ * Moves by rows-1 (one line of overlap), clamped to [0, max]. */
+static int shell_scroll_page(int cur, int dir, int rows, int total)
+{
+    int max_scroll = total > rows ? total - rows : 0;
+    int step = rows > 1 ? rows - 1 : 1;
+    cur += dir > 0 ? step : -step;
+    if (cur < 0) cur = 0;
+    if (cur > max_scroll) cur = max_scroll;
+    return cur;
+}
 static void apply_layout(void)
 {
-    if (g_tiling) {
-        if (g_split_permille < 340) g_split_permille = 340;
-        if (g_split_permille > 780) g_split_permille = 780;
+    if (g_fullscreen) {
+        fullscreen_rect(g_design_w, g_design_h,
+                        &g_win_x, &g_win_y, &g_win_w, &g_win_h);
+    } else if (g_tiling) {
+        /* Legacy tiling is now full-width: the right-side status
+         * pane is gone (mass request 2026-12-18). */
         g_win_x = 16;
         g_win_y = 54;
-        g_win_w = (g_design_w - 32) * g_split_permille / 1000;
+        g_win_w = g_design_w - 32;
         g_win_h = g_design_h - 120;
     }
 }
@@ -699,7 +721,7 @@ static void clamp_shell_geometry(void)
 {
     if (g_free_valid)
         clamp_one_geometry(&g_free_x, &g_free_y, &g_free_w, &g_free_h);
-    if (g_tiling) {
+    if (g_fullscreen || g_tiling) {
         apply_layout();
         return;
     }
@@ -3644,29 +3666,18 @@ static void draw_shell_static(void)
         return;
     }
     apply_layout();
+    if (g_fullscreen) {
+        /* Win+F fullscreen: window only, no chrome at all. */
+        draw_window(g_win_x, g_win_y, g_win_w, g_win_h,
+                    "kitty - fish  (MASSANGO shell)", 1, 1);
+        mouse_show();
+        return;
+    }
     draw_background();
-    draw_topbar(g_tiling ? "tiling" : "shell");
+    draw_topbar("shell");
     draw_desktop_icons();       /* stay visible beside the window */
     draw_window(g_win_x, g_win_y, g_win_w, g_win_h,
                 "kitty - fish  (MASSANGO shell)", 1, 1);
-    if (g_tiling) {
-        int sx2 = g_win_x + g_win_w + 8;
-        int sw2 = g_design_w - 16 - sx2;
-        draw_window(sx2, 54, sw2, g_design_h - 120, "status", 0, 0);
-        char line[64];
-        int ly = 110;
-        const char *items[5] = {"AT-X Splitter", "SotoMi", "MASSANGO OS",
-                                "Win+F  free window",
-                                "Win+drag  move / right-drag  split"};
-        for (int i = 0; i < 5; i++) {
-            draw_text_clipped(sx2 + 20, ly, sw2 - 40, COL_DIM, items[i]);
-            ly += 34;
-        }
-        copy_bounded(line, sizeof(line), "workspace ");
-        line[10] = (char)('1' + g_workspace);
-        line[11] = 0;
-        draw_text_clipped(sx2 + 20, ly, sw2 - 40, COL_GOLD, line);
-    }
     draw_dock();
     mouse_show();
 }
@@ -3791,13 +3802,17 @@ static __attribute__((unused)) int restore_wallpaper_rect(int dx, int dy, int dw
 }
 static void redraw_topbar(void)
 {
+    if (g_fullscreen && g_shell_open)
+        return;                 /* no chrome in fullscreen */
     mouse_hide();
-    draw_topbar(!g_shell_open ? "desktop" : g_tiling ? "tiling" : "shell");
+    draw_topbar(!g_shell_open ? "desktop" : "shell");
     mouse_show();
 }
 
 static void redraw_dock(void)
 {
+    if (g_fullscreen && g_shell_open)
+        return;                 /* clock/volume must not repaint dock */
     mouse_hide();
     draw_dock();
     mouse_show();
@@ -6303,7 +6318,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.62)\r\n"
+                   "MASSANGO-Browser/1.15.63)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -23011,7 +23026,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.62"
+#define MASSANGO_VERSION "1.15.63"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -28287,7 +28302,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.62 x86_64 uefi");
+        print_line("MASSANGO 1.15.63 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28778,7 +28793,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.62 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.63 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -29449,6 +29464,9 @@ static void mouse_click(int dx, int dy)
         }
         return;
     }
+    /* Fullscreen: no top bar / taskbar / desktop icons to click;
+     * only the window caption buttons below stay live. */
+    if (!(g_fullscreen && g_shell_open)) {
     /* Workspace buttons in the top bar. */
     if (dy >= 8 && dy < 30) {
         for (int i = 0; i < 5; i++) {
@@ -29524,6 +29542,7 @@ static void mouse_click(int dx, int dy)
         }
     }
 
+    } /* end non-fullscreen chrome clicks */
     /* Terminal caption buttons. */
     if (g_shell_open && !g_editor_open) {
         int ctl = window_control_at(g_win_x, g_win_y, g_win_w, dx, dy);
@@ -29538,6 +29557,7 @@ static void mouse_click(int dx, int dy)
             return;
         }
         if (ctl == 1) {                         /* maximize toggle */
+            g_fullscreen = 0;
             if (g_win_max) {
                 g_win_max = 0;
                 if (g_free_valid) {
@@ -29800,7 +29820,7 @@ extern int g_ps2_super_used;
 static int g_drag_mode;          /* 1 move, 2 resize */
 static int g_drag_off_x, g_drag_off_y;
 static int g_drag_start_x, g_drag_start_y;
-static int g_drag_start_w, g_drag_start_h, g_drag_start_split;
+static int g_drag_start_w, g_drag_start_h;
 static u64 g_last_drag_draw;
 static int g_drag_dirty;
 static int drag_redraw_due(void)
@@ -29883,7 +29903,7 @@ static void input_reset_buttons(void)
 static int shell_drag_press(int super, int dx, int dy, int app_open)
 {
     if (!g_shell_open || g_editor_open || app_open || g_popup ||
-        g_lock_open)
+        g_lock_open || g_fullscreen)
         return 0;
     if (dx < g_win_x || dx >= g_win_x + g_win_w ||
         dy < g_win_y || dy >= g_win_y + g_win_h)
@@ -30124,29 +30144,20 @@ static void mouse_poll(void)
             g_press_right_tsc = now;
             g_press_right_context = input_context();
             if (g_ps2_super && !g_editor_open && g_shell_open &&
-                !app_open && !g_popup && !g_lock_open) {
+                !app_open && !g_popup && !g_lock_open && !g_fullscreen) {
                 g_drag_mode = 2;
                 g_ps2_super_used = 1;
                 g_drag_start_x = dx;
                 g_drag_start_y = dy;
                 g_drag_start_w = g_win_w;
                 g_drag_start_h = g_win_h;
-                g_drag_start_split = g_split_permille;
                 g_last_drag_draw = 0;
             }
         }
         if (g_drag_mode == 2 && right) {
             int changed = 0;
-            if (g_tiling) {
-                int split = g_drag_start_split +
-                            (dx - g_drag_start_x) * 1000 / (g_design_w - 32);
-                if (split < 340) split = 340;
-                if (split > 780) split = 780;
-                if (split != g_split_permille) {
-                    g_split_permille = split;
-                    changed = 1;
-                }
-            } else {
+            {
+                g_tiling = 0;   /* resizing leaves legacy tiling */
                 int nw = g_drag_start_w + (dx - g_drag_start_x);
                 int nh = g_drag_start_h + (dy - g_drag_start_y);
                 if (nw < 420) nw = 420;
@@ -31112,33 +31123,37 @@ static void handle_super_shortcut(u16 ch)
     } else if (ch == 'b') {
         execute("browser");
     } else if (ch == 'f') {
-        /* Tiling toggle. Remember the free geometry so toggling back
-         * restores the window where it was instead of teleporting. */
+        /* Win+F = fullscreen toggle (mass request 2026-12-18;
+         * was tiling toggle with a right-side status pane, both
+         * removed). Remember the free geometry so toggling back
+         * restores the window where it was. */
         if (g_shell_ws >= 0 && g_shell_ws != g_workspace)
             switch_workspace(g_shell_ws);
         g_shell_ws = g_workspace;
         g_shell_open = 1;
         g_dock_active = 2;
-        if (!g_tiling) {
-            if (!g_win_max) {
+        if (!g_fullscreen) {
+            if (!g_win_max && !g_tiling) {
                 g_free_x = g_win_x; g_free_y = g_win_y;
                 g_free_w = g_win_w; g_free_h = g_win_h;
                 g_free_valid = 1;
             }
             g_win_max = 0;
-            g_tiling = 1;
-        } else {
             g_tiling = 0;
+            g_fullscreen = 1;
+        } else {
+            g_fullscreen = 0;
             if (g_free_valid) {
                 g_win_x = g_free_x; g_win_y = g_free_y;
                 g_win_w = g_free_w; g_win_h = g_free_h;
             } else {
                 g_win_x = 180; g_win_y = 90; g_win_w = 920; g_win_h = 520;
             }
+            clamp_shell_geometry();
         }
         draw_shell_static();
-        print_line(g_tiling ? "tiling: on (Win+drag moves window, Win+right-drag split)"
-                            : "free window: Win+drag moves, Win+right-drag resize");
+        print_line(g_fullscreen ? "fullscreen: on (Win+F to exit, PgUp/PgDn scroll)"
+                                : "fullscreen: off");
         render_shell_content(g_input);
     } else if (ch == 'i') {
         execute("settings");
@@ -31158,6 +31173,9 @@ static void handle_super_shortcut(u16 ch)
  * queued and run after the app has closed and redrawn. */
 static int app_super_key(u16 ch, u16 own1, u16 own2)
 {
+    if (ch == 'f')
+        return 0;   /* Win+F: stay in app; per-app fullscreen queued,
+                       never close the app into shell fullscreen */
     if (ch >= '1' && ch <= '5') {
         if (ch - '1' == g_workspace)
             return 0;                   /* already here: stay */
@@ -32919,7 +32937,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.62 - Powered by MASSANGO - built from scratch");
+                            "v1.15.63 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34755,7 +34773,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.62  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.63  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
@@ -34860,6 +34878,13 @@ static void shell_loop(void)
             submit_current_input();
         } else if (ch == 9) {   /* Tab completion */
             complete_input();
+        } else if (key.scan_code == 9 || key.scan_code == 10) {
+            /* PgUp/PgDn: scrollback page (long output like `gpu`
+             * no longer scrolls away unreachable; wheel also works) */
+            g_scroll_up = shell_scroll_page(
+                g_scroll_up, key.scan_code == 9 ? 1 : -1,
+                shell_rows(), shell_wrapped_rows(shell_cols()));
+            if (g_graphics) render_shell_content(g_input);
         } else if (key.scan_code == 1 || key.scan_code == 2) {
             if (g_history_count > 0) {
                 if (key.scan_code == 1) {       /* Up */
