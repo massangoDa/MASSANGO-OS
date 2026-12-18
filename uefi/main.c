@@ -1828,6 +1828,12 @@ static void draw_app_icon(int cx, int cy, int s, int kind)
                 circle_aa(x0 + t, y0 + (y1 - y0) * t / steps, 2,
                           0x46c26a, 255);
         }
+    } else if (kind == 22) {            /* music note */
+        rounded_rect(cx + s / 3, cy - s, s / 3, s * 3 / 2, 2,
+                     COL_GOLD);
+        rounded_rect(cx - s / 3, cy - s, s, s / 3, 2, COL_GOLD);
+        circle_aa(cx - s / 3, cy + s / 2, s / 2, COL_ACCENT, 255);
+        circle_aa(cx + s / 2, cy + s / 2, s / 2, COL_ACCENT, 255);
     } else {                            /* settings gear */
         for (int i = 0; i < 8; i++) {
             static const int dx8[8] = {0, 7, 10, 7, 0, -7, -10, -7};
@@ -3801,7 +3807,7 @@ static const char *const g_commands[] = {
     "which", "sudo", "pacman", "dmesg", "env", "id", "poweroff", "shutdown",
     "lspci", "ip", "dhcp", "ping", "dns", "wifi", "mouse", "browser", "chrome", "google-chrome", "explorer", "launcher", "history", "clear", "reboot",
     "settings", "sync", "storage", "theme", "calc", "uptime", "version", "curl", "gpu", "usb", "audio", "beep",
-    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048", "paint", "monitor",
+    "terminal", "lock", "files", "start", "battery", "update", "reload", "kbd", "snake", "play", "clock", "mines", "piano", "2048", "paint", "monitor", "music",
     NULL
 };
 
@@ -5747,7 +5753,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.52)\r\n"
+                   "MASSANGO-Browser/1.15.53)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22454,7 +22460,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.52"
+#define MASSANGO_VERSION "1.15.53"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -26016,6 +26022,491 @@ static void run_monitor(void)
     redraw_shell_full();
 }
 
+/* --- Music: built-in track player over the HDA output ---------------
+ * Rotation (b) audio: a small player for built-in melodies (two
+ * originals written for MASSANGO, the rest public domain), so the
+ * HDA path has a real app and not only beep/play demo. Up/Down or
+ * j/k select, Space/Enter plays, Space/Esc stops between notes,
+ * N/P skip tracks, L loops the current track, A toggles
+ * auto-advance to the next track, +/- volume, Esc/q quits from
+ * the list. Notes are single sine tones through hda_beep (rests
+ * are silent stalls), so playback blocks per note and keys are
+ * polled between notes. Pure core (track data, durations,
+ * progress, wrap-around selection, visualizer bars) is
+ * host-tested in tools/music_test.c. */
+typedef struct {
+    short off;                  /* semitones from base, -1 = rest */
+    short half;                 /* length in half-beats */
+} music_note;
+typedef struct {
+    const char *name;
+    const char *artist;
+    int base_midi;
+    int beat_ms;
+    int count;
+    const music_note *notes;
+} music_track;
+
+/* Original theme for MASSANGO OS (C major, singable, ends home). */
+static const music_note g_music_theme[] = {
+    {0,2},{4,2},{7,2},{12,4},{11,2},{7,2},{9,2},{4,4},
+    {5,2},{9,2},{7,2},{4,2},{2,2},{4,2},{0,6},{-1,2},
+    {0,2},{4,2},{7,2},{12,4},{14,2},{12,2},{11,2},{7,4},
+    {9,2},{7,2},{5,2},{4,2},{2,2},{-1,1},{2,1},{0,8},
+};
+/* Ode to Joy (Beethoven, public domain), first strain. */
+static const music_note g_music_ode[] = {
+    {4,2},{4,2},{5,2},{7,2},{7,2},{5,2},{4,2},{2,2},
+    {0,2},{0,2},{2,2},{4,2},{4,3},{2,1},{2,4},
+    {4,2},{4,2},{5,2},{7,2},{7,2},{5,2},{4,2},{2,2},
+    {0,2},{0,2},{2,2},{4,2},{2,3},{0,1},{0,4},
+};
+/* Mary Had a Little Lamb (public domain). */
+static const music_note g_music_mary[] = {
+    {4,2},{2,2},{0,2},{2,2},{4,2},{4,2},{4,4},
+    {2,2},{2,2},{2,4},{4,2},{7,2},{7,4},
+    {4,2},{2,2},{0,2},{2,2},{4,2},{4,2},{4,2},{4,2},
+    {2,2},{2,2},{4,2},{2,2},{0,8},
+};
+/* Original minor arpeggio, for the night-drive feel. */
+static const music_note g_music_night[] = {
+    {9,1},{12,1},{16,1},{21,1},{19,1},{16,1},{12,1},{16,1},
+    {5,1},{9,1},{12,1},{17,1},{16,1},{12,1},{9,1},{12,1},
+    {7,1},{11,1},{14,1},{19,1},{17,1},{14,1},{11,1},{14,1},
+    {9,1},{12,1},{16,1},{21,2},{19,1},{16,1},{12,2},{-1,2},
+    {9,1},{12,1},{16,1},{21,1},{19,1},{16,1},{12,1},{16,1},
+    {5,1},{9,1},{12,1},{17,1},{16,1},{12,1},{9,1},{12,1},
+    {4,1},{7,1},{11,1},{16,1},{14,1},{11,1},{7,1},{11,1},
+    {9,4},{-1,2},{9,2},{12,2},{16,8},
+};
+/* Original major arpeggio warm-up. */
+static const music_note g_music_morning[] = {
+    {0,1},{4,1},{7,1},{12,1},{7,1},{4,1},{0,1},{4,1},
+    {5,1},{9,1},{12,1},{17,1},{12,1},{9,1},{5,1},{9,1},
+    {7,1},{11,1},{14,1},{19,1},{14,1},{11,1},{7,1},{11,1},
+    {12,2},{7,1},{4,1},{0,4},{-1,2},{12,6},
+};
+static const music_track g_music_tracks[] = {
+    {"MASSANGO Theme", "original", 60, 300,
+     (int)(sizeof(g_music_theme) / sizeof(g_music_theme[0])),
+     g_music_theme},
+    {"Ode to Joy", "Beethoven", 60, 340,
+     (int)(sizeof(g_music_ode) / sizeof(g_music_ode[0])),
+     g_music_ode},
+    {"Mary Had a Little Lamb", "traditional", 60, 300,
+     (int)(sizeof(g_music_mary) / sizeof(g_music_mary[0])),
+     g_music_mary},
+    {"Night Drive", "original arpeggio", 57, 260,
+     (int)(sizeof(g_music_night) / sizeof(g_music_night[0])),
+     g_music_night},
+    {"Morning Arpeggio", "original arpeggio", 60, 240,
+     (int)(sizeof(g_music_morning) / sizeof(g_music_morning[0])),
+     g_music_morning},
+};
+#define MUSIC_TRACK_COUNT \
+    (int)(sizeof(g_music_tracks) / sizeof(g_music_tracks[0]))
+
+static const music_track *music_track_at(int i)
+{
+    if (i < 0 || i >= MUSIC_TRACK_COUNT)
+        return NULL;
+    return &g_music_tracks[i];
+}
+/* Milliseconds for the first idx notes of a track (idx clamped). */
+static int music_elapsed_ms(const music_track *t, int idx)
+{
+    if (!t)
+        return 0;
+    if (idx < 0)
+        idx = 0;
+    if (idx > t->count)
+        idx = t->count;
+    int half = 0;
+    for (int i = 0; i < idx; i++)
+        half += t->notes[i].half;
+    return half * t->beat_ms / 2;
+}
+static int music_total_ms(const music_track *t)
+{
+    return t ? music_elapsed_ms(t, t->count) : 0;
+}
+/* 0..1000 progress at note idx (start of that note). */
+static int music_progress_permille(const music_track *t, int idx)
+{
+    int total = music_total_ms(t);
+    if (total <= 0)
+        return 0;
+    int done = music_elapsed_ms(t, idx);
+    if (done < 0)
+        done = 0;
+    if (done > total)
+        done = total;
+    return done * 1000 / total;
+}
+/* Wrap-around track index after moving delta from cur. */
+static int music_wrap_index(int cur, int delta, int count)
+{
+    if (count <= 0)
+        return 0;
+    int v = (cur + delta) % count;
+    return v < 0 ? v + count : v;
+}
+/* Deterministic visualizer bar height 0..100 for a sounding note;
+ * rests and silence stay low. Pure, so the host test pins it. */
+static int music_bar_height(int midi, int bar, int note_idx)
+{
+    if (bar < 0)
+        bar = -bar;
+    if (midi < 12 || midi > 119)
+        return 4 + (bar * 7 + note_idx) % 5;
+    int pc = midi % 12;
+    int wave = (bar * 5 + pc * 3 + note_idx * 2) % 17;
+    int h = 18 + pc * 4 + wave * 2 - (bar % 4) * 6;
+    if (h < 6)
+        h = 6;
+    if (h > 100)
+        h = 100;
+    return h;
+}
+enum {
+    MUSIC_NONE = 0, MUSIC_PLAY, MUSIC_STOP, MUSIC_NEXT, MUSIC_PREV,
+    MUSIC_LOOP, MUSIC_AUTO, MUSIC_VOL_UP, MUSIC_VOL_DOWN
+};
+static int music_key_action(int key)
+{
+    if (key >= 'A' && key <= 'Z')
+        key = key - 'A' + 'a';
+    if (key == ' ' || key == '\r' || key == '\n')
+        return MUSIC_PLAY;
+    if (key == 'n')
+        return MUSIC_NEXT;
+    if (key == 'p')
+        return MUSIC_PREV;
+    if (key == 'l')
+        return MUSIC_LOOP;
+    if (key == 'a')
+        return MUSIC_AUTO;
+    if (key == '+' || key == '=')
+        return MUSIC_VOL_UP;
+    if (key == '-' || key == '_')
+        return MUSIC_VOL_DOWN;
+    return MUSIC_NONE;
+}
+
+typedef struct {
+    int sel;                    /* selected track in the list */
+    int playing;                /* track index, -1 = stopped */
+    int note_idx;               /* current note while playing */
+    int loop;                   /* repeat current track */
+    int auto_next;              /* advance after a track ends */
+    int audio_ok;               /* -1 unknown, 0 no output, 1 ok */
+} music_state;
+
+static void music_fmt_time(char *buf, int cap, int ms)
+{
+    if (ms < 0)
+        ms = 0;
+    int sec = ms / 1000;
+    copy_bounded(buf, cap, "");
+    fmt_num(buf, cap, sec / 60);
+    append_bounded(buf, cap, ":");
+    int s = sec % 60;
+    if (s < 10)
+        append_bounded(buf, cap, "0");
+    fmt_num(buf, cap, s);
+}
+
+static void music_draw(const music_state *st)
+{
+    int ww = g_design_w - 32 < 880 ? g_design_w - 32 : 880;
+    int wh = g_design_h - 110 < 540 ? g_design_h - 110 : 540;
+    int wx = (g_design_w - ww) / 2;
+    int wy = (g_design_h - wh) / 2;
+    if (wy < 52)
+        wy = 52;
+    mouse_hide();
+    rounded_rect(wx, wy, ww, wh, 20, COL_WINDOW);
+    rounded_frame_alpha(wx, wy, ww, wh, 20, 0xffffff, 46);
+    draw_text(wx + 28, wy + 22, 2, 0, COL_TEXT, "Music");
+    char line[128];
+    scopy(line, "vol ");
+    fmt_num(line, (int)sizeof(line), g_hda_volume);
+    sappend(line, g_muted ? "% muted" : "%");
+    sappend(line, st->loop ? "   loop on" : "   loop off");
+    sappend(line, st->auto_next ? "   auto-next on"
+                                 : "   auto-next off");
+    draw_text(wx + ww - 28 - text_width(1, 0, line), wy + 30, 1, 0,
+              COL_DIM, line);
+
+    /* Now-playing panel with visualizer + progress. */
+    int px = wx + 28, py = wy + 66, pw = ww - 56, ph = 150;
+    rounded_rect(px, py, pw, ph, 14, 0x0d141f);
+    int cur = st->playing >= 0 ? st->playing : st->sel;
+    const music_track *t = music_track_at(cur);
+    int midi = -1;
+    if (st->playing >= 0 && t && st->note_idx < t->count &&
+        t->notes[st->note_idx].off >= 0)
+        midi = t->base_midi + t->notes[st->note_idx].off;
+    if (t) {
+        draw_text(px + 20, py + 14, 2, 0, COL_TEXT, t->name);
+        draw_text(px + 20, py + 46, 1, 0, COL_DIM, t->artist);
+        const char *state = st->playing >= 0 ? "playing" : "ready";
+        u32 state_col = st->playing >= 0 ? 0x46c26a : COL_DIM;
+        if (st->audio_ok == 0) {
+            state = "no audio output - run `audio` in the shell";
+            state_col = 0xe5484d;
+        }
+        draw_text(px + pw - 20 - text_width(1, 0, state), py + 20, 1,
+                  0, state_col, state);
+        if (midi >= 0) {
+            char name[8];
+            piano_note_name(midi, name);
+            draw_text(px + pw - 20 - text_width(1, 0, name), py + 46,
+                      1, 0, COL_GOLD, name);
+        }
+    }
+    /* Visualizer bars along the panel bottom. */
+    int bars = 28;
+    int bw = (pw - 40) / bars;
+    int base_y = py + ph - 34;
+    for (int i = 0; i < bars; i++) {
+        int h = music_bar_height(midi, i, st->note_idx) * 52 / 100;
+        if (h < 3)
+            h = 3;
+        u32 col = midi >= 0 ? (i % 4 == 0 ? COL_GOLD : COL_ACCENT)
+                            : 0x2a3648;
+        rounded_rect(px + 20 + i * bw + 1, base_y - h, bw - 3, h, 2,
+                     col);
+    }
+    /* Progress bar + times. */
+    int prog = t ? music_progress_permille(
+                       t, st->playing >= 0 ? st->note_idx : 0)
+                 : 0;
+    int bar_x = px + 20, bar_w = pw - 40, bar_y = py + ph - 24;
+    rounded_rect(bar_x, bar_y, bar_w, 6, 3, 0x232f42);
+    if (prog > 0)
+        rounded_rect(bar_x, bar_y, bar_w * prog / 1000, 6, 3,
+                     COL_ACCENT);
+    char tbuf[16], tbuf2[16];
+    music_fmt_time(tbuf, sizeof(tbuf),
+                   t && st->playing >= 0
+                       ? music_elapsed_ms(t, st->note_idx) : 0);
+    music_fmt_time(tbuf2, sizeof(tbuf2), t ? music_total_ms(t) : 0);
+    scopy(line, tbuf);
+    sappend(line, " / ");
+    sappend(line, tbuf2);
+    draw_text(px + pw - 20 - text_width(1, 0, line), bar_y + 10, 1, 0,
+              COL_FAINT, line);
+
+    /* Track list. */
+    int ly = py + ph + 18;
+    int row_h = 40;
+    for (int i = 0; i < MUSIC_TRACK_COUNT; i++) {
+        const music_track *tr = music_track_at(i);
+        int ry = ly + i * row_h;
+        if (ry + row_h > wy + wh - 44)
+            break;
+        if (i == st->sel) {
+            rounded_rect_alpha(px, ry, pw, row_h - 4, 10, 0xffffff,
+                               30);
+            rounded_frame_alpha(px, ry, pw, row_h - 4, 10,
+                                COL_ACCENT, 140);
+        }
+        char num[8];
+        num[0] = 0;
+        fmt_num(num, (int)sizeof(num), i + 1);
+        draw_text(px + 16, ry + 10, 1, 0, COL_FAINT, num);
+        draw_text(px + 44, ry + 10, 1, 0,
+                  i == st->playing ? 0x46c26a : COL_TEXT, tr->name);
+        draw_text(px + 360, ry + 10, 1, 0, COL_DIM, tr->artist);
+        if (i == st->playing)
+            draw_text(px + pw - 120, ry + 10, 1, 0, 0x46c26a,
+                      "playing");
+        music_fmt_time(tbuf, sizeof(tbuf), music_total_ms(tr));
+        draw_text(px + pw - 20 - text_width(1, 0, tbuf), ry + 10, 1,
+                  0, COL_DIM, tbuf);
+    }
+    const char *foot = "Space play/stop   N/P next/prev   L loop   "
+                       "A auto-next   +/- volume   Esc quit";
+    if (text_width(1, 0, foot) > ww - 40)
+        foot = "Space play  N/P skip  L loop  +/- vol  Esc quit";
+    draw_text(wx + ww / 2 - text_width(1, 0, foot) / 2,
+              wy + wh - 34, 1, 0, COL_FAINT, foot);
+    mouse_show();
+    present();
+}
+
+/* Poll one key between notes. Returns a MUSIC_* action; MUSIC_STOP
+ * for Esc/q/Space, MUSIC_NONE when nothing is waiting. Volume and
+ * loop/auto toggles are applied here so playback continues. */
+static int music_poll_action(music_state *st, efi_read_key read_key)
+{
+    efi_input_key key;
+    int ps2 = ps2_keyboard_poll(&key);
+    if (!(ps2 == 1 || (!ps2 && read_key(g_st->con_in, &key) == 0)))
+        return MUSIC_NONE;
+    u16 ch = key.unicode_char;
+    if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+        ch == ' ')
+        return MUSIC_STOP;
+    int act = ch < 128 ? music_key_action((int)ch) : MUSIC_NONE;
+    if (act == MUSIC_VOL_UP) {
+        set_volume(g_hda_volume + 5, 1);
+        return MUSIC_NONE;
+    }
+    if (act == MUSIC_VOL_DOWN) {
+        set_volume(g_hda_volume - 5, 1);
+        return MUSIC_NONE;
+    }
+    if (act == MUSIC_LOOP) {
+        st->loop = !st->loop;
+        return MUSIC_NONE;
+    }
+    if (act == MUSIC_AUTO) {
+        st->auto_next = !st->auto_next;
+        return MUSIC_NONE;
+    }
+    if (act == MUSIC_PLAY)
+        return MUSIC_STOP;
+    return act;                 /* NEXT / PREV / NONE */
+}
+
+/* Play track idx to the end (or until stopped/skipped). Returns
+ * the next track to play, or -1 to return to the list. */
+static int music_play_track(music_state *st, int idx,
+                            efi_read_key read_key)
+{
+    const music_track *t = music_track_at(idx);
+    if (!t)
+        return -1;
+    st->sel = idx;
+    st->playing = idx;
+    for (int i = 0; i < t->count; i++) {
+        st->note_idx = i;
+        music_draw(st);
+        int ms = t->notes[i].half * t->beat_ms / 2;
+        if (t->notes[i].off < 0) {
+            stall_ms(ms);
+        } else {
+            int freq = piano_freq(t->base_midi + t->notes[i].off);
+            /* Leave a small gap so repeated notes articulate. */
+            int sound = ms > 60 ? ms - 30 : ms;
+            st->audio_ok = hda_beep(freq, sound) ? 1 : 0;
+            if (!st->audio_ok) {
+                st->playing = -1;
+                st->note_idx = 0;
+                music_draw(st);
+                return -1;
+            }
+            if (ms > sound)
+                stall_ms(ms - sound);
+        }
+        int act = music_poll_action(st, read_key);
+        if (act == MUSIC_STOP) {
+            st->playing = -1;
+            st->note_idx = 0;
+            return -1;
+        }
+        if (act == MUSIC_NEXT || act == MUSIC_PREV) {
+            st->playing = -1;
+            st->note_idx = 0;
+            return music_wrap_index(idx, act == MUSIC_NEXT ? 1 : -1,
+                                    MUSIC_TRACK_COUNT);
+        }
+    }
+    st->playing = -1;
+    st->note_idx = 0;
+    if (st->loop)
+        return idx;
+    if (st->auto_next && idx + 1 < MUSIC_TRACK_COUNT)
+        return idx + 1;
+    return -1;
+}
+
+static void run_music(void)
+{
+    if (!g_graphics) {
+        print_line("music: needs the graphical desktop "
+                   "(try play demo)");
+        return;
+    }
+    static music_state st;
+    st.sel = 0;
+    st.playing = -1;
+    st.note_idx = 0;
+    st.loop = 0;
+    st.auto_next = 1;
+    st.audio_ok = -1;
+    music_draw(&st);
+    efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
+    for (;;) {
+        g_ime_context = 0;      /* keys must stay ASCII */
+        efi_input_key key;
+        int ps2 = ps2_keyboard_poll(&key);
+        int have_key = 0;
+        if (ps2 == 1)
+            have_key = 1;
+        else if (!ps2 && read_key(g_st->con_in, &key) == 0)
+            have_key = 1;
+        if (have_key) {
+            u16 ch = key.unicode_char;
+            if (key.scan_code == 0x17 || ch == 'q' || ch == 'Q' ||
+                (key.scan_code == 14 && g_ps2_alt))
+                break;                  /* Esc / q / Alt+F4 */
+            int moved = 0;
+            if (key.scan_code == 2 || ch == 'j' || ch == 'J') {
+                st.sel = music_wrap_index(st.sel, 1,
+                                          MUSIC_TRACK_COUNT);
+                moved = 1;
+            } else if (key.scan_code == 1 || ch == 'k' || ch == 'K') {
+                st.sel = music_wrap_index(st.sel, -1,
+                                          MUSIC_TRACK_COUNT);
+                moved = 1;
+            } else if (ch >= '1' &&
+                       ch < '1' + MUSIC_TRACK_COUNT) {
+                st.sel = ch - '1';
+                moved = 1;
+            }
+            if (moved) {
+                music_draw(&st);
+            } else if (ch < 128) {
+                int act = music_key_action((int)ch);
+                if (act == MUSIC_PLAY || act == MUSIC_NEXT ||
+                    act == MUSIC_PREV) {
+                    int next = st.sel;
+                    if (act == MUSIC_NEXT)
+                        next = music_wrap_index(st.sel, 1,
+                                                MUSIC_TRACK_COUNT);
+                    else if (act == MUSIC_PREV)
+                        next = music_wrap_index(st.sel, -1,
+                                                MUSIC_TRACK_COUNT);
+                    while (next >= 0)
+                        next = music_play_track(&st, next, read_key);
+                    music_draw(&st);
+                } else if (act == MUSIC_LOOP) {
+                    st.loop = !st.loop;
+                    music_draw(&st);
+                } else if (act == MUSIC_AUTO) {
+                    st.auto_next = !st.auto_next;
+                    music_draw(&st);
+                } else if (act == MUSIC_VOL_UP) {
+                    set_volume(g_hda_volume + 5, 1);
+                    music_draw(&st);
+                } else if (act == MUSIC_VOL_DOWN) {
+                    set_volume(g_hda_volume - 5, 1);
+                    music_draw(&st);
+                }
+            }
+        }
+        stall_ms(4);
+    }
+    print_line(st.audio_ok == 0
+                   ? "music: quit - no audio output (run audio)"
+                   : "music: quit");
+    redraw_shell_full();
+}
+
+
 static void execute(const char *cmdline)
 {
     fs_init();
@@ -26054,6 +26545,7 @@ static void execute(const char *cmdline)
         print_line("games: 2048  (arrows/WASD/hjkl slide, U undo, R restart)");
         print_line("apps: paint  (Space pen, Tab color, F fill, S save ~/paint.txt)");
         print_line("apps: monitor  (live memory/battery/network, Esc quit)");
+        print_line("apps: music  (built-in tracks; Space play, N/P skip, L loop)");
         print_line("audio: audio / audio vol 0..100 / beep [freq] [ms] / play <wav-url>|demo");
         print_line("files and settings auto-save to the boot USB (sync forces it).");
         print_line("Tab completes commands and file names. Up/Down: history.");
@@ -26081,7 +26573,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.52 x86_64 uefi");
+        print_line("MASSANGO 1.15.53 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -26517,6 +27009,8 @@ static void execute(const char *cmdline)
         run_paint();
     } else if (seq(cmd, "monitor")) {
         run_monitor();
+    } else if (seq(cmd, "music")) {
+        run_music();
     } else if (seq(cmd, "uptime")) {
         char line[LINE_LEN];
         scopy(line, "up ");
@@ -26592,7 +27086,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.52 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.53 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -26639,7 +27133,7 @@ static int command_opens_own_window(const char *cmd)
 {
     static const char *const names[] = {
         "explorer", "settings", "launcher", "lock", "browser",
-        "chrome", "google-chrome", "snake", "clock", "mines", "calc", "piano", "2048", "paint", "monitor",
+        "chrome", "google-chrome", "snake", "clock", "mines", "calc", "piano", "2048", "paint", "monitor", "music",
     };
     for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
         const char *name = names[i];
@@ -29138,6 +29632,7 @@ static const launcher_app g_launcher_all[] = {
     {"2048", "Slide and merge tiles", "2048", 20, 0x3a2f1a, 0},
     {"Paint", "Draw and save a picture", "paint", 14, 0x2a2438, 0},
     {"Monitor", "Memory / battery / network", "monitor", 21, 0x173a2a, 0},
+    {"Music", "Built-in track player", "music", 22, 0x2a2438, 0},
     {"Help", "Command list", "help", 8, 0x2a3648, 1},
     {"IP address", "Network status", "ip", 9, 0x173a36, 1},
     {"DHCP", "Get an IP address", "dhcp", 9, 0x173a36, 1},
@@ -30718,7 +31213,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.52 - Powered by MASSANGO - built from scratch");
+                            "v1.15.53 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -32554,7 +33049,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.52  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.53  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
