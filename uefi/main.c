@@ -4072,6 +4072,117 @@ static const char *pci_vendor_name(int vendor)
     }
 }
 
+/* AMD RDNA 4 (Navi 48) first step: read-only PCI identification,
+ * contributed in PR #1 by anishimura0718-ks and transplanted onto the
+ * current tree (the PR branch predated 2048/Paint, so merging it as-is
+ * would have deleted them). RX 9070 / 9070 XT / 9070 GRE share PCI ID
+ * 1002:7550 and are told apart by revision (0xc3 / 0xc0 / 0xc2). This
+ * deliberately does not enable MMIO or bus mastering and does not size
+ * BARs (sizing needs config writes): real bring-up needs
+ * ExitBootServices, PSP/SMU firmware loading and command submission,
+ * staged in docs/amd-rdna4-driver.md. */
+static const char *amd_navi48_name(int rev)
+{
+    switch (rev) {
+    case 0xc0: return "Radeon RX 9070 XT";
+    case 0xc2: return "Radeon RX 9070 GRE";
+    case 0xc3: return "Radeon RX 9070";
+    default: return "Navi 48 (unknown revision)";
+    }
+}
+
+/* Display name for an AMD display device, or NULL when unknown. */
+static const char *amd_gpu_name(int device, int rev)
+{
+    if (device == 0x7550)
+        return amd_navi48_name(rev);
+    return 0;
+}
+
+/* Decode a BAR's low dword without touching it. */
+static const char *pci_bar_kind(u32 bar)
+{
+    if (!bar)
+        return "unused";
+    if (bar & 1)
+        return "io";
+    if (((bar >> 1) & 3) == 2)
+        return (bar & 8) ? "mem64+prefetch" : "mem64";
+    return (bar & 8) ? "mem32+prefetch" : "mem32";
+}
+
+static int pci_bar_is_mem64(u32 bar)
+{
+    return bar && !(bar & 1) && (((bar >> 1) & 3) == 2);
+}
+
+/* Print every AMD display device found; returns how many. Read-only:
+ * config reads only, no MMIO enable, no bus mastering, no BAR sizing. */
+static int do_gpu_amd(void)
+{
+    int found = 0;
+    for (int bus = 0; bus < 256; bus++)
+        for (int dev = 0; dev < 32; dev++)
+            for (int fn = 0; fn < 8; fn++) {
+                u32 id = pci_read32(bus, dev, fn, 0);
+                if ((id & 0xffff) != 0x1002)
+                    continue;
+                int device = (id >> 16) & 0xffff;
+                u32 cls = pci_read32(bus, dev, fn, 8);
+                if ((cls >> 16) != 0x0300)
+                    continue;
+                int rev = cls & 0xff;
+                char line[LINE_LEN];
+                scopy(line, "gpu: AMD ");
+                fmt_hex(line, LINE_LEN, device, 4);
+                sappend(line, " rev ");
+                fmt_hex(line, LINE_LEN, rev, 2);
+                sappend(line, " at ");
+                fmt_hex(line, LINE_LEN, bus, 2);
+                sappend(line, ":");
+                fmt_hex(line, LINE_LEN, dev, 2);
+                sappend(line, ".");
+                fmt_num(line, LINE_LEN, fn);
+                print_line(line);
+                const char *name = amd_gpu_name(device, rev);
+                if (name) {
+                    scopy(line, "gpu: ");
+                    sappend(line, name);
+                    sappend(line, " (Navi 48, RDNA 4, gfx1201)");
+                    print_line(line);
+                }
+                u32 cmd = pci_read32(bus, dev, fn, 4);
+                u32 sub = pci_read32(bus, dev, fn, 0x2c);
+                scopy(line, "gpu: subsystem ");
+                fmt_hex(line, LINE_LEN, sub & 0xffff, 4);
+                sappend(line, ":");
+                fmt_hex(line, LINE_LEN, sub >> 16, 4);
+                sappend(line, " cmd/status ");
+                fmt_hex(line, LINE_LEN, (int)cmd, 8);
+                sappend(line, (cmd & 1) ? " io" : "");
+                sappend(line, (cmd & 2) ? " mem" : "");
+                sappend(line, (cmd & 4) ? " busmaster" : "");
+                print_line(line);
+                int bar_high = 0;
+                for (int bar = 0; bar < 6; bar++) {
+                    u32 v = pci_read32(bus, dev, fn, 0x10 + bar * 4);
+                    scopy(line, "gpu: BAR");
+                    fmt_num(line, LINE_LEN, bar);
+                    sappend(line, " ");
+                    fmt_hex(line, LINE_LEN, (int)v, 8);
+                    sappend(line, " ");
+                    sappend(line, bar_high ? "(high dword)"
+                                           : pci_bar_kind(v));
+                    print_line(line);
+                    bar_high = !bar_high && pci_bar_is_mem64(v);
+                }
+                found++;
+            }
+    if (found)
+        print_line("note: AMD detection only; driver bring-up is staged in docs/amd-rdna4-driver.md");
+    return found;
+}
+
 static void do_lspci(void)
 {
     int shown = 0;
@@ -4111,6 +4222,11 @@ static void do_lspci(void)
                     append_bounded(line, LINE_LEN, "Ethernet I219-V ");
                 else if (vendor == 0x8086 && device == 0x9b41)
                     append_bounded(line, LINE_LEN, "UHD Graphics 630 ");
+                else if (vendor == 0x1002 && amd_gpu_name(device, cls & 0xff)) {
+                    append_bounded(line, LINE_LEN,
+                                   amd_gpu_name(device, cls & 0xff));
+                    append_bounded(line, LINE_LEN, " ");
+                }
                 fmt_hex(line, LINE_LEN, vendor, 4);
                 append_bounded(line, LINE_LEN, ":");
                 fmt_hex(line, LINE_LEN, device, 4);
@@ -5617,7 +5733,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.50)\r\n"
+                   "MASSANGO-Browser/1.15.51)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -22324,7 +22440,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.50"
+#define MASSANGO_VERSION "1.15.51"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -25602,7 +25718,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.50 x86_64 uefi");
+        print_line("MASSANGO 1.15.51 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -26047,9 +26163,10 @@ static void execute(const char *cmdline)
     } else if (seq(cmd, "play")) {
         do_play(arg);
     } else if (seq(cmd, "gpu")) {
-        int found = 0;
-        for (int bus = 0; bus < 256 && !found; bus++)
-            for (int dev = 0; dev < 32 && !found; dev++)
+        int found = do_gpu_amd();
+        int intel_found = 0;
+        for (int bus = 0; bus < 256 && !intel_found; bus++)
+            for (int dev = 0; dev < 32 && !intel_found; dev++)
                 for (int fn = 0; fn < 8; fn++) {
                     u32 id = pci_read32(bus, dev, fn, 0);
                     if ((id & 0xffff) == 0x8086 &&
@@ -26071,12 +26188,12 @@ static void execute(const char *cmdline)
                         fmt_hex(line, LINE_LEN,
                                 pci_read32(bus, dev, fn, 0x5c), 8);
                         print_line(line);
-                        found = 1;
+                        intel_found = 1;
                         break;
                     }
                 }
-        if (!found)
-            print_line("gpu: no Intel display device found");
+        if (!found && !intel_found)
+            print_line("gpu: no AMD or Intel display device found");
         char line[LINE_LEN];
         scopy(line, "present: ");
         sappend(line, g_blt_active ? "GOP Blt (firmware/UHD blitter)"
@@ -26086,9 +26203,9 @@ static void execute(const char *cmdline)
         sappend(line, "x");
         fmt_num(line, LINE_LEN, (int)g_fb_h);
         print_line(line);
-        print_line("note: full i915-style driver is a later stage; Blt uses the GPU path today");
+        print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.50 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.51 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -30213,7 +30330,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.50 - Powered by MASSANGO - built from scratch");
+                            "v1.15.51 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -32049,7 +32166,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.50  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.51  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
