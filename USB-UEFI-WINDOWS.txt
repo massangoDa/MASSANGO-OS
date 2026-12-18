@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.49 - UEFI USB boot image
+MASSANGO OS v1.15.50 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -549,6 +549,25 @@ v1.15.37 notes:
 - Update: put the new public/manifest.txt and public/BOOTX64.EFI
   in the update.massango.jp server public/ folder, then run
   `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.50 notes:
+- New GUI app: Paint. Launch from the launcher (search "paint")
+  or the `paint` shell command. A 64x36 canvas with 16 colors:
+  arrows/hjkl move the cursor, Space toggles the pen (move with
+  the pen down to draw), Enter stamps, Tab or 1-9/0 picks a
+  color, E is the eraser, B cycles brush size 1-3, F flood-
+  fills, U undoes the last stroke/fill/clear, C clears (press
+  twice), Esc quits (asks again if unsaved).
+- S saves the picture to ~/paint.txt in the mutable filesystem;
+  it is loaded again next time Paint opens, so it also tests
+  FS.DAT persistence across reboots.
+- Please test: open Paint, Space, draw with arrows, Tab for a
+  color, F to fill, S to save, Esc, reopen Paint and check the
+  picture is still there (and after a reboot, if you can).
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
 
 v1.15.49 notes:
 - New native game: 2048, the third game after Snake and Mines.
