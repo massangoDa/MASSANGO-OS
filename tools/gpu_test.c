@@ -80,6 +80,64 @@ int main(void)
     check_int("pte empty", intel_gtt_pte_present(0), 0);
     check_int("pte no valid bit", intel_gtt_pte_present(0x12345000u), 0);
 
+    /* PTE decode: phys bits 51:12, rw bit 1 */
+    check_int("pte rw", intel_gtt_pte_rw(0x12345003u), 1);
+    check_int("pte ro", intel_gtt_pte_rw(0x12345001u), 0);
+    check_int("pte phys lo",
+              intel_gtt_pte_phys(0x9f123003u, 0) == 0x9f123000ull, 1);
+    check_int("pte phys hi",
+              intel_gtt_pte_phys(0x00001003u, 0x2) == 0x200001000ull, 1);
+    check_int("pte phys hi masked",
+              intel_gtt_pte_phys(0x00001003u, 0xfff00002u)
+                  == 0x200001000ull, 1);
+
+    /* RING_CTL decode: enable bit 0, size field bits 20:12 */
+    check_int("ring off", intel_ring_ctl_enabled(0), 0);
+    check_int("ring off size 0", intel_ring_ctl_size_kb(0x123000u), 0);
+    check_int("ring on 4KB", intel_ring_ctl_size_kb(1u), 4);
+    check_int("ring on 64KB",
+              intel_ring_ctl_size_kb((15u << 12) | 1u), 64);
+    check_int("ring on 2MB",
+              intel_ring_ctl_size_kb((511u << 12) | 1u), 2048);
+    check_int("ring offset strips flags",
+              intel_ring_offset(0x1237u) == 0x1230u, 1);
+    check_int("ring offset zero", intel_ring_offset(0) == 0, 1);
+
+    /* GGTT scan summary over a fake PTE stream */
+    {
+        intel_ggtt_scan sc;
+        intel_ggtt_scan_init(&sc);
+        check_int("scan empty first", sc.first, -1);
+        for (int i = 0; i < 16; i++) {
+            u32 lo = 0, hi = 0;
+            if ((i >= 2 && i <= 5) || i == 9 || (i >= 12 && i <= 13)) {
+                lo = (u32)(0x80000000u + (u32)i * 0x1000u) | 3u;
+            }
+            intel_ggtt_scan_feed(&sc, i, lo, hi);
+        }
+        check_int("scan present", sc.present, 7);
+        check_int("scan runs", sc.runs, 3);
+        check_int("scan first", sc.first, 2);
+        check_int("scan last", sc.last, 13);
+        check_int("scan first phys",
+                  sc.first_phys == 0x80002000ull, 1);
+        check_int("scan last phys",
+                  sc.last_phys == 0x8000d000ull, 1);
+        /* trailing empty entries do not extend last */
+        intel_ggtt_scan_feed(&sc, 16, 0, 0);
+        check_int("scan last stable", sc.last, 13);
+        check_int("scan runs stable", sc.runs, 3);
+    }
+    {
+        intel_ggtt_scan sc;
+        intel_ggtt_scan_init(&sc);
+        for (int i = 0; i < 8; i++)
+            intel_ggtt_scan_feed(&sc, i, 0, 0);
+        check_int("scan none present", sc.present, 0);
+        check_int("scan none runs", sc.runs, 0);
+        check_int("scan none last", sc.last, -1);
+    }
+
     printf(fails ? "%d FAILURES\n" : "all gpu checks passed\n", fails);
     return fails != 0;
 }
