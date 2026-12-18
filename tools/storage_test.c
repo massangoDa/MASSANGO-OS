@@ -193,6 +193,16 @@ static efi_status EFIAPI mock_open_volume(void *sfs, void **root)
     *root = mock_file_new(v, &v->nodes[0]);
     return 0;
 }
+/* Full GUID match for the 964e5b2x-6459-11d2-8e39-00a0c969723b family
+ * (BlockIO/SimpleFileSystem). Checking data1 alone let a 0x11d3 typo
+ * through, which made every SFS volume invisible on real firmware. */
+static int guid_is(const efi_guid *g, u32 data1)
+{
+    static const u8 tail[8] = {0x8e, 0x39, 0x00, 0xa0,
+                               0xc9, 0x69, 0x72, 0x3b};
+    return g && g->data1 == data1 && g->data2 == 0x6459 &&
+           g->data3 == 0x11d2 && memcmp(g->data4, tail, 8) == 0;
+}
 static efi_status EFIAPI mock_handle_protocol(efi_handle handle,
                                               const efi_guid *guid,
                                               void **iface)
@@ -201,7 +211,7 @@ static efi_status EFIAPI mock_handle_protocol(efi_handle handle,
         *iface = g_loaded_image;
         return 0;
     }
-    if (guid->data1 == 0x964e5b22) {            /* SimpleFileSystem */
+    if (guid_is(guid, 0x964e5b22)) {            /* SimpleFileSystem */
         *iface = ((Vol *)handle)->sfs_vt;
         return 0;
     }
@@ -226,14 +236,14 @@ static efi_status EFIAPI mock_locate_handles(int type,
     }
     if (!guid)
         return EFI_ERR(14);
-    if (guid->data1 == 0x964e5b21) {    /* BlockIO */
+    if (guid_is(guid, 0x964e5b21)) {    /* BlockIO */
         *count = 2;
         *buffer = malloc(sizeof(efi_handle) * 2);
         (*buffer)[0] = &g_block_dummy[0];
         (*buffer)[1] = &g_block_dummy[1];
         return 0;
     }
-    if (guid->data1 != 0x964e5b22)      /* not SimpleFileSystem */
+    if (!guid_is(guid, 0x964e5b22))      /* not SimpleFileSystem */
         return EFI_ERR(14);
     if (g_sfs_hidden && !g_connected)
         return EFI_ERR(14);             /* NOT_FOUND: 0 SFS volumes */
@@ -249,7 +259,7 @@ static efi_status EFIAPI mock_locate_handle(int type,
                                             efi_handle *buffer)
 {
     (void)type; (void)key;
-    if (!guid || guid->data1 != 0x964e5b22 ||
+    if (!guid || !guid_is(guid, 0x964e5b22) ||
         (g_sfs_hidden && !g_connected))
         return EFI_ERR(14);
     u64 need = sizeof(efi_handle) * (u64)g_vol_count;
@@ -276,7 +286,7 @@ static efi_status EFIAPI mock_open_protocol(efi_handle handle,
                                             u32 attrs)
 {
     (void)agent; (void)controller; (void)attrs;
-    if (guid->data1 == 0x964e5b22) {
+    if (guid_is(guid, 0x964e5b22)) {
         for (int i = 0; i < g_vol_count; i++)
             if (handle == (efi_handle)&g_vols[i]) {
                 *iface = g_vols[i].sfs_vt;
@@ -499,6 +509,63 @@ int main(void)
     g_sfs_hidden = 0;
     g_connect_noop = 0;
     *(void **)(g_loaded_image + 24) = NULL;
+
+    /* mv must not cycle the parent chain: moving a directory into
+     * itself or a descendant used to hang find/tree and persist
+     * the cycle in FS.DAT. */
+    g_graphics = 1;             /* print_line buffers, no con_out */
+    int home = fs_resolve("/home");
+    int mass = fs_resolve("/home/mass");
+    execute("mv /home /home/mass");
+    check("mv dir into descendant rejected",
+          g_nodes[home].parent == 0 && g_nodes[mass].parent == home);
+    execute("mv /home/mass /home/mass");
+    check("mv dir into itself rejected", g_nodes[mass].parent == home);
+    execute("mv /home/mass/notes.txt /home");
+    check("mv file to parent dir still works",
+          fs_resolve("/home/notes.txt") >= 0);
+    execute("mv /home/notes.txt /home/mass");
+    check("mv file back still works",
+          fs_resolve("/home/mass/notes.txt") >= 0);
+
+    /* A cyclic image (saved before the mv fix) must not load. */
+    static u8 img[FS_SERIAL_CAP];
+    g_nodes[home].parent = mass;
+    int img_len = fs_serialize();
+    memcpy(img, g_fs_serial, img_len);
+    g_nodes[home].parent = 0;
+    check("cyclic FS.DAT image rejected",
+          fs_deserialize(img, img_len) == 0 &&
+          g_nodes[home].parent == 0);
+
+    /* Node data must lie inside the checksummed payload: shrinking
+     * payload_len (with a matching checksum) must not validate. */
+    img_len = fs_serialize();
+    memcpy(img, g_fs_serial, img_len);
+    /* v5 header: 8 magic + 16 counts + 3 + 9 settings + 12 res/accent
+     * + 1 scale + 17 IPv4 + 1 url_len + url, then len/checksum. */
+    int slots = 8 + 16 + 3 + 9 + 12 + 1 + 17 + 1 + img[66];
+    int payload = slots + 8;
+    img[slots] = 10; img[slots + 1] = 0;
+    img[slots + 2] = 0; img[slots + 3] = 0;
+    u32 ck = fs_checksum(img + payload, 10);
+    img[slots + 4] = (u8)ck; img[slots + 5] = (u8)(ck >> 8);
+    img[slots + 6] = (u8)(ck >> 16); img[slots + 7] = (u8)(ck >> 24);
+    check("payload_len not covering nodes rejected",
+          fs_deserialize(img, img_len) == 0);
+
+    /* Header truncated right before the len/checksum slots must be
+     * rejected without reading past the buffer (ASan). */
+    u8 *exact = malloc(slots);
+    memcpy(exact, img, slots);
+    check("truncated header rejected",
+          fs_deserialize(exact, slots) == 0);
+    free(exact);
+
+    /* And a clean image still round-trips. */
+    img_len = fs_serialize();
+    memcpy(img, g_fs_serial, img_len);
+    check("clean image still loads", fs_deserialize(img, img_len) == 1);
 
     printf(fails ? "%d FAILURES\n" : "all storage checks pass\n", fails);
     return fails != 0;

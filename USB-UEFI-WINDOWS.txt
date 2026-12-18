@@ -1,4 +1,4 @@
-MASSANGO OS v1.15.61 - UEFI USB boot image
+MASSANGO OS v1.15.62 - UEFI USB boot image
 
 WARNING: Writing this image will erase the USB stick.
 Back up anything important first and double-check the target device.
@@ -724,6 +724,24 @@ v1.15.61 notes:
 - `gpu` output compacted (~29 -> ~18 lines: BARs/engines/PTE
   summary merged) so the top no longer scrolls off screen.
   tools/gpu_test.c now 105 checks.
+- Please test: run `gpu`, photo of the whole output (esp.
+  GGTT free / cand16 lines = first-submission placement).
+- Still unverified on hardware: FS.DAT persistence (`storage`,
+  change a setting, reboot), GitHub Releases `update`, usbmouse,
+  battery %, audio. Known open: Win+F fullscreen redefinition
+  and battery diagnostics are queued next.
+- Update: run `update` in MASSANGO OS (no reboot, no reflash).
+
+v1.15.62 notes:
+- Merged dev-muse 0a10890 (FS patrol): `mv` of a directory into
+  itself or a descendant is now rejected (it used to cycle the
+  parent chain, hang find/tree, and persist the cycle in FS.DAT).
+- FS.DAT loading hardened: node data must lie inside the
+  checksummed payload, a header truncated before the
+  len/checksum slots is rejected without over-reading, and
+  parent chains must terminate at the root (cyclic images saved
+  before the mv fix no longer load). tools/storage_test.c now
+  30 checks (incl. full-GUID SFS/BlockIO matching in the mock).
 - Please test: run `gpu`, photo of the whole output (esp.
   GGTT free / cand16 lines = first-submission placement).
 - Still unverified on hardware: FS.DAT persistence (`storage`,
