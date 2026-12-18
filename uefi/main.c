@@ -6494,7 +6494,7 @@ static void build_http_request(char *request, int cap, int is_https,
     append_bounded(request, cap, host);
     append_bounded(request, cap,
                    "\r\nUser-Agent: Mozilla/5.0 (compatible; "
-                   "MASSANGO-Browser/1.15.64)\r\n"
+                   "MASSANGO-Browser/1.15.65)\r\n"
                    "Accept: text/html,application/xhtml+xml,image/png,"
                    "image/jpeg,image/gif,text/plain;q=0.8,*/*;q=0.5\r\n"
                    "Accept-Language: ja,en;q=0.8\r\n"
@@ -23202,7 +23202,7 @@ int hda_beep(int freq, int ms)
  * LoadImage/StartImage: the new version starts immediately, no PC
  * reboot and no USB reflash. `reload` chainloads the ESP copy as-is.
  * Settings/files persist through FS.DAT, saved before chainload. */
-#define MASSANGO_VERSION "1.15.64"
+#define MASSANGO_VERSION "1.15.65"
 #define UPDATE_EFI_CAP 4194304
 static u8 g_update_buf[UPDATE_EFI_CAP];
 static char g_update_status[160] = "not checked yet";
@@ -28478,7 +28478,7 @@ static void execute(const char *cmdline)
         print_line("MASSANGO OS - built from scratch for one PC.");
         print_line("Powered by MASSANGO");
     } else if (seq(cmd, "uname")) {
-        print_line("MASSANGO 1.15.64 x86_64 uefi");
+        print_line("MASSANGO 1.15.65 x86_64 uefi");
     } else if (seq(cmd, "whoami")) {
         print_line("mass");
     } else if (seq(cmd, "hostname")) {
@@ -28811,6 +28811,33 @@ static void execute(const char *cmdline)
             sappend(line, " voltage=");
             fmt_num(line, LINE_LEN, g_battery_voltage);
             print_line(line);
+            scopy(line, "diag stage=");
+            sappend(line, battery_diag_stage_name(g_batt_diag_stage));
+            /* fmt_num prints nothing for negatives: show ? */
+            sappend(line, " sta=");
+            if (g_batt_diag_sta < 0) sappend(line, "?");
+            else fmt_num(line, LINE_LEN, g_batt_diag_sta);
+            sappend(line, " bst t=");
+            if (g_batt_diag_bst_type < 0) sappend(line, "?");
+            else fmt_num(line, LINE_LEN, g_batt_diag_bst_type);
+            sappend(line, " n=");
+            if (g_batt_diag_bst_len < 0) sappend(line, "?");
+            else fmt_num(line, LINE_LEN, g_batt_diag_bst_len);
+            sappend(line, " err=");
+            fmt_hex(line, LINE_LEN, g_batt_diag_bst_err, 3);
+            print_line(line);
+            scopy(line, "diag raw rem=");
+            fmt_hex(line, LINE_LEN, (int)g_batt_diag_raw_rem, 8);
+            sappend(line, " full=");
+            fmt_hex(line, LINE_LEN, (int)g_batt_diag_raw_full, 8);
+            sappend(line, " src=");
+            sappend(line, g_batt_diag_full_src == 1 ? "_BFC"
+                          : g_batt_diag_full_src == 2 ? "_BIF"
+                          : g_batt_diag_full_src == 3 ? "_BIX"
+                                                      : "none");
+            sappend(line, " err=");
+            fmt_hex(line, LINE_LEN, g_batt_diag_full_err, 3);
+            print_line(line);
             scopy(line, "AC adapter: ");
             sappend(line, g_ac_online == 1 ? "online"
                           : g_ac_online == 0 ? "offline" : "unknown");
@@ -28969,7 +28996,7 @@ static void execute(const char *cmdline)
         print_line(line);
         print_line("note: full GPU driver is a later stage; Blt uses the GPU path today");
     } else if (seq(cmd, "version")) {
-        print_line("MASSANGO OS v1.15.64 - Powered by MASSANGO");
+        print_line("MASSANGO OS v1.15.65 - Powered by MASSANGO");
         print_line(g_storage_persistent
                        ? "storage: persistent (FS.DAT)"
                        : "storage: RAM only");
@@ -33113,7 +33140,7 @@ static void draw_settings(void)
         int ry = settings_row_y(wy, cat, 0);
         draw_setting_card_h(cx, ry, cw, 64, g_settings_row == 0,
                             "MASSANGO OS",
-                            "v1.15.64 - Powered by MASSANGO - built from scratch");
+                            "v1.15.65 - Powered by MASSANGO - built from scratch");
         ry += 76;
         char disp[160];
         copy_bounded(disp, sizeof(disp), "Display ");
@@ -34949,7 +34976,7 @@ static void shell_loop(void)
     g_input[0] = 0;
     efi_read_key read_key = *(efi_read_key *)((char *)g_st->con_in + 8);
 
-    print_line("MASSANGO OS v1.15.64  -  Powered by MASSANGO");
+    print_line("MASSANGO OS v1.15.65  -  Powered by MASSANGO");
     print_line("Type 'help' and press Enter.");
     print_line("Win launcher  Win+Q shell  Win+E explorer  Win+I settings  Win+L lock");
     print_line(g_storage_persistent
